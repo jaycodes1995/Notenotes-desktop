@@ -90,9 +90,3 @@ jobs:
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
-          tagName: ${{ steps.meta.outputs.tag }}
-          releaseName: 'NoteNotes Desktop ${{ steps.meta.outputs.tag }}'
-          releaseBody: 'Automated NoteNotes Desktop release (${{ steps.meta.outputs.tag }}) with in-app GitHub auto-updater support.'
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: true
