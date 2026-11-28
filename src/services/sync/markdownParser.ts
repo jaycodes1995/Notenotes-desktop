@@ -1,0 +1,108 @@
+import { Note } from '../../types/note';
+
+function hashString(str: string): number {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash << 5) - hash + str.charCodeAt(i);
+    hash |= 0;
+  }
+  return hash;
+}
+
+export interface ParseMarkdownOptions {
+  preserveNotebook?: boolean;
+  uniqueSeed?: string;
+}
+
+export function parseMarkdownToNote(
+  rawText: string,
+  fallbackTitle: string,
+  fallbackNotebook: string,
+  sourcePrefix = 'cloud',
+  modifiedTime?: string | number,
+  options?: ParseMarkdownOptions
+): Note {
+  let title = fallbackTitle;
+  let notebook = fallbackNotebook || 'Inbox';
+  let tags: string[] = [];
+  let pinned = false;
+  let isTodo = false;
+  let todoCompleted = false;
+  let updatedAt =
+    typeof modifiedTime === 'number'
+      ? modifiedTime
+      : modifiedTime
+      ? new Date(modifiedTime).getTime()
+      : Date.now();
+  let createdAt: number | undefined;
+  let rev = 1;
+  let content = rawText;
+
+  if (rawText.startsWith('---')) {
+    const endIdx = rawText.indexOf('\n---', 3);
+    if (endIdx > 0) {
+      const fm = rawText.substring(3, endIdx);
+      content = rawText.substring(endIdx + 4).replace(/^\r?\n+/, '');
+
+      const titleMatch = fm.match(/^title:\s*"?([^"\n]+)"?/m);
+      if (titleMatch) title = titleMatch[1].trim();
+
+      const nbMatch = fm.match(/^notebook:\s*"?([^"\n]+)"?/m);
+      if (nbMatch && !options?.preserveNotebook) {
+        notebook = nbMatch[1].trim();
+      }
+
+      const tagsInlineMatch = fm.match(/^tags:\s*\[([^\]]*)\]/m);
+      if (tagsInlineMatch && tagsInlineMatch[1].trim()) {
+        tags = tagsInlineMatch[1]
+          .split(',')
+          .map(t => t.trim().replace(/^["']|["']$/g, ''))
+          .filter(Boolean);
+      } else {
+        const multiTagsBlock = fm.match(/^tags:\s*\r?\n((?:\s*-\s*.+\r?\n?)+)/m);
+        if (multiTagsBlock) {
+          tags = multiTagsBlock[1]
+            .split(/\r?\n/)
+            .map(l => l.replace(/^\s*-\s*/, '').trim().replace(/^["']|["']$/g, ''))
+            .filter(Boolean);
+        }
+      }
+
+      const pinnedMatch = fm.match(/^pinned:\s*(true|false)/m);
+      if (pinnedMatch) pinned = pinnedMatch[1] === 'true';
+
+      const todoMatch = fm.match(/^is_todo:\s*(true|false)/m);
+      if (todoMatch) isTodo = todoMatch[1] === 'true';
+
+      const todoDoneMatch = fm.match(/^todo_completed:\s*(true|false)/m);
+      if (todoDoneMatch) todoCompleted = todoDoneMatch[1] === 'true';
+
+      const updatedMatch = fm.match(/^updatedAt:\s*(\d+)/m);
+      if (updatedMatch) updatedAt = parseInt(updatedMatch[1], 10);
+
+      const createdMatch = fm.match(/^createdAt:\s*(\d+)/m);
+      if (createdMatch) createdAt = parseInt(createdMatch[1], 10);
+
+      const revMatch = fm.match(/^rev:\s*(\d+)/m);
+      if (revMatch) rev = parseInt(revMatch[1], 10);
+    }
+  }
+
+  const safeIdBase = `${notebook}_${title}`.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+  const seed = options?.uniqueSeed || `${fallbackTitle}::${notebook}`;
+  const id = `${sourcePrefix}_${safeIdBase}_${Math.abs(hashString(seed)).toString(36)}`.slice(0, 64);
+
+  return {
+    id,
+    title,
+    content,
+    notebook,
+    tags,
+    pinned,
+    trash: false,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+    ...(createdAt && Number.isFinite(createdAt) ? { createdAt } : {}),
+    ...(isTodo ? { isTodo, todoCompleted } : {}),
+    rev: Number.isFinite(rev) ? rev : 1,
+  };
+}

@@ -1,0 +1,136 @@
+import React, { useState, useEffect } from 'react';
+import {
+  Search,
+  Plus,
+  CheckSquare,
+  Share2,
+  Settings,
+  FileText,
+  BarChart3,
+  ListTodo,
+  Sliders,
+  Copy,
+  Info,
+} from 'lucide-react';
+import { Note, ShortcutMap } from '../types/note';
+
+interface CommandPaletteProps {
+  isOpen: boolean;
+  onClose: () => void;
+  notes: Note[];
+  shortcuts: ShortcutMap;
+  onSelectNote: (id: string) => void;
+  onCreateNote: (isTodo?: boolean) => void;
+  onDuplicateActiveNote: () => void;
+  onOpenNoteProperties: () => void;
+  onOpenTaskModal: () => void;
+  onOpenGraphModal: () => void;
+  onOpenStatsModal: () => void;
+  onOpenOptionsModal: () => void;
+  onOpenSyncModal: () => void;
+}
+
+export const CommandPalette: React.FC<CommandPaletteProps> = ({
+  isOpen,
+  onClose,
+  notes,
+  shortcuts,
+  onSelectNote,
+  onCreateNote,
+  onDuplicateActiveNote,
+  onOpenNoteProperties,
+  onOpenTaskModal,
+  onOpenGraphModal,
+  onOpenStatsModal,
+  onOpenOptionsModal,
+  onOpenSyncModal,
+}) => {
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isOpen) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
+
+  const filtered = notes.filter(n => !n.trash && n.title.toLowerCase().includes(query.toLowerCase()));
+
+  const actions = [
+    { icon: Plus, label: 'Create New Note', shortcut: shortcuts['note.newNote'], onClick: () => onCreateNote(false) },
+    { icon: ListTodo, label: 'Create New To-do Note', shortcut: shortcuts['note.newTodo'], onClick: () => onCreateNote(true) },
+    { icon: Copy, label: 'Duplicate Active Note', shortcut: shortcuts['note.duplicate'], onClick: onDuplicateActiveNote },
+    { icon: Info, label: 'Note Properties & Revision History', shortcut: shortcuts['note.properties'], onClick: onOpenNoteProperties },
+    { icon: CheckSquare, label: 'Open Global Tasks Aggregator', shortcut: shortcuts['app.globalTasks'], onClick: onOpenTaskModal },
+    { icon: Share2, label: 'Open Knowledge Graph', shortcut: shortcuts['app.knowledgeGraph'], onClick: onOpenGraphModal },
+    { icon: BarChart3, label: 'Open Vault Statistics & Info', shortcut: shortcuts['app.vaultStats'], onClick: onOpenStatsModal },
+    { icon: Sliders, label: 'Joplin Options & Keyboard Shortcuts', shortcut: shortcuts['app.openOptions'], onClick: onOpenOptionsModal },
+    { icon: Settings, label: 'Sync & Cloud Settings', shortcut: '', onClick: onOpenSyncModal },
+  ].filter(a => !query.trim() || a.label.toLowerCase().includes(query.toLowerCase()));
+
+  return (
+    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-start justify-center pt-20 p-4">
+      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-xl overflow-hidden shadow-2xl">
+        <div className="p-3 border-b border-zinc-800 flex items-center gap-3">
+          <Search size={18} className="text-cyan-400" />
+          <input
+            type="text"
+            autoFocus
+            placeholder="Type a command or search notes..."
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            className="w-full bg-transparent text-white placeholder-zinc-500 text-sm focus:outline-none"
+          />
+          <span className="text-[10px] bg-zinc-800 text-zinc-400 px-2 py-0.5 rounded">ESC to close</span>
+        </div>
+
+        <div className="p-2 max-h-96 overflow-y-auto space-y-1">
+          <div className="text-[10px] font-semibold text-zinc-500 uppercase px-2 py-1">Quick Actions</div>
+          {actions.map(action => {
+            const Icon = action.icon;
+            return (
+              <button
+                key={action.label}
+                onClick={() => {
+                  action.onClick();
+                  onClose();
+                }}
+                className="w-full flex items-center justify-between px-3 py-2 text-xs rounded-lg text-zinc-300 hover:bg-cyan-600 hover:text-white transition"
+              >
+                <span className="flex items-center gap-2">
+                  <Icon size={15} /> {action.label}
+                </span>
+                {action.shortcut && (
+                  <span className="text-[10px] font-mono opacity-70">{action.shortcut}</span>
+                )}
+              </button>
+            );
+          })}
+
+          <div className="text-[10px] font-semibold text-zinc-500 uppercase px-2 pt-3 pb-1">Notes</div>
+          {filtered.map(note => (
+            <button
+              key={note.id}
+              onClick={() => {
+                onSelectNote(note.id);
+                onClose();
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 text-xs rounded-lg text-zinc-300 hover:bg-zinc-800 transition"
+            >
+              <div className="flex items-center gap-2 truncate">
+                <FileText size={15} className="text-cyan-500 shrink-0" />
+                <span className="truncate">{note.title}</span>
+              </div>
+              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-500 shrink-0">{note.notebook}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};

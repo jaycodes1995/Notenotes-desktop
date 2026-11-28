@@ -1,0 +1,273 @@
+import { initializeApp, getApps, getApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  onAuthStateChanged,
+  User,
+} from 'firebase/auth';
+import {
+  Firestore,
+  initializeFirestore,
+  getFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  persistentSingleTabManager,
+  doc,
+  getDocFromServer,
+} from 'firebase/firestore';
+import firebaseConfig from '../../../firebase-applet-config.json';
+
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const auth = getAuth(app);
+
+let firestoreInstance: Firestore | null = null;
+let firestoreInitPromise: Promise<Firestore> | null = null;
+let connectionTested = false;
+
+/**
+ * Lazily initializes Firestore with persistentLocalCache so app startup renders
+ * immediately from IndexedDB/localStorage without blocking on Firebase SDK setup.
+ */
+export async function getFirestoreDb(): Promise<Firestore> {
+  if (firestoreInstance) return firestoreInstance;
+  if (firestoreInitPromise) return firestoreInitPromise;
+
+  firestoreInitPromise = (async () => {
+    try {
+      firestoreInstance = initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      try {
+        firestoreInstance = initializeFirestore(
+          app,
+          {
+            localCache: persistentLocalCache({
+              tabManager: persistentSingleTabManager({}),
+            }),
+          },
+          firebaseConfig.firestoreDatabaseId
+        );
+      } catch {
+        firestoreInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+      }
+    }
+
+    if (!connectionTested) {
+      connectionTested = true;
+      void testConnection();
+    }
+    return firestoreInstance;
+  })();
+
+  return firestoreInitPromise;
+}
+
+/**
+ * Schedules Firestore persistentLocalCache initialization during browser idle time
+ * after the local-first UI has mounted (<400ms startup budget).
+ */
+export function scheduleLazyFirestoreInit(): void {
+  if (firestoreInstance || firestoreInitPromise) return;
+  const start = () => {
+    void getFirestoreDb();
+  };
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback(
+      start,
+      { timeout: 1500 }
+    );
+  } else {
+    setTimeout(start, 250);
+  }
+}
+
+const DRIVE_TOKEN_STORAGE_KEY = 'notenotes_gdrive_oauth_token';
+const DRIVE_TOKEN_EXPIRY_KEY = 'notenotes_gdrive_oauth_expiry';
+const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const GOOGLE_DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+export async function testConnection(): Promise<boolean> {
+  try {
+    const db = await getFirestoreDb();
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+      return false;
+    }
+    return true;
+  }
+}
+
+let cachedDriveToken: string | null = null;
+let cachedDriveTokenExpiry = 0;
+
+function persistDriveToken(token: string | null): void {
+  cachedDriveToken = token;
+  if (token) {
+    cachedDriveTokenExpiry = Date.now() + 55 * 60 * 1000;
+    try {
+      sessionStorage.setItem(DRIVE_TOKEN_STORAGE_KEY, token);
+      sessionStorage.setItem(DRIVE_TOKEN_EXPIRY_KEY, String(cachedDriveTokenExpiry));
+    } catch {
+      // Ignore storage quota or SSR errors
+    }
+  } else {
+    cachedDriveTokenExpiry = 0;
+    try {
+      sessionStorage.removeItem(DRIVE_TOKEN_STORAGE_KEY);
+      sessionStorage.removeItem(DRIVE_TOKEN_EXPIRY_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function getGoogleDriveAccessToken(): string | null {
+  if (cachedDriveToken && Date.now() < cachedDriveTokenExpiry) {
+    return cachedDriveToken;
+  }
+  try {
+    const storedToken = sessionStorage.getItem(DRIVE_TOKEN_STORAGE_KEY);
+    const storedExpiry = Number(sessionStorage.getItem(DRIVE_TOKEN_EXPIRY_KEY) || '0');
+    if (storedToken && Date.now() < storedExpiry) {
+      cachedDriveToken = storedToken;
+      cachedDriveTokenExpiry = storedExpiry;
+      return storedToken;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+export function clearGoogleDriveAccessToken(): void {
+  persistDriveToken(null);
+}
+
+export interface GoogleAuthSession {
+  user: User;
+  driveAccessToken: string | null;
+}
+
+/**
+ * Signs in via Firebase Google Auth popup.
+ * Requests Google Drive read-only + app file scopes so Drive API v3 calls work cleanly.
+ */
+export async function signInWithGoogle(includeDriveScopes = true): Promise<GoogleAuthSession> {
+  const provider = new GoogleAuthProvider();
+  if (includeDriveScopes) {
+    provider.addScope(GOOGLE_DRIVE_READONLY_SCOPE);
+    provider.addScope(GOOGLE_DRIVE_FILE_SCOPE);
+  }
+  provider.setCustomParameters({
+    prompt: 'consent',
+    access_type: 'online',
+  });
+
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  const driveAccessToken = credential?.accessToken ?? null;
+
+  if (driveAccessToken) {
+    persistDriveToken(driveAccessToken);
+  }
+
+  return {
+    user: result.user,
+    driveAccessToken,
+  };
+}
+
+export async function fetchGoogleDriveToken(forceRefresh = false): Promise<string> {
+  if (!forceRefresh) {
+    const existing = getGoogleDriveAccessToken();
+    if (existing) return existing;
+  }
+
+  const session = await signInWithGoogle(true);
+  if (!session.driveAccessToken) {
+    throw new Error('Google Drive access token was not granted. Please allow Drive permissions during sign-in.');
+  }
+  return session.driveAccessToken;
+}
+
+export async function signOutFirebase(): Promise<void> {
+  clearGoogleDriveAccessToken();
+  await signOut(auth);
+}
+
+export function subscribeToAuthState(callback: (user: User | null) => void): () => void {
+  return onAuthStateChanged(auth, (user) => {
+    if (!user) {
+      clearGoogleDriveAccessToken();
+    }
+    callback(user);
+  });
+}
+
+export function getCurrentUser(): User | null {
+  return auth.currentUser;
+}

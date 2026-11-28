@@ -1,0 +1,51 @@
+{
+  "entities": {
+    "Note": {
+      "title": "Note",
+      "description": "User Markdown note document",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 256 },
+        "content": { "type": "string", "maxLength": 1048576 },
+        "notebook": { "type": "string", "maxLength": 128 },
+        "tags": { "type": "array" },
+        "pinned": { "type": "boolean" },
+        "trash": { "type": "boolean" },
+        "updatedAt": { "type": "number" },
+        "rev": { "type": "number" },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "title", "content", "userId"]
+    },
+    "NoteVersion": {
+      "title": "NoteVersion",
+      "description": "Automatic or pinned milestone version snapshot of a note",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "noteId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 256 },
+        "body": { "type": "string", "maxLength": 1048576 },
+        "savedAt": { "type": "number" },
+        "triggerType": {
+          "type": "string",
+          "enum": ["auto", "manual", "pre-sync", "restore"]
+        },
+        "isPinned": { "type": "boolean" },
+        "userId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "noteId", "title", "body", "savedAt", "triggerType", "isPinned", "userId"]
+    }
+  },
+  "firestore": {
+    "/notes/{noteId}": {
+      "schema": "Note",
+      "description": "User notes collection for cloud sync"
+    },
+    "/notes/{noteId}/versions/{versionId}": {
+      "schema": "NoteVersion",
+      "description": "Per-note version history snapshots (unpinned auto snapshots pruned beyond 20 most recent)"
+    }
+  }
+}

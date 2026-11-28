@@ -1,0 +1,178 @@
+export interface NoteRevision {
+  rev: number;
+  updatedAt: number;
+  title: string;
+  content: string;
+}
+
+export type NoteVersionTriggerType = 'auto' | 'manual' | 'pre-sync' | 'restore';
+
+export interface NoteVersion {
+  id: string;
+  noteId: string;
+  title: string;
+  body: string;
+  savedAt: number;
+  triggerType: NoteVersionTriggerType;
+  isPinned: boolean;
+  userId?: string;
+}
+
+export interface Note {
+  id: string;
+  title: string;
+  content: string;
+  notebook: string; // e.g. "Work/Projects", "Personal", "Inbox"
+  tags: string[]; // e.g. ["ideas", "todo"]
+  pinned: boolean;
+  trash: boolean;
+  updatedAt: number;
+  createdAt?: number;
+  rev: number;
+  // Joplin note options
+  isTodo?: boolean;
+  todoCompleted?: boolean;
+  todoDue?: number | null;
+  author?: string;
+  sourceUrl?: string;
+  locked?: boolean;
+  history?: NoteRevision[];
+}
+
+export type NoteSortBy = 'updatedAt' | 'createdAt' | 'title' | 'words';
+export type NoteSortOrder = 'desc' | 'asc';
+
+export interface EditorPreferences {
+  fontSize: number;
+  lineNumbers: boolean;
+  wordWrap: boolean;
+  spellCheck: boolean;
+  showRichToolbar: boolean;
+  sortBy: NoteSortBy;
+  sortOrder: NoteSortOrder;
+  pinnedFirst: boolean;
+}
+
+export type ShortcutCategory = 'app' | 'note' | 'markdown';
+
+export type ShortcutActionId =
+  | 'app.commandPalette'
+  | 'app.globalTasks'
+  | 'app.knowledgeGraph'
+  | 'app.vaultStats'
+  | 'app.syncNow'
+  | 'app.toggleSidebar'
+  | 'app.toggleNoteList'
+  | 'app.toggleInspector'
+  | 'app.cycleLayout'
+  | 'app.openOptions'
+  | 'note.newNote'
+  | 'note.newTodo'
+  | 'note.toggleTodoDone'
+  | 'note.duplicate'
+  | 'note.togglePin'
+  | 'note.toggleLock'
+  | 'note.properties'
+  | 'note.findInNote'
+  | 'note.exportMarkdown'
+  | 'md.bold'
+  | 'md.italic'
+  | 'md.strikethrough'
+  | 'md.highlight'
+  | 'md.inlineCode'
+  | 'md.codeBlock'
+  | 'md.h1'
+  | 'md.h2'
+  | 'md.h3'
+  | 'md.bulletList'
+  | 'md.orderedList'
+  | 'md.checkbox'
+  | 'md.blockquote'
+  | 'md.link'
+  | 'md.wikilink'
+  | 'md.image'
+  | 'md.table'
+  | 'md.hr'
+  | 'md.mathInline'
+  | 'md.mathBlock'
+  | 'md.mermaid'
+  | 'md.callout'
+  | 'md.footnote'
+  | 'md.subscript'
+  | 'md.superscript'
+  | 'md.toc'
+  | 'md.timestamp';
+
+export interface ShortcutDefinition {
+  id: ShortcutActionId;
+  label: string;
+  category: ShortcutCategory;
+  defaultKeys: string;
+  defaultHotstring?: string;
+  description: string;
+}
+
+export type ShortcutMap = Record<ShortcutActionId, string>;
+export type HotstringMap = Record<ShortcutActionId, string>;
+
+export interface CustomHotstring {
+  id: string;
+  trigger: string;
+  replacement: string;
+  description?: string;
+}
+
+export type SyncTargetType = 'local' | 'gdrive' | 'onedrive' | 'dropbox' | 'webdav' | 's3' | 'firebase' | 'none';
+
+export interface SyncConfig {
+  target: SyncTargetType;
+  autoSync: boolean;
+  syncIntervalMinutes: number;
+  e2eeEnabled: boolean;
+  e2eePassphrase?: string;
+  // Provider specific settings
+  localFolderPath?: string;
+  gdriveAccessToken?: string;
+  gdriveFolderId?: string;
+  gdriveFolderName?: string;
+  oneDriveAccessToken?: string;
+  dropboxAccessToken?: string;
+  webdavUrl?: string;
+  webdavUser?: string;
+  webdavPass?: string;
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3AccessKey?: string;
+  s3SecretKey?: string;
+}
+
+export interface SyncProgress {
+  active: boolean;
+  phase: 'idle' | 'scanning' | 'downloading' | 'uploading' | 'importing' | 'done' | 'error';
+  current: number;
+  total: number;
+  percentage: number;
+  message: string;
+}
+
+export interface DriveFolder {
+  id: string;
+  name: string;
+  modifiedTime?: string;
+}
+
+export interface TaskItem {
+  id: string;
+  noteId: string;
+  noteTitle: string;
+  text: string;
+  completed: boolean;
+  lineIndex: number;
+}
+
+export interface BacklinkInfo {
+  sourceNoteId: string;
+  sourceTitle: string;
+  snippet: string;
+}

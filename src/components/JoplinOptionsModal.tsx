@@ -1,0 +1,605 @@
+import React, { useState, useEffect } from 'react';
+import {
+  X,
+  Sliders,
+  Keyboard,
+  RotateCcw,
+  Search,
+  AlertTriangle,
+  Eraser,
+  Sparkles,
+  Plus,
+  Trash2,
+} from 'lucide-react';
+import {
+  CustomHotstring,
+  EditorPreferences,
+  HotstringMap,
+  NoteSortBy,
+  NoteSortOrder,
+  ShortcutActionId,
+  ShortcutCategory,
+  ShortcutMap,
+} from '../types/note';
+import {
+  DEFAULT_CUSTOM_HOTSTRINGS,
+  DEFAULT_EDITOR_PREFS,
+  SHORTCUT_DEFINITIONS,
+  getDefaultHotstringMap,
+  getDefaultShortcutMap,
+  normalizeComboFromEvent,
+} from '../services/shortcuts';
+
+interface JoplinOptionsModalProps {
+  isOpen: boolean;
+  initialTab?: 'options' | 'shortcuts' | 'hotstrings';
+  onClose: () => void;
+  editorPrefs: EditorPreferences;
+  onUpdateEditorPrefs: (next: EditorPreferences) => void;
+  shortcuts: ShortcutMap;
+  onUpdateShortcuts: (next: ShortcutMap) => void;
+  hotstrings: HotstringMap;
+  onUpdateHotstrings: (next: HotstringMap) => void;
+  customHotstrings: CustomHotstring[];
+  onUpdateCustomHotstrings: (next: CustomHotstring[]) => void;
+}
+
+export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
+  isOpen,
+  initialTab = 'shortcuts',
+  onClose,
+  editorPrefs,
+  onUpdateEditorPrefs,
+  shortcuts,
+  onUpdateShortcuts,
+  hotstrings,
+  onUpdateHotstrings,
+  customHotstrings,
+  onUpdateCustomHotstrings,
+}) => {
+  const [tab, setTab] = useState<'options' | 'shortcuts' | 'hotstrings'>(initialTab);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory>('all');
+  const [search, setSearch] = useState('');
+  const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
+  const [conflictMsg, setConflictMsg] = useState<string | null>(null);
+
+  // New custom snippet form state
+  const [newTrigger, setNewTrigger] = useState('');
+  const [newDescription, setNewDescription] = useState('');
+  const [newReplacement, setNewReplacement] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setTab(initialTab);
+      setConflictMsg(null);
+    }
+  }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    if (!recordingId) return;
+
+    const handleCapture = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setRecordingId(null);
+        return;
+      }
+
+      const combo = normalizeComboFromEvent(e);
+      if (!combo) return;
+
+      const conflict = SHORTCUT_DEFINITIONS.find(
+        def => def.id !== recordingId && shortcuts[def.id]?.toLowerCase() === combo.toLowerCase()
+      );
+      if (conflict) {
+        setConflictMsg(`"${combo}" was reassigned from "${conflict.label}".`);
+        const next = { ...shortcuts, [conflict.id]: '', [recordingId]: combo };
+        onUpdateShortcuts(next);
+      } else {
+        setConflictMsg(null);
+        onUpdateShortcuts({ ...shortcuts, [recordingId]: combo });
+      }
+      setRecordingId(null);
+    };
+
+    window.addEventListener('keydown', handleCapture, true);
+    return () => window.removeEventListener('keydown', handleCapture, true);
+  }, [recordingId, shortcuts, onUpdateShortcuts]);
+
+  if (!isOpen) return null;
+
+  const handleHotstringChange = (id: ShortcutActionId, rawVal: string) => {
+    const val = rawVal.replace(/\s/g, '');
+    if (val.length >= 2) {
+      const actionConflict = SHORTCUT_DEFINITIONS.find(
+        def => def.id !== id && (hotstrings[def.id] || '').trim() === val
+      );
+      const snippetConflict = customHotstrings.find(item => item.trigger.trim() === val);
+      if (actionConflict) {
+        setConflictMsg(`Hotstring "${val}" is already assigned to "${actionConflict.label}".`);
+      } else if (snippetConflict) {
+        setConflictMsg(`Hotstring "${val}" conflicts with custom snippet "${snippetConflict.trigger}".`);
+      } else {
+        setConflictMsg(null);
+      }
+    } else {
+      setConflictMsg(null);
+    }
+    onUpdateHotstrings({ ...hotstrings, [id]: val });
+  };
+
+  const handleAddCustomHotstring = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanTrigger = newTrigger.trim();
+    if (cleanTrigger.length < 2 || !newReplacement) return;
+
+    const existingIdx = customHotstrings.findIndex(c => c.trigger.trim() === cleanTrigger);
+    const entry: CustomHotstring = {
+      id: existingIdx >= 0 ? customHotstrings[existingIdx].id : `hs_${Date.now()}`,
+      trigger: cleanTrigger,
+      replacement: newReplacement,
+      description: newDescription.trim() || undefined,
+    };
+
+    const next =
+      existingIdx >= 0
+        ? customHotstrings.map((c, idx) => (idx === existingIdx ? entry : c))
+        : [...customHotstrings, entry];
+
+    onUpdateCustomHotstrings(next);
+    setNewTrigger('');
+    setNewDescription('');
+    setNewReplacement('');
+  };
+
+  const filteredShortcuts = SHORTCUT_DEFINITIONS.filter(def => {
+    if (categoryFilter !== 'all' && def.category !== categoryFilter) return false;
+    if (search.trim()) {
+      const q = search.toLowerCase();
+      return (
+        def.label.toLowerCase().includes(q) ||
+        def.description.toLowerCase().includes(q) ||
+        (shortcuts[def.id] || '').toLowerCase().includes(q) ||
+        (hotstrings[def.id] || '').toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  return (
+    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+        {/* Header */}
+        <div className="p-4 border-b border-zinc-800 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-bold text-white text-sm">
+            <Sliders size={17} className="text-cyan-400" />
+            <span>Joplin Note Options, Hotkeys & Hotstrings</span>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* Mode Tabs */}
+        <div className="px-4 py-2.5 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2 bg-zinc-950/40">
+          <div className="flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
+            <button
+              onClick={() => setTab('options')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                tab === 'options' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Sliders size={13} /> Note & Editor Options
+            </button>
+            <button
+              onClick={() => setTab('shortcuts')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                tab === 'shortcuts' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Keyboard size={13} /> Hotkeys & Hotstrings ({SHORTCUT_DEFINITIONS.length})
+            </button>
+            <button
+              onClick={() => setTab('hotstrings')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                tab === 'hotstrings' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Sparkles size={13} /> Custom Snippets ({customHotstrings.length})
+            </button>
+          </div>
+
+          {tab === 'shortcuts' && (
+            <button
+              onClick={() => {
+                onUpdateShortcuts(getDefaultShortcutMap());
+                onUpdateHotstrings(getDefaultHotstringMap());
+                setConflictMsg(null);
+              }}
+              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs flex items-center gap-1.5 transition"
+            >
+              <RotateCcw size={12} /> Reset All Defaults
+            </button>
+          )}
+          {tab === 'options' && (
+            <button
+              onClick={() => onUpdateEditorPrefs(DEFAULT_EDITOR_PREFS)}
+              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs flex items-center gap-1.5 transition"
+            >
+              <RotateCcw size={12} /> Reset Options
+            </button>
+          )}
+          {tab === 'hotstrings' && (
+            <button
+              onClick={() => onUpdateCustomHotstrings(DEFAULT_CUSTOM_HOTSTRINGS)}
+              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs flex items-center gap-1.5 transition"
+            >
+              <RotateCcw size={12} /> Reset Default Snippets
+            </button>
+          )}
+        </div>
+
+        {/* Content */}
+        <div className="flex-1 overflow-y-auto p-5 text-xs text-zinc-300 space-y-5">
+          {tab === 'options' && (
+            <div className="space-y-5">
+              {/* Editor Behavior */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
+                <div className="font-semibold text-white text-sm">Markdown Editor Preferences</div>
+
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-zinc-200">Editor Font Size</div>
+                    <div className="text-zinc-500">Adjust CodeMirror Markdown text size ({editorPrefs.fontSize}px)</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={12}
+                      max={22}
+                      value={editorPrefs.fontSize}
+                      onChange={e => onUpdateEditorPrefs({ ...editorPrefs, fontSize: Number(e.target.value) })}
+                      className="accent-cyan-500"
+                    />
+                    <span className="font-mono text-white w-10 text-right tabular-nums">{editorPrefs.fontSize}px</span>
+                  </div>
+                </div>
+
+                {[
+                  { key: 'showRichToolbar', title: 'Show Joplin Rich Markdown Toolbar', desc: 'Display formatting, math, Mermaid, table, and insert controls above the editor' },
+                  { key: 'wordWrap', title: 'Soft Word Wrap', desc: 'Wrap long Markdown lines cleanly inside the editor viewport' },
+                  { key: 'lineNumbers', title: 'Show Line Numbers', desc: 'Display line number gutter in the Markdown editor' },
+                  { key: 'spellCheck', title: 'Browser Spellcheck', desc: 'Highlight spelling errors while writing Markdown notes' },
+                ].map(item => (
+                  <label key={item.key} className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                    <div>
+                      <div className="font-medium text-zinc-200">{item.title}</div>
+                      <div className="text-zinc-500">{item.desc}</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(editorPrefs[item.key as keyof EditorPreferences])}
+                      onChange={e =>
+                        onUpdateEditorPrefs({ ...editorPrefs, [item.key]: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {/* Joplin Note List Sorting */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
+                <div className="font-semibold text-white text-sm">Note List Sorting & Display</div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-zinc-400 font-medium">Sort Notes By</label>
+                    <select
+                      value={editorPrefs.sortBy}
+                      onChange={e =>
+                        onUpdateEditorPrefs({ ...editorPrefs, sortBy: e.target.value as NoteSortBy })
+                      }
+                      className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
+                    >
+                      <option value="updatedAt">Updated Date</option>
+                      <option value="createdAt">Created Date</option>
+                      <option value="title">Title (Alphabetical)</option>
+                      <option value="words">Word Count</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-zinc-400 font-medium">Sort Direction</label>
+                    <select
+                      value={editorPrefs.sortOrder}
+                      onChange={e =>
+                        onUpdateEditorPrefs({ ...editorPrefs, sortOrder: e.target.value as NoteSortOrder })
+                      }
+                      className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
+                    >
+                      <option value="desc">Descending (Newest / Z–A / Most)</option>
+                      <option value="asc">Ascending (Oldest / A–Z / Least)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">Keep Pinned / Favorite Notes on Top</div>
+                    <div className="text-zinc-500">Always group pinned notes above regular notes in the note list</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={editorPrefs.pinnedFirst}
+                    onChange={e => onUpdateEditorPrefs({ ...editorPrefs, pinnedFirst: e.target.checked })}
+                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'shortcuts' && (
+            <div className="space-y-4">
+              {/* Hotstring Quick Info */}
+              <div className="bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3">
+                <div>
+                  <span className="font-semibold text-white">Dual Trigger Support:</span> Trigger any tool with a{' '}
+                  <span className="font-mono bg-zinc-900 px-1.5 py-0.5 rounded text-cyan-300">Hotkey Combo</span> (like{' '}
+                  <span className="font-mono">Ctrl+Shift+-</span>) OR type its{' '}
+                  <span className="font-mono bg-zinc-900 px-1.5 py-0.5 rounded text-emerald-300">Hotstring</span> directly in the editor (like{' '}
+                  <span className="font-mono text-emerald-300">;l;</span> for Horizontal Divider).
+                </div>
+              </div>
+
+              {/* Filter bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1 p-1 bg-zinc-950 border border-zinc-800 rounded-lg">
+                  {([
+                    { id: 'all', label: 'All' },
+                    { id: 'markdown', label: 'Rich Markdown Tools' },
+                    { id: 'note', label: 'Note Options' },
+                    { id: 'app', label: 'Workspace' },
+                  ] as { id: 'all' | ShortcutCategory; label: string }[]).map(c => (
+                    <button
+                      key={c.id}
+                      onClick={() => setCategoryFilter(c.id)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition ${
+                        categoryFilter === c.id ? 'bg-zinc-800 text-cyan-400' : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="relative w-60">
+                  <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={e => setSearch(e.target.value)}
+                    placeholder="Search tool, hotkey, or ;hotstring;..."
+                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
+              {conflictMsg && (
+                <div className="bg-amber-500/10 border border-amber-500/30 text-amber-300 px-3 py-2 rounded-lg flex items-center gap-2">
+                  <AlertTriangle size={14} className="shrink-0" />
+                  <span>{conflictMsg}</span>
+                </div>
+              )}
+
+              {/* Column Header */}
+              <div className="border border-zinc-800 rounded-xl divide-y divide-zinc-800/80 bg-zinc-950/60 overflow-hidden">
+                <div className="hidden md:grid grid-cols-[1fr_195px_185px] gap-3 px-4 py-2 bg-zinc-900/80 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  <span>Command</span>
+                  <span>Hotkey Combination</span>
+                  <span>Typed Hotstring</span>
+                </div>
+
+                {filteredShortcuts.map(def => {
+                  const isRecording = recordingId === def.id;
+                  const currentKey = shortcuts[def.id] || '';
+                  const currentHotstring = hotstrings[def.id] || '';
+                  const defaultHotstring = def.defaultHotstring || '';
+                  const isCustomKey = currentKey !== def.defaultKeys;
+                  const isCustomHs = currentHotstring !== defaultHotstring;
+
+                  return (
+                    <div
+                      key={def.id}
+                      className="flex flex-col md:grid md:grid-cols-[1fr_195px_185px] md:items-center gap-2.5 px-4 py-2.5 hover:bg-zinc-900/50 transition"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-white flex items-center gap-2">
+                          <span>{def.label}</span>
+                          {(isCustomKey || isCustomHs) && (
+                            <span className="text-[10px] text-cyan-400 font-normal">Customized</span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 truncate">{def.description}</div>
+                      </div>
+
+                      {/* Hotkey Combo */}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setRecordingId(isRecording ? null : def.id)}
+                          className={`w-[132px] px-2.5 py-1.5 rounded-lg font-mono text-xs border text-center truncate transition ${
+                            isRecording
+                              ? 'bg-cyan-600/20 border-cyan-400 text-cyan-300 animate-pulse'
+                              : currentKey
+                              ? 'bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-cyan-500'
+                              : 'bg-zinc-900/50 border-zinc-800 text-zinc-500 hover:border-zinc-600'
+                          }`}
+                          title="Click and press new shortcut key combo"
+                        >
+                          {isRecording ? 'Press keys...' : currentKey || 'Unassigned'}
+                        </button>
+                        {currentKey && (
+                          <button
+                            type="button"
+                            onClick={() => onUpdateShortcuts({ ...shortcuts, [def.id]: '' })}
+                            className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-red-400"
+                            title="Clear hotkey"
+                          >
+                            <Eraser size={12} />
+                          </button>
+                        )}
+                        {isCustomKey && (
+                          <button
+                            type="button"
+                            onClick={() => onUpdateShortcuts({ ...shortcuts, [def.id]: def.defaultKeys })}
+                            className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-white"
+                            title={`Reset hotkey (${def.defaultKeys})`}
+                          >
+                            <RotateCcw size={12} />
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Hotstring Input */}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <input
+                          type="text"
+                          value={currentHotstring}
+                          onChange={e => handleHotstringChange(def.id, e.target.value)}
+                          placeholder="e.g. ;l;"
+                          className={`w-[122px] px-2.5 py-1.5 rounded-lg font-mono text-xs border bg-zinc-900 focus:outline-none focus:border-emerald-500 transition ${
+                            currentHotstring
+                              ? 'border-emerald-500/40 text-emerald-300'
+                              : 'border-zinc-800 text-zinc-400 placeholder-zinc-600'
+                          }`}
+                          title="Type this sequence (min 2 chars, no spaces) in the editor to trigger automatically"
+                        />
+                        {currentHotstring && (
+                          <button
+                            type="button"
+                            onClick={() => handleHotstringChange(def.id, '')}
+                            className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-red-400"
+                            title="Clear hotstring"
+                          >
+                            <Eraser size={12} />
+                          </button>
+                        )}
+                        {isCustomHs && (
+                          <button
+                            type="button"
+                            onClick={() => handleHotstringChange(def.id, defaultHotstring)}
+                            className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-500 hover:text-white"
+                            title={`Reset hotstring (${defaultHotstring || 'none'})`}
+                          >
+                            <RotateCcw size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {tab === 'hotstrings' && (
+            <div className="space-y-5">
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+                <div className="font-semibold text-white text-sm">Create Custom Text-Expansion Hotstring</div>
+                <p className="text-zinc-400">
+                  Type a custom trigger (like <span className="font-mono text-emerald-300">;meet;</span> or{' '}
+                  <span className="font-mono text-emerald-300">;sig;</span>) anywhere in the Markdown editor to expand it into reusable templates or snippets.
+                </p>
+
+                <form onSubmit={handleAddCustomHotstring} className="space-y-3 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-zinc-400 font-medium">Trigger String (min 2 chars)</label>
+                      <input
+                        type="text"
+                        required
+                        value={newTrigger}
+                        onChange={e => setNewTrigger(e.target.value.replace(/\s/g, ''))}
+                        placeholder="e.g. ;sig; or ::adr"
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 font-mono text-emerald-300 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-zinc-400 font-medium">Description (optional)</label>
+                      <input
+                        type="text"
+                        value={newDescription}
+                        onChange={e => setNewDescription(e.target.value)}
+                        placeholder="e.g. Email signature block"
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-zinc-400 font-medium">Replacement Markdown Text</label>
+                    <textarea
+                      required
+                      rows={3}
+                      value={newReplacement}
+                      onChange={e => setNewReplacement(e.target.value)}
+                      placeholder="Markdown text or template to insert when the trigger is typed..."
+                      className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 font-mono text-white focus:outline-none focus:border-cyan-500"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={newTrigger.trim().length < 2 || !newReplacement}
+                    className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  >
+                    <Plus size={14} /> Add Custom Hotstring
+                  </button>
+                </form>
+              </div>
+
+              <div className="border border-zinc-800 rounded-xl divide-y divide-zinc-800 bg-zinc-950/60">
+                {customHotstrings.length === 0 ? (
+                  <div className="p-6 text-center text-zinc-500">No custom snippets configured yet.</div>
+                ) : (
+                  customHotstrings.map(item => (
+                    <div key={item.id} className="p-4 flex items-start justify-between gap-4">
+                      <div className="space-y-1.5 flex-1 min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 px-2 py-0.5 rounded">
+                            {item.trigger}
+                          </span>
+                          {item.description && (
+                            <span className="text-zinc-400 text-xs truncate">{item.description}</span>
+                          )}
+                        </div>
+                        <pre className="text-[11px] font-mono text-zinc-300 bg-zinc-900/80 border border-zinc-800 rounded-lg p-2.5 whitespace-pre-wrap break-words">
+                          {item.replacement}
+                        </pre>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdateCustomHotstrings(customHotstrings.filter(c => c.id !== item.id))
+                        }
+                        className="p-1.5 hover:bg-red-500/10 rounded-lg text-zinc-500 hover:text-red-400 shrink-0"
+                        title="Delete custom hotstring"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

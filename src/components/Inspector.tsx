@@ -1,0 +1,180 @@
+import React, { useMemo } from 'react';
+import { FileText, Link2, BookOpen, Clock, Hash, PanelRightClose } from 'lucide-react';
+import { Note, BacklinkInfo } from '../types/note';
+
+interface InspectorProps {
+  isOpen: boolean;
+  onToggleOpen: () => void;
+  activeNote: Note | null;
+  outgoingWikilinks: string[];
+  incomingBacklinks: BacklinkInfo[];
+  onSelectNoteByTitle: (title: string) => void;
+  onOpenStatsModal: () => void;
+}
+
+export const Inspector: React.FC<InspectorProps> = ({
+  isOpen,
+  onToggleOpen,
+  activeNote,
+  outgoingWikilinks,
+  incomingBacklinks,
+  onSelectNoteByTitle,
+  onOpenStatsModal,
+}) => {
+  // Word count, characters, lines, sentences, paragraphs & reading time
+  const stats = useMemo(() => {
+    const text = activeNote?.content || '';
+    const trimmed = text.trim();
+    const words = trimmed ? trimmed.split(/\s+/).length : 0;
+    const chars = text.length;
+    const charsNoSpaces = text.replace(/\s/g, '').length;
+    const lines = text ? text.split('\n').length : 0;
+    const paragraphs = trimmed ? trimmed.split(/\n\s*\n/).filter(Boolean).length : 0;
+    const sentences = trimmed ? trimmed.split(/[.!?]+(?:\s|$)/).filter(s => s.trim().length > 0).length : 0;
+    const readTime = words === 0 ? 0 : Math.max(1, Math.ceil(words / 200));
+    return { words, chars, charsNoSpaces, lines, paragraphs, sentences, readTime };
+  }, [activeNote]);
+
+  // Table of Contents
+  const toc = useMemo(() => {
+    const text = activeNote?.content || '';
+    const lines = text.split('\n');
+    const headings: { level: number; text: string }[] = [];
+    lines.forEach(line => {
+      const match = line.match(/^(#{1,3})\s+(.+)$/);
+      if (match) {
+        headings.push({ level: match[1].length, text: match[2] });
+      }
+    });
+    return headings;
+  }, [activeNote]);
+
+  if (!isOpen || !activeNote) return null;
+
+  return (
+    <>
+      <div
+        onClick={onToggleOpen}
+        className="md:hidden fixed inset-0 bg-black/60 z-30"
+        aria-hidden="true"
+      />
+      <div className="fixed inset-y-0 right-0 z-40 md:static md:z-auto w-72 max-w-[85vw] bg-zinc-900 border-l border-zinc-800 flex flex-col h-full text-zinc-300 text-xs select-none shadow-2xl md:shadow-none">
+        {/* Inspector Header */}
+        <div className="p-3 border-b border-zinc-800 flex items-center justify-between font-semibold text-white">
+          <span className="flex items-center gap-1.5"><FileText size={14} className="text-cyan-400" /> Note Inspector</span>
+          <button onClick={onToggleOpen} className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white" title="Close Inspector">
+            <PanelRightClose size={15} />
+          </button>
+        </div>
+
+      <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        {/* Statistics */}
+        <div className="bg-zinc-950/60 p-3 rounded-lg border border-zinc-800/80 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider">Note Statistics</span>
+            <button
+              onClick={onOpenStatsModal}
+              className="text-[10px] text-cyan-400 hover:underline font-medium"
+            >
+              Vault Stats →
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-2 text-center tabular-nums">
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.words.toLocaleString()}</div>
+              <div className="text-[10px] text-zinc-500">Words</div>
+            </div>
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.chars.toLocaleString()}</div>
+              <div className="text-[10px] text-zinc-500">Chars</div>
+            </div>
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.readTime}m</div>
+              <div className="text-[10px] text-zinc-500">Read</div>
+            </div>
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.lines.toLocaleString()}</div>
+              <div className="text-[10px] text-zinc-500">Lines</div>
+            </div>
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.paragraphs.toLocaleString()}</div>
+              <div className="text-[10px] text-zinc-500">Paras</div>
+            </div>
+            <div className="bg-zinc-900 p-2 rounded">
+              <div className="text-white font-bold text-sm font-mono">{stats.sentences.toLocaleString()}</div>
+              <div className="text-[10px] text-zinc-500">Sentences</div>
+            </div>
+          </div>
+          <div className="text-[10px] text-zinc-500 flex justify-between px-0.5 tabular-nums">
+            <span>No spaces: {stats.charsNoSpaces.toLocaleString()}</span>
+            <span>Rev {activeNote.rev}</span>
+          </div>
+        </div>
+
+        {/* Table of Contents */}
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1">
+            <BookOpen size={13} /> Table of Contents
+          </div>
+          {toc.length === 0 ? (
+            <div className="text-zinc-500 text-[11px] italic">No headings found</div>
+          ) : (
+            <div className="space-y-1 pl-1">
+              {toc.map((h, i) => (
+                <div
+                  key={i}
+                  style={{ paddingLeft: `${(h.level - 1) * 12}px` }}
+                  className="text-zinc-400 hover:text-cyan-400 cursor-pointer truncate py-0.5"
+                >
+                  • {h.text}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Outgoing Links */}
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1">
+            <Link2 size={13} /> Outgoing WikiLinks ({outgoingWikilinks.length})
+          </div>
+          {outgoingWikilinks.length === 0 ? (
+            <div className="text-zinc-500 text-[11px] italic">No outgoing links</div>
+          ) : (
+            <div className="space-y-1">
+              {outgoingWikilinks.map((link, i) => (
+                <button
+                  key={i}
+                  onClick={() => onSelectNoteByTitle(link)}
+                  className="w-full text-left text-cyan-400 hover:underline truncate py-1 px-2 rounded hover:bg-zinc-800/50"
+                >
+                  [[{link}]]
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Incoming Backlinks */}
+        <div>
+          <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1">
+            <Hash size={13} /> Incoming Backlinks ({incomingBacklinks.length})
+          </div>
+          {incomingBacklinks.length === 0 ? (
+            <div className="text-zinc-500 text-[11px] italic">No incoming backlinks</div>
+          ) : (
+            <div className="space-y-2">
+              {incomingBacklinks.map((b, i) => (
+                <div key={i} className="bg-zinc-950/50 p-2.5 rounded-lg border border-zinc-800/80">
+                  <div className="font-semibold text-white mb-1">{b.sourceTitle}</div>
+                  <p className="text-[11px] text-zinc-400 line-clamp-2">{b.snippet}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+      </div>
+    </>
+  );
+};

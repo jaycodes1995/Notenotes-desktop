@@ -1,0 +1,102 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidNote(data, noteId) {
+      return data.keys().hasAll(['id', 'title', 'content', 'userId']) &&
+             data.keys().hasOnly(['id', 'title', 'content', 'notebook', 'tags', 'pinned', 'trash', 'updatedAt', 'rev', 'userId']) &&
+             isValidId(data.id) &&
+             data.id == noteId &&
+             data.title is string && data.title.size() <= 256 &&
+             data.content is string && data.content.size() <= 1048576 &&
+             (!('notebook' in data) || (data.notebook is string && data.notebook.size() <= 128)) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 50 && (data.tags.size() == 0 || data.tags[0] is string))) &&
+             (!('pinned' in data) || data.pinned is bool) &&
+             (!('trash' in data) || data.trash is bool) &&
+             (!('updatedAt' in data) || data.updatedAt is number) &&
+             (!('rev' in data) || data.rev is number) &&
+             data.userId is string && data.userId.size() <= 128 &&
+             data.userId == request.auth.uid;
+    }
+
+    function isValidNoteVersion(data, noteId, versionId) {
+      return data.keys().hasAll(['id', 'noteId', 'title', 'body', 'savedAt', 'triggerType', 'isPinned', 'userId']) &&
+             data.keys().hasOnly(['id', 'noteId', 'title', 'body', 'savedAt', 'triggerType', 'isPinned', 'userId']) &&
+             isValidId(data.id) &&
+             data.id == versionId &&
+             isValidId(data.noteId) &&
+             data.noteId == noteId &&
+             data.title is string && data.title.size() <= 256 &&
+             data.body is string && data.body.size() <= 1048576 &&
+             data.savedAt is number && data.savedAt > 0 &&
+             data.triggerType in ['auto', 'manual', 'pre-sync', 'restore'] &&
+             data.isPinned is bool &&
+             data.userId is string && data.userId.size() <= 128 &&
+             data.userId == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    match /notes/{noteId} {
+      allow get: if isSignedIn() && isValidId(noteId) && existing().userId == request.auth.uid;
+      allow list: if isSignedIn() && existing().userId == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(noteId) && isValidNote(incoming(), noteId);
+      allow update: if isSignedIn() &&
+        isValidId(noteId) &&
+        isValidNote(incoming(), noteId) &&
+        existing().userId == request.auth.uid &&
+        incoming().userId == existing().userId &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['title', 'content', 'notebook', 'tags', 'pinned', 'trash', 'updatedAt', 'rev']);
+      allow delete: if isSignedIn() && isValidId(noteId) && existing().userId == request.auth.uid;
+
+      match /versions/{versionId} {
+        allow get: if isSignedIn() &&
+          isValidId(noteId) &&
+          isValidId(versionId) &&
+          existing().userId == request.auth.uid &&
+          get(/databases/$(database)/documents/notes/$(noteId)).data.userId == request.auth.uid;
+        allow list: if isSignedIn() &&
+          existing().userId == request.auth.uid &&
+          existing().noteId == noteId;
+        allow create: if isSignedIn() &&
+          isValidId(noteId) &&
+          isValidId(versionId) &&
+          isValidNoteVersion(incoming(), noteId, versionId) &&
+          getAfter(/databases/$(database)/documents/notes/$(noteId)).data.userId == request.auth.uid;
+        allow update: if isSignedIn() &&
+          isValidId(noteId) &&
+          isValidId(versionId) &&
+          isValidNoteVersion(incoming(), noteId, versionId) &&
+          existing().userId == request.auth.uid &&
+          incoming().userId == existing().userId &&
+          incoming().id == existing().id &&
+          incoming().noteId == existing().noteId &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isPinned']) &&
+          get(/databases/$(database)/documents/notes/$(noteId)).data.userId == request.auth.uid;
+        allow delete: if isSignedIn() &&
+          isValidId(noteId) &&
+          isValidId(versionId) &&
+          existing().userId == request.auth.uid &&
+          get(/databases/$(database)/documents/notes/$(noteId)).data.userId == request.auth.uid;
+      }
+    }
+  }
+}

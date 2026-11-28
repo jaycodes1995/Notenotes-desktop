@@ -1,0 +1,6 @@
+{
+  "name": "NoteNotes Desktop",
+  "description": "Ultra-fast, local-first Markdown note-taking app with multi-cloud sync, E2EE, knowledge graph, and command palette.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
