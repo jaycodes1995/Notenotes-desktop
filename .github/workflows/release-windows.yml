@@ -69,7 +69,7 @@ jobs:
           if (-not $conf.plugins.updater) { $conf.plugins | Add-Member -MemberType NoteProperty -Name "updater" -Value ([PSCustomObject]@{}) -Force }
           $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "endpoints" -Value @("https://github.com/$repo/releases/latest/download/latest.json") -Force
           $pubKey = "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}"
-          if (-not $pubKey) {
+          if (-not $pubKey) 
           $pubKey = "${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}"}
           if ($pubKey) {
           $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "pubkey" -Value $pubKey -Force}}
