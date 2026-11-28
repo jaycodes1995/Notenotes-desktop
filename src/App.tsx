@@ -164,6 +164,7 @@ export default function App() {
         isOpen={vault.isSyncModalOpen} onClose={() => vault.setIsSyncModalOpen(false)} syncConfig={vault.syncConfig} onUpdateSyncConfig={vault.updateSyncConfig}
         onTriggerSync={vault.triggerSync} onBackupToGoogleDrive={vault.backupToGoogleDrive} driveBackupStatus={vault.driveBackupStatus}
         onScanGoogleDrive={vault.scanAndImportGoogleDrive} onImportCloudDirectory={vault.importCloudDriveDirectory}
+        onImportSpecificDriveFiles={vault.importSpecificGoogleDriveFiles} notebooks={vault.notebooks}
         isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} notes={vault.notes} onImportNotes={vault.importNotesBatch} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}

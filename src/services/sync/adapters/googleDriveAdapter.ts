@@ -23,6 +23,25 @@ export interface CloudImportResult {
   skippedItems?: ImportSkippedItem[];
 }
 
+export interface DriveBrowseFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  modifiedTime?: string;
+}
+
+export interface DriveFolderContents {
+  folders: DriveFolder[];
+  files: DriveBrowseFile[];
+}
+
+export interface DriveFolderSearchResult {
+  id: string;
+  name: string;
+  path: string;
+  modifiedTime?: string;
+}
+
 export const DEFAULT_DRIVE_BACKUP_FOLDER = 'NoteNotes_Backup';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
@@ -180,44 +199,120 @@ async function resolveCanonicalDriveRootId(token: string): Promise<string> {
   return 'root';
 }
 
-export async function listDriveFolders(token: string, parentId = 'root'): Promise<DriveFolder[]> {
+export async function listDriveFolderContents(
+  token: string,
+  parentId = 'root'
+): Promise<DriveFolderContents> {
+  const isSharedRoot = parentId === '__shared__';
+  const q = isSharedRoot
+    ? `sharedWithMe = true and trashed = false`
+    : `'${parentId.replace(/'/g, "\\'")}' in parents and trashed = false`;
+
+  const entries = await fetchDriveFilesPaginated(token, q);
+
   const folders: DriveFolder[] = [];
-  let pageToken: string | undefined;
+  const files: DriveBrowseFile[] = [];
+  const seenFolderIds = new Set<string>();
+  const seenFileIds = new Set<string>();
 
-  do {
-    const q = `'${parentId.replace(/'/g, "\\'")}' in parents and (mimeType = '${FOLDER_MIME}' or mimeType = '${SHORTCUT_MIME}') and trashed = false`;
-    const params = new URLSearchParams({
-      q,
-      fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents,shortcutDetails(targetId,targetMimeType))',
-      pageSize: '1000',
-      orderBy: 'name',
-      supportsAllDrives: 'true',
-      includeItemsFromAllDrives: 'true',
-    });
-    if (pageToken) {
-      params.set('pageToken', pageToken);
-    }
+  for (const entry of entries) {
+    if (isHiddenDotName(entry.name)) continue;
 
-    const res = await fetchDriveWithRetry(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, token);
-    if (!res.ok) {
-      const errorText = await res.text();
-      throw new Error(`Failed to list Google Drive folders (${res.status}): ${errorText}`);
-    }
+    const effectiveId =
+      entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetId
+        ? entry.shortcutDetails.targetId
+        : entry.id;
+    const effectiveMime =
+      entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetMimeType
+        ? entry.shortcutDetails.targetMimeType
+        : entry.mimeType;
 
-    const data = await res.json();
-    for (const f of (data.files || []) as DriveFileEntry[]) {
-      const isFolder = f.mimeType === FOLDER_MIME || f.shortcutDetails?.targetMimeType === FOLDER_MIME;
-      if (!isFolder || isHiddenDotName(f.name)) continue;
+    if (effectiveMime === FOLDER_MIME) {
+      if (seenFolderIds.has(effectiveId)) continue;
+      seenFolderIds.add(effectiveId);
       folders.push({
-        id: f.mimeType === SHORTCUT_MIME && f.shortcutDetails?.targetId ? f.shortcutDetails.targetId : f.id,
+        id: effectiveId,
+        name: entry.name,
+        modifiedTime: entry.modifiedTime,
+      });
+    } else if (isSupportedNoteEntry(entry.name, effectiveMime)) {
+      if (seenFileIds.has(effectiveId)) continue;
+      seenFileIds.add(effectiveId);
+      files.push({
+        id: effectiveId,
+        name: entry.name,
+        mimeType: effectiveMime,
+        modifiedTime: entry.modifiedTime,
+      });
+    }
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+
+  return { folders, files };
+}
+
+export async function listDriveFolders(token: string, parentId = 'root'): Promise<DriveFolder[]> {
+  const { folders } = await listDriveFolderContents(token, parentId);
+  return folders;
+}
+
+export async function listAllDriveFolders(
+  token: string,
+  searchQuery = ''
+): Promise<DriveFolderSearchResult[]> {
+  const [canonicalRootId, allFolders] = await Promise.all([
+    resolveCanonicalDriveRootId(token),
+    fetchDriveFilesPaginated(token, `mimeType = '${FOLDER_MIME}' and trashed = false`),
+  ]);
+
+  const byId = new Map<string, DriveFileEntry>();
+  for (const f of allFolders) {
+    if (!isHiddenDotName(f.name)) {
+      byId.set(f.id, f);
+    }
+  }
+
+  const pathCache = new Map<string, string>();
+  const buildPath = (id: string, visited = new Set<string>()): string => {
+    if (pathCache.has(id)) return pathCache.get(id)!;
+    if (visited.has(id)) return '';
+    visited.add(id);
+
+    const entry = byId.get(id);
+    if (!entry) return '';
+
+    const parentId = entry.parents?.[0];
+    if (!parentId || parentId === canonicalRootId || parentId === 'root') {
+      const p = `My Drive/${entry.name}`;
+      pathCache.set(id, p);
+      return p;
+    }
+
+    const parentPath = byId.has(parentId) ? buildPath(parentId, visited) : 'Shared / Other';
+    const full = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+    pathCache.set(id, full);
+    return full;
+  };
+
+  const qLower = searchQuery.trim().toLowerCase();
+  const results: DriveFolderSearchResult[] = [];
+
+  for (const f of byId.values()) {
+    const fullPath = buildPath(f.id) || f.name;
+    if (!qLower || f.name.toLowerCase().includes(qLower) || fullPath.toLowerCase().includes(qLower)) {
+      results.push({
+        id: f.id,
         name: f.name,
+        path: fullPath,
         modifiedTime: f.modifiedTime,
       });
     }
-    pageToken = data.nextPageToken;
-  } while (pageToken);
+  }
 
-  return folders;
+  results.sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+  return results;
 }
 
 export async function ensureNoteNotesDriveFolder(
@@ -298,10 +393,12 @@ export async function scanDriveDirectoryForImport(
   };
 
   // Step 1: Resolve canonical root ID (if 'root') and fetch ALL non-trashed folders & shortcuts
-  const [canonicalRootId, allFolders, allShortcuts] = await Promise.all([
+  const isSharedRoot = folderId === '__shared__';
+  const [canonicalRootId, allFolders, allShortcuts, sharedRootContents] = await Promise.all([
     folderId === 'root' ? resolveCanonicalDriveRootId(token) : Promise.resolve(folderId),
     fetchDriveFilesPaginated(token, `mimeType = '${FOLDER_MIME}' and trashed = false`),
     fetchDriveFilesPaginated(token, `mimeType = '${SHORTCUT_MIME}' and trashed = false`),
+    isSharedRoot ? listDriveFolderContents(token, '__shared__') : Promise.resolve(null),
   ]);
 
   // Step 2: Build full parent-child tree in memory
@@ -338,12 +435,19 @@ export async function scanDriveDirectoryForImport(
   const discoveredFolders = new Set<string>();
   const folderPathById = new Map<string, string>();
   const visitedFolderIds = new Set<string>();
-  const rootNotebookLabel = folderId === 'root' ? 'Google Drive' : folderName;
+  const rootNotebookLabel =
+    folderId === 'root' ? 'Google Drive' : isSharedRoot ? 'Shared with me' : folderName;
   discoveredFolders.add(rootNotebookLabel);
 
-  const queue: { id: string; notebookPath: string }[] = [
-    { id: canonicalRootId, notebookPath: rootNotebookLabel },
-  ];
+  const queue: { id: string; notebookPath: string }[] = isSharedRoot
+    ? (sharedRootContents?.folders || []).map((f) => {
+        const clean = f.name.replace(/\//g, '-').trim() || 'Shared Folder';
+        const path = `${rootNotebookLabel}/${clean}`;
+        discoveredFolders.add(path);
+        return { id: f.id, notebookPath: path };
+      })
+    : [{ id: canonicalRootId, notebookPath: rootNotebookLabel }];
+
   if (folderId === 'root' && canonicalRootId !== 'root') {
     queue.push({ id: 'root', notebookPath: rootNotebookLabel });
   }
@@ -384,7 +488,7 @@ export async function scanDriveDirectoryForImport(
   }
 
   const allTargetFolderIds = Array.from(visitedFolderIds);
-  const rootIdCount = folderId === 'root' && canonicalRootId !== 'root' ? 2 : 1;
+  const rootIdCount = isSharedRoot ? 0 : folderId === 'root' && canonicalRootId !== 'root' ? 2 : 1;
   const scannedSubfoldersCount = Math.max(0, allTargetFolderIds.length - rootIdCount);
 
   onProgress?.({
@@ -407,6 +511,22 @@ export async function scanDriveDirectoryForImport(
 
   const discovered: DiscoveredDriveNote[] = [];
   const seenNoteKeys = new Set<string>();
+
+  if (isSharedRoot && sharedRootContents?.files?.length) {
+    for (const f of sharedRootContents.files) {
+      const dedupeKey = `${f.id}:::${rootNotebookLabel}`;
+      if (seenNoteKeys.has(dedupeKey)) continue;
+      seenNoteKeys.add(dedupeKey);
+      discovered.push({
+        id: f.id,
+        name: f.name,
+        mimeType: f.mimeType,
+        notebook: rootNotebookLabel,
+        modifiedTime: f.modifiedTime,
+      });
+    }
+  }
+
   const totalChunks = Math.max(1, Math.ceil(allTargetFolderIds.length / FOLDER_QUERY_BATCH_SIZE));
 
   for (let start = 0; start < allTargetFolderIds.length; start += FOLDER_QUERY_BATCH_SIZE) {
@@ -558,6 +678,67 @@ export async function scanDriveDirectoryForImport(
     folders: Array.from(discoveredFolders),
     failedCount: failedDownloads,
     scannedSubfoldersCount,
+    skippedItems,
+  };
+}
+
+export async function importSpecificDriveFiles(
+  token: string,
+  files: DriveBrowseFile[],
+  notebookName = 'Google Drive',
+  onProgress?: (progress: SyncProgress) => void
+): Promise<CloudImportResult> {
+  if (files.length === 0) {
+    return { notes: [], folders: [], failedCount: 0, scannedSubfoldersCount: 0, skippedItems: [] };
+  }
+
+  const targetNotebook = notebookName.trim() || 'Google Drive';
+  const importedNotes: Note[] = [];
+  const skippedItems: ImportSkippedItem[] = [];
+  let completed = 0;
+  let failedCount = 0;
+
+  for (let start = 0; start < files.length; start += DOWNLOAD_BATCH_SIZE) {
+    const batch = files.slice(start, start + DOWNLOAD_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (item) => {
+        const text = await downloadDriveNoteText(token, item.id, item.mimeType);
+        completed++;
+
+        if (text !== null) {
+          const fallbackTitle = item.name.replace(EXTRA_MARKDOWN_EXT_RE, '').trim() || 'Untitled Note';
+          const parsed = parseMarkdownToNote(text, fallbackTitle, targetNotebook, 'gdrive', item.modifiedTime, {
+            preserveNotebook: true,
+            uniqueSeed: `gdrive_${item.id}:::${targetNotebook}/${item.name}`,
+          });
+          parsed.driveFileId = item.id;
+          importedNotes.push(parsed);
+        } else {
+          failedCount++;
+          skippedItems.push({
+            name: item.name,
+            folderPath: targetNotebook,
+            reason: 'Failed to download note content from Google Drive (rate limit or permissions)',
+          });
+        }
+
+        onProgress?.({
+          active: true,
+          phase: 'downloading',
+          current: completed,
+          total: files.length,
+          percentage: Math.round((completed / files.length) * 100),
+          message: `Downloading (${completed}/${files.length}): ${item.name}`,
+        });
+      })
+    );
+  }
+
+  return {
+    notes: importedNotes,
+    folders: [targetNotebook],
+    failedCount,
+    scannedSubfoldersCount: 0,
     skippedItems,
   };
 }

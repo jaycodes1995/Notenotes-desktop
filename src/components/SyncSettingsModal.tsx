@@ -16,6 +16,13 @@ import {
   ChevronRight,
   ArrowLeft,
   CopyCheck,
+  FileText,
+  Search,
+  Check,
+  CheckSquare,
+  Square,
+  Users,
+  HardDrive,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -29,7 +36,13 @@ import {
   SyncTargetType,
 } from '../types/note';
 import { exportVaultZip, importVaultZip } from '../services/sync/zipBackup';
-import { googleDriveAdapter, listDriveFolders } from '../services/sync/adapters/googleDriveAdapter';
+import {
+  DriveBrowseFile,
+  DriveFolderSearchResult,
+  googleDriveAdapter,
+  listAllDriveFolders,
+  listDriveFolderContents,
+} from '../services/sync/adapters/googleDriveAdapter';
 import { oneDriveAdapter } from '../services/sync/adapters/oneDriveAdapter';
 import { dropboxAdapter } from '../services/sync/adapters/dropboxAdapter';
 import { webdavAdapter } from '../services/sync/adapters/webdavAdapter';
@@ -40,6 +53,7 @@ import {
   subscribeToAuthState,
   getCurrentUser,
   getGoogleDriveAccessToken,
+  getGoogleDriveTokenScope,
   fetchGoogleDriveToken,
 } from '../services/auth/firebaseAuth';
 
@@ -61,8 +75,15 @@ interface SyncSettingsModalProps {
     provider: 'gdrive' | 'onedrive' | 'dropbox',
     folderRef?: string,
     folderName?: string,
+    tokenOverride?: string,
+    destinationNotebook?: string
+  ) => Promise<CloudDirectoryImportSummary>;
+  onImportSpecificDriveFiles?: (
+    files: DriveBrowseFile[],
+    notebookName?: string,
     tokenOverride?: string
   ) => Promise<CloudDirectoryImportSummary>;
+  notebooks?: string[];
   isSyncing: boolean;
   syncProgress: SyncProgress;
   notes: Note[];
@@ -84,6 +105,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   driveBackupStatus,
   onScanGoogleDrive,
   onImportCloudDirectory,
+  onImportSpecificDriveFiles,
+  notebooks = [],
   isSyncing,
   syncProgress,
   notes,
@@ -98,8 +121,22 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [currentUser, setCurrentUser] = useState<User | null>(getCurrentUser());
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(Boolean(getGoogleDriveAccessToken()));
+  const [hasFullDriveToken, setHasFullDriveToken] = useState<boolean>(getGoogleDriveTokenScope() === 'full');
+  const [manualTokenInput, setManualTokenInput] = useState<string>('');
   const [driveFolders, setDriveFolders] = useState<DriveFolder[]>([]);
+  const [driveFiles, setDriveFiles] = useState<DriveBrowseFile[]>([]);
+  const [selectedDriveFileIds, setSelectedDriveFileIds] = useState<Set<string>>(new Set());
   const [folderStack, setFolderStack] = useState<{ id: string; name: string }[]>([{ id: 'root', name: 'My Drive' }]);
+  const [selectedImportFolder, setSelectedImportFolder] = useState<{ id: string; name: string; path: string }>({
+    id: 'root',
+    name: 'My Drive',
+    path: 'My Drive',
+  });
+  const [folderSearchQuery, setFolderSearchQuery] = useState<string>('');
+  const [folderSearchResults, setFolderSearchResults] = useState<DriveFolderSearchResult[] | null>(null);
+  const [searchingAllFolders, setSearchingAllFolders] = useState<boolean>(false);
+  const [destinationMode, setDestinationMode] = useState<'preserve' | 'custom'>('preserve');
+  const [customDestNotebook, setCustomDestNotebook] = useState<string>('Inbox');
   const [loadingFolders, setLoadingFolders] = useState<boolean>(false);
   const [driveError, setDriveError] = useState<string | null>(null);
   const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
@@ -113,9 +150,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   }, [syncConfig]);
 
   useEffect(() => {
+    if (isOpen) {
+      setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
+      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
     const unsub = subscribeToAuthState((user) => {
       setCurrentUser(user);
       setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
+      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
     });
     return () => unsub();
   }, []);
@@ -123,6 +168,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   if (!isOpen) return null;
 
   const currentFolder = folderStack[folderStack.length - 1];
+  const availableNotebooks = Array.from(
+    new Set([
+      'Inbox',
+      ...notebooks,
+      ...notes.filter((n) => !n.trash).map((n) => n.notebook).filter(Boolean),
+    ])
+  ).sort();
 
   const handleSave = () => {
     onUpdateSyncConfig(config);
@@ -152,6 +204,34 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
+  const clearLegacySavedDriveToken = () => {
+    if (config.gdriveAccessToken) {
+      const cleaned = { ...config, gdriveAccessToken: undefined };
+      setConfig(cleaned);
+      onUpdateSyncConfig(cleaned);
+    }
+  };
+
+  const getFullDriveImportToken = async (forceConsent = false): Promise<string> => {
+    const manual = manualTokenInput.trim();
+    if (manual) return manual;
+
+    const existingFull = getGoogleDriveAccessToken('full');
+    if (existingFull && !forceConsent) {
+      setHasDriveToken(true);
+      setHasFullDriveToken(true);
+      clearLegacySavedDriveToken();
+      return existingFull;
+    }
+
+    const token = await fetchGoogleDriveToken(forceConsent, 'full');
+    setCurrentUser(getCurrentUser());
+    setHasDriveToken(true);
+    setHasFullDriveToken(true);
+    clearLegacySavedDriveToken();
+    return token;
+  };
+
   const handleGoogleSignIn = async (scopeMode: 'backup' | 'full' = 'backup') => {
     setDriveError(null);
     try {
@@ -159,11 +239,19 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       setCurrentUser(session.user);
       if (session.driveAccessToken) {
         setHasDriveToken(true);
-        const updated = { ...config, gdriveAccessToken: session.driveAccessToken };
+        setHasFullDriveToken(getGoogleDriveTokenScope() === 'full' || scopeMode === 'full');
+      }
+      // Never persist OAuth access tokens into IndexedDB syncConfig so a backup-only
+      // drive.file token never blocks full Drive folder browsing later.
+      if (config.gdriveAccessToken) {
+        const updated = { ...config, gdriveAccessToken: undefined };
         setConfig(updated);
         onUpdateSyncConfig(updated);
       }
       setTestStatus('success');
+      if (scopeMode === 'full') {
+        await handleBrowseDriveFolders('root', [{ id: 'root', name: 'My Drive' }], false, session.driveAccessToken || undefined);
+      }
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Google Sign-In failed.');
       setTestStatus('failed');
@@ -174,24 +262,40 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     await signOutFirebase();
     setCurrentUser(null);
     setHasDriveToken(false);
+    setHasFullDriveToken(false);
+    setManualTokenInput('');
     setDriveFolders([]);
+    setDriveFiles([]);
+    setSelectedDriveFileIds(new Set());
+    setFolderSearchResults(null);
+    setFolderStack([{ id: 'root', name: 'My Drive' }]);
+    setSelectedImportFolder({ id: 'root', name: 'My Drive', path: 'My Drive' });
+    clearLegacySavedDriveToken();
     setTestStatus('idle');
   };
 
-  const handleBrowseDriveFolders = async (targetFolderId = 'root', newStack?: { id: string; name: string }[]) => {
+  const handleBrowseDriveFolders = async (
+    targetFolderId = 'root',
+    newStack?: { id: string; name: string }[],
+    forceConsent = false,
+    explicitToken?: string
+  ) => {
     setDriveError(null);
     setLoadingFolders(true);
+    setFolderSearchResults(null);
     try {
-      const token =
-        config.gdriveAccessToken?.trim() ||
-        getGoogleDriveAccessToken('full') ||
-        (await fetchGoogleDriveToken(false, 'full'));
-      setHasDriveToken(true);
-      const folders = await listDriveFolders(token, targetFolderId);
-      setDriveFolders(folders);
+      const token = explicitToken || (await getFullDriveImportToken(forceConsent));
+      const contents = await listDriveFolderContents(token, targetFolderId);
+      setDriveFolders(contents.folders);
+      setDriveFiles(contents.files);
+      setSelectedDriveFileIds(new Set());
+      const activeStack = newStack || folderStack;
       if (newStack) {
         setFolderStack(newStack);
       }
+      const activeTail = activeStack[activeStack.length - 1] || { id: targetFolderId, name: 'My Drive' };
+      const fullPath = activeStack.map((s) => s.name).join(' / ');
+      setSelectedImportFolder({ id: activeTail.id, name: activeTail.name, path: fullPath });
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Could not load Google Drive folders.');
     } finally {
@@ -209,16 +313,73 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     void handleBrowseDriveFolders(folder.id, nextStack);
   };
 
-  const handleNavigateUp = () => {
-    if (folderStack.length <= 1) return;
-    const nextStack = folderStack.slice(0, -1);
-    const parent = nextStack[nextStack.length - 1];
+  const handleSelectFolderRow = (folder: { id: string; name: string }, explicitPath?: string) => {
+    const path = explicitPath || [...folderStack.map((s) => s.name), folder.name].join(' / ');
+    setSelectedImportFolder({ id: folder.id, name: folder.name, path });
     setConfig((prev) => ({
       ...prev,
-      gdriveFolderId: parent.id === 'root' ? undefined : parent.id,
-      gdriveFolderName: parent.name,
+      gdriveFolderId: folder.id === 'root' ? undefined : folder.id,
+      gdriveFolderName: folder.name,
     }));
-    void handleBrowseDriveFolders(parent.id, nextStack);
+  };
+
+  const handleJumpBreadcrumb = (idx: number) => {
+    const nextStack = folderStack.slice(0, idx + 1);
+    const target = nextStack[nextStack.length - 1];
+    setConfig((prev) => ({
+      ...prev,
+      gdriveFolderId: target.id === 'root' || target.id === '__shared__' ? undefined : target.id,
+      gdriveFolderName: target.name,
+    }));
+    void handleBrowseDriveFolders(target.id, nextStack);
+  };
+
+  const handleNavigateUp = () => {
+    if (folderStack.length <= 1) return;
+    handleJumpBreadcrumb(folderStack.length - 2);
+  };
+
+  const handleSearchAllDriveFolders = async () => {
+    setDriveError(null);
+    setSearchingAllFolders(true);
+    try {
+      const token = await getFullDriveImportToken(false);
+      const results = await listAllDriveFolders(token, folderSearchQuery);
+      setFolderSearchResults(results);
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Could not search Google Drive folders.');
+    } finally {
+      setSearchingAllFolders(false);
+    }
+  };
+
+  const handleOpenSearchResult = (res: DriveFolderSearchResult) => {
+    const isShared = res.path.startsWith('Shared');
+    const rootEntry = isShared ? { id: '__shared__', name: 'Shared with me' } : { id: 'root', name: 'My Drive' };
+    const nextStack = [rootEntry, { id: res.id, name: res.name }];
+    setConfig((prev) => ({
+      ...prev,
+      gdriveFolderId: res.id,
+      gdriveFolderName: res.name,
+    }));
+    void handleBrowseDriveFolders(res.id, nextStack);
+  };
+
+  const toggleDriveFileSelection = (fileId: string) => {
+    setSelectedDriveFileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) next.delete(fileId);
+      else next.add(fileId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllDriveFiles = () => {
+    if (selectedDriveFileIds.size === driveFiles.length) {
+      setSelectedDriveFileIds(new Set());
+    } else {
+      setSelectedDriveFileIds(new Set(driveFiles.map((f) => f.id)));
+    }
   };
 
   const handleScanAndImport = async (importEntireDrive = false) => {
@@ -226,9 +387,14 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setImportSummary(null);
     setImportDetails(null);
     try {
-      onUpdateSyncConfig(config);
+      clearLegacySavedDriveToken();
+      const token = await getFullDriveImportToken(false);
+      const destNotebook =
+        destinationMode === 'custom' && customDestNotebook.trim()
+          ? customDestNotebook.trim()
+          : undefined;
       if (importEntireDrive) {
-        const res = await onImportCloudDirectory('gdrive', 'root', 'Google Drive', config.gdriveAccessToken);
+        const res = await onImportCloudDirectory('gdrive', 'root', 'My Drive', token, destNotebook);
         setImportDetails(res);
         setImportSummary(
           `Google Drive import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
@@ -236,9 +402,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           }${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}.`
         );
       } else {
-        const scanId = config.gdriveFolderId || (folderStack.length > 1 ? currentFolder.id : undefined);
-        const scanName = config.gdriveFolderName || (folderStack.length > 1 ? currentFolder.name : 'NoteNotes');
-        const res = await onImportCloudDirectory('gdrive', scanId, scanName, config.gdriveAccessToken);
+        const scanId = selectedImportFolder.id || 'root';
+        const scanName = selectedImportFolder.name || 'My Drive';
+        const res = await onImportCloudDirectory('gdrive', scanId, scanName, token, destNotebook);
         setImportDetails(res);
         setImportSummary(
           `Google Drive "${scanName}" import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
@@ -251,13 +417,40 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
+  const handleImportSelectedFiles = async () => {
+    if (!onImportSpecificDriveFiles || selectedDriveFileIds.size === 0) return;
+    setDriveError(null);
+    setImportSummary(null);
+    setImportDetails(null);
+    try {
+      const token = await getFullDriveImportToken(false);
+      const checkedFiles = driveFiles.filter((f) => selectedDriveFileIds.has(f.id));
+      const destNotebook =
+        destinationMode === 'custom' && customDestNotebook.trim()
+          ? customDestNotebook.trim()
+          : currentFolder.id === 'root' || currentFolder.id === '__shared__'
+          ? 'Inbox'
+          : currentFolder.name;
+      const res = await onImportSpecificDriveFiles(checkedFiles, destNotebook, token);
+      setImportDetails(res);
+      setImportSummary(
+        `Imported ${checkedFiles.length} selected file(s) into "${destNotebook}": ${res.importedCount} new, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
+          res.failedCount > 0 ? `, ${res.failedCount} failed` : ''
+        }.`
+      );
+      setSelectedDriveFileIds(new Set());
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Failed to import selected Drive files.');
+    }
+  };
+
   const handleBackupToGoogleDrive = async () => {
     setDriveError(null);
     setImportSummary(null);
     setImportDetails(null);
     try {
       onUpdateSyncConfig(config);
-      const res = await onBackupToGoogleDrive(config.gdriveAccessToken);
+      const res = await onBackupToGoogleDrive(manualTokenInput.trim() || undefined);
       setImportSummary(
         res.backedUpCount > 0
           ? `Backed up ${res.backedUpCount} note${res.backedUpCount === 1 ? '' : 's'} to NoteNotes_Backup${
@@ -276,7 +469,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     try {
       onUpdateSyncConfig(config);
       if (!onCreateDatedSnapshot) return;
-      const res = await onCreateDatedSnapshot(config.gdriveAccessToken);
+      const res = await onCreateDatedSnapshot(manualTokenInput.trim() || undefined);
       setImportSummary(
         `Created dated snapshot folder "${res.snapshotFolderName}" inside NoteNotes_Backup containing ${res.backedUpCount} note(s)${
           res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''
@@ -478,7 +671,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   </span>
                   {config.target === 'gdrive' && (
                     <span className="text-[11px] text-cyan-300">
-                      {hasDriveToken || config.gdriveAccessToken ? 'Drive token ready' : 'Token needed'}
+                      {hasFullDriveToken
+                        ? 'Full Drive + Backup Ready'
+                        : hasDriveToken
+                        ? 'Backup Ready (Authorize Full Drive below to browse all folders)'
+                        : 'Token needed'}
                     </span>
                   )}
                 </div>
@@ -570,26 +767,176 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 </label>
               </div>
 
-              {/* Manual Import Folder Panel (Explicit One-Time Pull) */}
+              {/* Manual Import Folder Panel (Any My Drive / Shared Folder or Specific .md Files) */}
               <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-white flex items-center gap-1.5">
-                    <FolderSearch size={15} className="text-cyan-400" /> Manual Import from Google Drive (One-Time)
-                  </span>
-                  <button
-                    onClick={() => handleBrowseDriveFolders(currentFolder.id)}
-                    disabled={loadingFolders}
-                    className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
-                  >
-                    <RefreshCw size={12} className={loadingFolders ? 'animate-spin text-cyan-400' : ''} />
-                    {driveFolders.length > 0 ? 'Refresh Folders' : 'Browse Drive Folders'}
-                  </button>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-white flex items-center gap-1.5">
+                      <FolderSearch size={15} className="text-cyan-400" /> Import Any Google Drive Folder or .md Files
+                    </span>
+                    <p className="text-[11px] text-zinc-400 mt-0.5">
+                      Browse <strong className="text-zinc-200">My Drive</strong> or <strong className="text-zinc-200">Shared with me</strong>, search any folder by name, or select specific <code className="text-cyan-300">.md</code> files to import.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {!hasFullDriveToken && (
+                      <button
+                        type="button"
+                        onClick={() => handleGoogleSignIn('full')}
+                        className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                        title="Grant read/browse access to all folders in Google Drive"
+                      >
+                        <FolderSearch size={12} /> Authorize Full Drive
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleBrowseDriveFolders(currentFolder.id, folderStack, !hasFullDriveToken)}
+                      disabled={loadingFolders}
+                      className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
+                    >
+                      <RefreshCw size={12} className={loadingFolders ? 'animate-spin text-cyan-400' : ''} />
+                      {driveFolders.length > 0 || driveFiles.length > 0 ? 'Refresh' : 'Browse Drive Folders'}
+                    </button>
+                  </div>
                 </div>
 
+                {/* Location Switcher & Global Folder Search */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleBrowseDriveFolders('root', [{ id: 'root', name: 'My Drive' }], !hasFullDriveToken)
+                    }
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition ${
+                      folderStack[0]?.id === 'root' && !folderSearchResults
+                        ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    <HardDrive size={12} /> My Drive
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleBrowseDriveFolders(
+                        '__shared__',
+                        [{ id: '__shared__', name: 'Shared with me' }],
+                        !hasFullDriveToken
+                      )
+                    }
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition ${
+                      folderStack[0]?.id === '__shared__' && !folderSearchResults
+                        ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                        : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    <Users size={12} /> Shared with me
+                  </button>
+                  <div className="flex-1 min-w-[190px] flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
+                      <input
+                        type="text"
+                        placeholder="Search any folder in Drive..."
+                        value={folderSearchQuery}
+                        onChange={(e) => setFolderSearchQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleSearchAllDriveFolders();
+                          }
+                        }}
+                        className="w-full bg-zinc-900 border border-zinc-800 rounded-lg pl-7 pr-2.5 py-1.5 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleSearchAllDriveFolders()}
+                      disabled={searchingAllFolders}
+                      className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition"
+                    >
+                      {searchingAllFolders ? 'Searching...' : 'Find Folders'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Global Search Results */}
+                {folderSearchResults !== null && (
+                  <div className="border border-cyan-500/30 rounded-lg bg-zinc-900/90 overflow-hidden">
+                    <div className="px-3 py-1.5 bg-zinc-950/70 border-b border-zinc-800 flex items-center justify-between text-[11px]">
+                      <span className="text-cyan-300 font-medium">
+                        Found {folderSearchResults.length} folder{folderSearchResults.length === 1 ? '' : 's'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setFolderSearchResults(null)}
+                        className="text-zinc-400 hover:text-white"
+                      >
+                        Close Search
+                      </button>
+                    </div>
+                    {folderSearchResults.length === 0 ? (
+                      <div className="px-3 py-3 text-[11px] text-zinc-400">
+                        No matching folders found in Google Drive.
+                      </div>
+                    ) : (
+                      <div className="max-h-44 overflow-y-auto divide-y divide-zinc-800/60">
+                        {folderSearchResults.map((res) => {
+                          const isSelected = selectedImportFolder.id === res.id;
+                          return (
+                            <div
+                              key={res.id}
+                              className={`flex items-center justify-between gap-2 px-3 py-2 text-[11px] ${
+                                isSelected ? 'bg-cyan-500/10' : 'hover:bg-zinc-800/70'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleOpenSearchResult(res)}
+                                className="flex-1 min-w-0 text-left flex items-center gap-2"
+                                title="Open this folder"
+                              >
+                                <Folder size={13} className="text-cyan-400 shrink-0" />
+                                <div className="truncate">
+                                  <div className="text-zinc-100 font-medium truncate">{res.name}</div>
+                                  <div className="text-[10px] text-zinc-500 truncate">{res.path}</div>
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectFolderRow(res, res.path)}
+                                  className={`px-2 py-1 rounded text-[10px] font-medium flex items-center gap-1 transition ${
+                                    isSelected
+                                      ? 'bg-cyan-600 text-white'
+                                      : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                                  }`}
+                                >
+                                  {isSelected && <Check size={10} />}
+                                  {isSelected ? 'Selected' : 'Select'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenSearchResult(res)}
+                                  className="px-2 py-1 rounded text-[10px] bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
+                                >
+                                  Open
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Breadcrumb */}
-                <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 bg-zinc-900 px-3 py-2 rounded-lg border border-zinc-800">
+                <div className="flex flex-wrap items-center gap-1 text-[11px] text-zinc-400 bg-zinc-900 px-3 py-2 rounded-lg border border-zinc-800">
                   {folderStack.length > 1 && (
                     <button
+                      type="button"
                       onClick={handleNavigateUp}
                       className="p-1 hover:bg-zinc-800 rounded text-zinc-300 mr-1"
                       title="Up one folder"
@@ -598,53 +945,195 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     </button>
                   )}
                   {folderStack.map((item, idx) => (
-                    <React.Fragment key={item.id}>
+                    <React.Fragment key={`${item.id}_${idx}`}>
                       {idx > 0 && <ChevronRight size={12} className="text-zinc-600" />}
-                      <span className={idx === folderStack.length - 1 ? 'text-cyan-400 font-semibold' : ''}>
+                      <button
+                        type="button"
+                        onClick={() => handleJumpBreadcrumb(idx)}
+                        className={`hover:text-white transition ${
+                          idx === folderStack.length - 1 ? 'text-cyan-400 font-semibold' : 'text-zinc-400'
+                        }`}
+                      >
                         {item.name}
-                      </span>
+                      </button>
                     </React.Fragment>
                   ))}
                 </div>
 
-                {/* Folder list */}
-                {driveFolders.length > 0 && (
-                  <div className="max-h-36 overflow-y-auto divide-y divide-zinc-800/60 border border-zinc-800 rounded-lg bg-zinc-900/60">
-                    {driveFolders.map((folder) => (
-                      <button
-                        key={folder.id}
-                        onClick={() => handleEnterFolder(folder)}
-                        className="w-full flex items-center justify-between px-3 py-2 hover:bg-zinc-800/80 text-left transition"
-                      >
-                        <span className="flex items-center gap-2 text-zinc-200">
-                          <Folder size={14} className="text-cyan-400" />
-                          {folder.name}
+                {/* Folder & .md File Browser */}
+                {(driveFolders.length > 0 || driveFiles.length > 0) && (
+                  <div className="max-h-56 overflow-y-auto divide-y divide-zinc-800/60 border border-zinc-800 rounded-lg bg-zinc-900/60">
+                    {driveFolders.map((folder) => {
+                      const isSelected = selectedImportFolder.id === folder.id;
+                      return (
+                        <div
+                          key={folder.id}
+                          className={`flex items-center justify-between px-3 py-2 transition ${
+                            isSelected ? 'bg-cyan-500/10' : 'hover:bg-zinc-800/80'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleEnterFolder(folder)}
+                            className="flex-1 min-w-0 flex items-center gap-2 text-left text-zinc-200"
+                          >
+                            <Folder size={14} className="text-cyan-400 shrink-0" />
+                            <span className="truncate font-medium">{folder.name}</span>
+                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleSelectFolderRow(folder)}
+                              className={`px-2 py-1 rounded text-[10px] font-medium flex items-center gap-1 transition ${
+                                isSelected
+                                  ? 'bg-cyan-600 text-white'
+                                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                              }`}
+                            >
+                              {isSelected && <Check size={10} />}
+                              {isSelected ? 'Selected' : 'Select'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleEnterFolder(folder)}
+                              className="p-1 text-zinc-400 hover:text-white rounded hover:bg-zinc-700"
+                              title="Open folder"
+                            >
+                              <ChevronRight size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    {driveFiles.length > 0 && (
+                      <div className="px-3 py-1.5 bg-zinc-950/70 flex items-center justify-between text-[11px] text-zinc-400">
+                        <span>
+                          {driveFiles.length} Markdown / Doc file{driveFiles.length === 1 ? '' : 's'} in this folder
                         </span>
-                        <ChevronRight size={13} className="text-zinc-500" />
-                      </button>
-                    ))}
+                        <button
+                          type="button"
+                          onClick={toggleSelectAllDriveFiles}
+                          className="text-cyan-400 hover:text-cyan-300 font-medium"
+                        >
+                          {selectedDriveFileIds.size === driveFiles.length ? 'Clear Selection' : 'Select All Files'}
+                        </button>
+                      </div>
+                    )}
+
+                    {driveFiles.map((file) => {
+                      const checked = selectedDriveFileIds.has(file.id);
+                      return (
+                        <button
+                          key={file.id}
+                          type="button"
+                          onClick={() => toggleDriveFileSelection(file.id)}
+                          className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left transition ${
+                            checked ? 'bg-cyan-500/10' : 'hover:bg-zinc-800/60'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0 text-zinc-200">
+                            {checked ? (
+                              <CheckSquare size={14} className="text-cyan-400 shrink-0" />
+                            ) : (
+                              <Square size={14} className="text-zinc-500 shrink-0" />
+                            )}
+                            <FileText size={13} className="text-emerald-400 shrink-0" />
+                            <span className="truncate">{file.name}</span>
+                          </span>
+                          <span className="text-[10px] text-zinc-500 shrink-0">
+                            {file.mimeType === 'application/vnd.google-apps.document' ? 'Google Doc' : '.md'}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
 
+                {/* Destination Notebook Option */}
+                <div className="bg-zinc-900/70 border border-zinc-800 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="text-zinc-400 font-medium">Import into NoteNotes:</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 cursor-pointer text-zinc-200">
+                      <input
+                        type="radio"
+                        name="gdriveDestMode"
+                        checked={destinationMode === 'preserve'}
+                        onChange={() => setDestinationMode('preserve')}
+                        className="accent-cyan-500"
+                      />
+                      Preserve Drive folders
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer text-zinc-200">
+                      <input
+                        type="radio"
+                        name="gdriveDestMode"
+                        checked={destinationMode === 'custom'}
+                        onChange={() => setDestinationMode('custom')}
+                        className="accent-cyan-500"
+                      />
+                      Specific notebook:
+                    </label>
+                    {destinationMode === 'custom' && (
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          value={availableNotebooks.includes(customDestNotebook) ? customDestNotebook : '__new__'}
+                          onChange={(e) => {
+                            if (e.target.value !== '__new__') setCustomDestNotebook(e.target.value);
+                          }}
+                          className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-white"
+                        >
+                          {availableNotebooks.map((nb) => (
+                            <option key={nb} value={nb}>
+                              {nb}
+                            </option>
+                          ))}
+                          <option value="__new__">Custom name...</option>
+                        </select>
+                        <input
+                          type="text"
+                          value={customDestNotebook}
+                          onChange={(e) => setCustomDestNotebook(e.target.value)}
+                          placeholder="Notebook name"
+                          className="w-28 bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-white"
+                        />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Action Buttons */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <span className="text-[11px] text-zinc-400">
-                    Import source: <strong className="text-white">{config.gdriveFolderName || (folderStack.length > 1 ? currentFolder.name : 'NoteNotes')}</strong>
+                    Selected folder: <strong className="text-cyan-300">{selectedImportFolder.path}</strong>
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
+                    {selectedDriveFileIds.size > 0 && onImportSpecificDriveFiles && (
+                      <button
+                        type="button"
+                        onClick={handleImportSelectedFiles}
+                        disabled={isSyncing}
+                        className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white px-3 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                      >
+                        <Download size={13} /> Import Checked Files ({selectedDriveFileIds.size})
+                      </button>
+                    )}
                     <button
+                      type="button"
                       onClick={() => handleScanAndImport(true)}
                       disabled={isSyncing}
                       className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                      title="Explicitly scan My Drive folders and import .md notes once"
+                      title="Scan all My Drive folders and subfolders for .md notes"
                     >
                       <FolderSearch size={13} /> Import Entire My Drive
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleScanAndImport(false)}
                       disabled={isSyncing}
-                      className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                      className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
                     >
-                      <Download size={14} /> Import Folder (.md)
+                      <Download size={14} /> Import &ldquo;{selectedImportFolder.name}&rdquo; (.md)
                     </button>
                   </div>
                 </div>
@@ -657,8 +1146,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     <input
                       type="password"
                       placeholder="Optional manual ya29... token"
-                      value={config.gdriveAccessToken || ''}
-                      onChange={e => setConfig({ ...config, gdriveAccessToken: e.target.value })}
+                      value={manualTokenInput}
+                      onChange={(e) => setManualTokenInput(e.target.value)}
                       className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
                     />
                   </div>

@@ -31,11 +31,13 @@ import { localFolderAdapter } from '../services/sync/adapters/localFolderAdapter
 import {
   googleDriveAdapter,
   scanDriveDirectoryForImport,
+  importSpecificDriveFiles,
   ensureNoteNotesDriveFolder,
   backupNotesToGoogleDrive,
   backupDatedSnapshotToGoogleDrive,
   DEFAULT_DRIVE_BACKUP_FOLDER,
   DriveBackupUpdate,
+  DriveBrowseFile,
 } from '../services/sync/adapters/googleDriveAdapter';
 import { oneDriveAdapter, scanOneDriveFolderForImport } from '../services/sync/adapters/oneDriveAdapter';
 import { dropboxAdapter, scanDropboxFolderForImport } from '../services/sync/adapters/dropboxAdapter';
@@ -1941,7 +1943,8 @@ export function useNotesVault() {
       provider: 'gdrive' | 'onedrive' | 'dropbox',
       folderRef?: string,
       folderName?: string,
-      tokenOverride?: string
+      tokenOverride?: string,
+      destinationNotebook?: string
     ): Promise<CloudDirectoryImportSummary> => {
       setIsSyncing(true);
       setSyncProgress({
@@ -1966,20 +1969,15 @@ export function useNotesVault() {
         if (provider === 'gdrive') {
           const currentUser = getCurrentUser();
           let token =
+            getGoogleDriveAccessToken('full') ||
             tokenOverride?.trim() ||
-            syncConfig.gdriveAccessToken?.trim() ||
-            getGoogleDriveAccessToken('full');
-          if (!currentUser || !token) {
-            token = await fetchGoogleDriveToken(!currentUser, 'full');
-          }
+            (await fetchGoogleDriveToken(!currentUser, 'full'));
 
-          const isRoot = folderRef === 'root';
+          const isRoot = !folderRef || folderRef === 'root';
           targetLabel = isRoot
             ? 'Google Drive'
-            : folderName || syncConfig.gdriveFolderName || 'NoteNotes';
-          const targetId = isRoot
-            ? 'root'
-            : folderRef || syncConfig.gdriveFolderId || (await ensureNoteNotesDriveFolder(token, 'NoteNotes'));
+            : folderName || syncConfig.gdriveFolderName || 'Google Drive Folder';
+          const targetId = isRoot ? 'root' : folderRef;
 
           result = await scanDriveDirectoryForImport(token, targetId, targetLabel, (progress) => {
             setSyncProgress(progress);
@@ -2004,6 +2002,20 @@ export function useNotesVault() {
           result = await scanDropboxFolderForImport(token, pathToScan, (progress) => {
             setSyncProgress(progress);
           });
+        }
+
+        const cleanDest = destinationNotebook?.trim();
+        if (cleanDest) {
+          const remapPath = (nb: string) => {
+            if (nb === targetLabel) return cleanDest;
+            if (nb.startsWith(`${targetLabel}/`)) return `${cleanDest}${nb.slice(targetLabel.length)}`;
+            return `${cleanDest}/${nb}`;
+          };
+          result = {
+            ...result,
+            folders: Array.from(new Set(result.folders.map(remapPath))),
+            notes: result.notes.map(n => ({ ...n, notebook: remapPath(n.notebook) })),
+          };
         }
 
         if (result.folders.length > 0) {
@@ -2096,6 +2108,98 @@ export function useNotesVault() {
       }
     },
     [syncConfig, registerFoldersBatch, importNotesBatch, cleanVaultDuplicates, showToast]
+  );
+
+  const importSpecificGoogleDriveFiles = useCallback(
+    async (
+      files: DriveBrowseFile[],
+      notebookName = 'Google Drive',
+      tokenOverride?: string
+    ): Promise<CloudDirectoryImportSummary> => {
+      setIsSyncing(true);
+      setSyncProgress({
+        active: true,
+        phase: 'downloading',
+        current: 0,
+        total: files.length,
+        percentage: 5,
+        message: `Downloading ${files.length} selected file(s) from Google Drive...`,
+      });
+
+      try {
+        const currentUser = getCurrentUser();
+        const token =
+          getGoogleDriveAccessToken('full') ||
+          tokenOverride?.trim() ||
+          (await fetchGoogleDriveToken(!currentUser, 'full'));
+
+        const result = await importSpecificDriveFiles(token, files, notebookName, (p) => setSyncProgress(p));
+        if (result.folders.length > 0) {
+          await registerFoldersBatch(result.folders);
+        }
+
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = 0;
+        let removedDuplicatesCount = 0;
+        const failedCount = result.failedCount ?? 0;
+        const combinedSkippedItems: ImportSkippedItem[] = [...(result.skippedItems || [])];
+
+        if (result.notes.length > 0) {
+          const counts = await importNotesBatch(result.notes, {
+            source: 'gdrive',
+            runAutoClean: editorPrefsRef.current.autoCleanDuplicates,
+            showToastOnClean: true,
+          });
+          importedCount = counts.importedCount;
+          updatedCount = counts.updatedCount;
+          skippedCount = counts.skippedCount;
+          removedDuplicatesCount = counts.removedDuplicatesCount;
+          for (const item of counts.skippedItems) {
+            if (combinedSkippedItems.length < 200) {
+              combinedSkippedItems.push(item);
+            }
+          }
+          setSelectedNotebook(result.folders[0] || null);
+          setViewFilter('all');
+          setSelectedTag(null);
+        }
+
+        setSyncProgress({
+          active: false,
+          phase: 'done',
+          current: result.notes.length,
+          total: files.length,
+          percentage: 100,
+          message: `Imported ${importedCount} new, ${updatedCount} updated file(s) into "${notebookName}".`,
+        });
+
+        return {
+          notesCount: result.notes.length,
+          importedCount,
+          updatedCount,
+          skippedCount,
+          removedDuplicatesCount,
+          failedCount,
+          foldersCount: result.folders.length,
+          scannedSubfoldersCount: 0,
+          skippedItems: combinedSkippedItems,
+        };
+      } catch (err) {
+        setSyncProgress({
+          active: false,
+          phase: 'error',
+          current: 0,
+          total: 0,
+          percentage: 0,
+          message: err instanceof Error ? err.message : 'Failed to import selected Google Drive files.',
+        });
+        throw err;
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [registerFoldersBatch, importNotesBatch]
   );
 
   // Scan the 'NoteNotes' (or selected) Google Drive folder for .md files and import them into the vault
@@ -2315,6 +2419,7 @@ export function useNotesVault() {
     driveBackupStatus,
     scanAndImportGoogleDrive,
     importCloudDriveDirectory,
+    importSpecificGoogleDriveFiles,
     importNotesBatch,
     isSyncing,
     syncProgress,

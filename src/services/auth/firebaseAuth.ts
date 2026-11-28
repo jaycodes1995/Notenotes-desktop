@@ -194,6 +194,23 @@ function persistDriveToken(token: string | null, scopeMode: DriveScopeMode | nul
   }
 }
 
+export function getGoogleDriveTokenScope(): DriveScopeMode | null {
+  if (cachedDriveToken && Date.now() < cachedDriveTokenExpiry) {
+    return cachedDriveScopeMode;
+  }
+  try {
+    const storedToken = sessionStorage.getItem(DRIVE_TOKEN_STORAGE_KEY);
+    const storedExpiry = Number(sessionStorage.getItem(DRIVE_TOKEN_EXPIRY_KEY) || '0');
+    const storedScope = (sessionStorage.getItem(DRIVE_TOKEN_SCOPE_KEY) as DriveScopeMode | null) || 'backup';
+    if (storedToken && Date.now() < storedExpiry) {
+      return storedScope;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
 export function getGoogleDriveAccessToken(requiredScope: DriveScopeMode = 'backup'): string | null {
   if (cachedDriveToken && Date.now() < cachedDriveTokenExpiry) {
     if (requiredScope === 'full' && cachedDriveScopeMode === 'backup') {
