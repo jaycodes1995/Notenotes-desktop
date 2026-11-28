@@ -72,10 +72,8 @@ jobs:
          if (-not $pubKey) {
          $pubKey = "${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}"}
          if ($pubKey) {
-         $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "pubkey" -Value $pubKey -Force}
-         
-          }
-          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding UTF8
+         $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "pubkey" -Value $pubKey -Force}}
+         $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding UTF8
 
       - name: Build and publish signed Windows release + latest.json
         uses: tauri-apps/tauri-action@v0.5.2
