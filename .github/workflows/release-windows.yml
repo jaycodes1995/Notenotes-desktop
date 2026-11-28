@@ -83,7 +83,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tauriscript: bun run tauri
+          tauriscript: bun x run @tauri-apps/cli@^1
           tagName: ${{ steps.meta.outputs.tag }}
           releaseName: 'NoteNotes Desktop ${{ steps.meta.outputs.tag }}'
           releaseBody: 'Automated NoteNotes Desktop release (${{ steps.meta.outputs.tag }}) with in-app GitHub auto-updater support.'
