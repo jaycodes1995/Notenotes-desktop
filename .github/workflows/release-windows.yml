@@ -1,9 +1,22 @@
-name: Release Windows Desktop
+name: Release NoteNotes Desktop
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional SemVer version (e.g. 1.0.5). Leave blank to auto-increment.'
+        required: false
+        default: ''
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   release:
@@ -11,8 +24,10 @@ jobs:
       contents: write
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Setup Node
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -22,15 +37,56 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci || npm install
 
-      - name: Build Tauri App
+      - name: Resolve version & configure GitHub updater endpoint
+        id: meta
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref }}"
+          $inputVer = "${{ github.event.inputs.version }}"
+          if ($inputVer -and $inputVer.Trim() -ne "") {
+            $ver = $inputVer.Trim().TrimStart('v')
+          } elseif ($ref.StartsWith("refs/tags/v")) {
+            $ver = $ref.Substring(11)
+          } else {
+            $ver = "1.0.${{ github.run_number }}"
+          }
+          $tag = "v$ver"
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+
+          # Sync package.json version
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          $pkg.version = $ver
+          $pkg | ConvertTo-Json -Depth 10 | Set-Content package.json -Encoding UTF8
+
+          # Sync tauri.conf.json version + GitHub repo updater endpoint + public key
+          $confPath = "src-tauri/tauri.conf.json"
+          $conf = Get-Content $confPath -Raw | ConvertFrom-Json
+          $conf.version = $ver
+          $repo = "${{ github.repository }}"
+          $conf.plugins.updater.endpoints = @("https://github.com/$repo/releases/latest/download/latest.json")
+          $pubKey = "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}"
+          if (-not $pubKey) {
+            $pubKey = "${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}"
+          }
+          if ($pubKey) {
+            $conf.plugins.updater.pubkey = $pubKey
+          }
+          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding UTF8
+
+      - name: Build and publish signed Windows release + latest.json
         uses: tauri-apps/tauri-action@v0.5.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'NoteNotes Desktop v__VERSION__'
-          releaseBody: 'NoteNotes Desktop Windows Release (.msi and .exe)'
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: 'NoteNotes Desktop ${{ steps.meta.outputs.tag }}'
+          releaseBody: 'Automated NoteNotes Desktop release (${{ steps.meta.outputs.tag }}) with in-app GitHub auto-updater support.'
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true

@@ -14,8 +14,19 @@ import {
   RefreshCw,
   Download,
   CheckCircle2,
+  ExternalLink,
+  GitBranch,
 } from 'lucide-react';
-import { AvailableAppUpdate, checkForUpdates, isTauriEnvironment } from '../lib/updater';
+import {
+  AvailableAppUpdate,
+  checkForUpdates,
+  getConfiguredGithubRepo,
+  getCurrentAppVersion,
+  isAutoUpdateCheckEnabled,
+  isTauriEnvironment,
+  setAutoUpdateCheckEnabled,
+  setConfiguredGithubRepo,
+} from '../lib/updater';
 import {
   CustomHotstring,
   EditorPreferences,
@@ -77,6 +88,8 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
+  const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
   const [updateStatusMsg, setUpdateStatusMsg] = useState<{
     tone: 'info' | 'success' | 'error';
     text: string;
@@ -447,26 +460,31 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 )}
               </div>
 
-              {/* Desktop App Auto-Updates (Tauri-Safe) */}
+              {/* GitHub & Desktop App Auto-Updater */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="font-semibold text-white text-sm flex items-center gap-2">
-                      <Download size={15} className="text-cyan-400" />
-                      <span>Desktop App Updates</span>
+                      <GitBranch size={15} className="text-cyan-400" />
+                      <span>GitHub &amp; Desktop Auto-Updater</span>
+                      <span className="text-[11px] font-mono font-normal px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300">
+                        v{getCurrentAppVersion()}
+                      </span>
                     </div>
                     <div className="text-zinc-500 mt-0.5">
-                      Check GitHub releases for new NoteNotes desktop builds and install updates in-place.
+                      Checks your GitHub repository releases whenever you push an update and installs desktop builds in-place.
                     </div>
                   </div>
                   <button
                     type="button"
                     disabled={isCheckingUpdate || isInstallingUpdate}
                     onClick={async () => {
+                      const savedRepo = setConfiguredGithubRepo(githubRepoInput);
+                      setGithubRepoInput(savedRepo);
                       setIsCheckingUpdate(true);
                       setUpdateStatusMsg(null);
                       try {
-                        const res = await checkForUpdates();
+                        const res = await checkForUpdates({ githubRepo: savedRepo });
                         if (res.status === 'available') {
                           setPendingUpdate(res.update);
                           setUpdateStatusMsg({
@@ -476,7 +494,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                         } else if (res.status === 'up-to-date') {
                           setPendingUpdate(null);
                           setUpdateStatusMsg({ tone: 'success', text: res.message });
-                        } else if (res.status === 'unsupported') {
+                        } else if (res.status === 'unconfigured' || res.status === 'unsupported') {
                           setPendingUpdate(null);
                           setUpdateStatusMsg({ tone: 'info', text: res.message });
                         } else {
@@ -486,18 +504,67 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                         setIsCheckingUpdate(false);
                       }
                     }}
-                    className="px-3.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0 border border-zinc-700"
+                    className="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0"
                   >
-                    <RefreshCw size={13} className={isCheckingUpdate ? 'animate-spin text-cyan-400' : ''} />
-                    {isCheckingUpdate ? 'Checking...' : 'Check for Updates'}
+                    <RefreshCw size={13} className={isCheckingUpdate ? 'animate-spin' : ''} />
+                    {isCheckingUpdate ? 'Checking GitHub...' : 'Check for Updates'}
                   </button>
                 </div>
 
-                {!isTauriEnvironment() && !updateStatusMsg && !pendingUpdate && (
-                  <div className="text-[11px] text-zinc-500 border-t border-zinc-800/70 pt-2">
-                    Running in browser preview. Clicking Check for Updates safely skips native Tauri updater calls.
+                {/* GitHub Repository Input + Startup Check Toggle */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-zinc-800/70">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-zinc-300 block">
+                      GitHub Repository (<span className="font-mono text-zinc-400">owner/repo</span>)
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        placeholder="e.g. username/notenotes"
+                        value={githubRepoInput}
+                        onChange={(e) => setGithubRepoInput(e.target.value)}
+                        onBlur={() => {
+                          const saved = setConfiguredGithubRepo(githubRepoInput);
+                          if (saved) setGithubRepoInput(saved);
+                        }}
+                        className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const saved = setConfiguredGithubRepo(githubRepoInput);
+                          setGithubRepoInput(saved);
+                          setUpdateStatusMsg(
+                            saved
+                              ? { tone: 'success', text: `Saved GitHub repo: ${saved}` }
+                              : { tone: 'info', text: 'Cleared GitHub repository.' }
+                          );
+                        }}
+                        className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium transition"
+                      >
+                        Save
+                      </button>
+                    </div>
                   </div>
-                )}
+
+                  <label className="flex items-center justify-between cursor-pointer bg-zinc-900/50 border border-zinc-800/80 rounded-lg px-3 py-2">
+                    <div>
+                      <div className="font-medium text-zinc-200 text-xs">Auto-Check on Startup</div>
+                      <div className="text-[11px] text-zinc-500">
+                        Check GitHub Releases silently in the background
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={autoCheckUpdates}
+                      onChange={(e) => {
+                        setAutoCheckUpdates(e.target.checked);
+                        setAutoUpdateCheckEnabled(e.target.checked);
+                      }}
+                      className="w-4 h-4 accent-cyan-500 cursor-pointer shrink-0 ml-2"
+                    />
+                  </label>
+                </div>
 
                 {updateStatusMsg && (
                   <div
@@ -525,49 +592,76 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <div className="font-semibold text-white">
-                          NoteNotes v{pendingUpdate.version} is ready to install
+                          NoteNotes v{pendingUpdate.version} is available
                         </div>
                         <div className="text-[11px] text-cyan-200/80">
                           Current version: v{pendingUpdate.currentVersion}
                           {pendingUpdate.date ? ` · Released ${new Date(pendingUpdate.date).toLocaleDateString()}` : ''}
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        disabled={isInstallingUpdate}
-                        onClick={async () => {
-                          setIsInstallingUpdate(true);
-                          setDownloadProgress(0);
-                          setUpdateStatusMsg(null);
-                          try {
-                            await pendingUpdate.downloadAndInstall((pct) => {
-                              setDownloadProgress(pct);
-                            });
-                            await pendingUpdate.relaunchApp();
-                          } catch (err) {
-                            setUpdateStatusMsg({
-                              tone: 'error',
-                              text:
-                                err instanceof Error
-                                  ? `Failed to install update: ${err.message}`
-                                  : 'Failed to download and install update.',
-                            });
-                            setIsInstallingUpdate(false);
-                          }
-                        }}
-                        className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                      >
-                        {isInstallingUpdate ? (
-                          <RefreshCw size={13} className="animate-spin" />
-                        ) : (
-                          <Download size={13} />
-                        )}
-                        {isInstallingUpdate
-                          ? downloadProgress !== null
-                            ? `Installing (${downloadProgress}%)...`
-                            : 'Downloading & Installing...'
-                          : 'Download, Install & Relaunch'}
-                      </button>
+                      {pendingUpdate.mode === 'tauri-native' ? (
+                        <button
+                          type="button"
+                          disabled={isInstallingUpdate}
+                          onClick={async () => {
+                            setIsInstallingUpdate(true);
+                            setDownloadProgress(0);
+                            setUpdateStatusMsg(null);
+                            try {
+                              await pendingUpdate.downloadAndInstall((pct) => {
+                                setDownloadProgress(pct);
+                              });
+                              await pendingUpdate.relaunchApp();
+                            } catch (err) {
+                              setUpdateStatusMsg({
+                                tone: 'error',
+                                text:
+                                  err instanceof Error
+                                    ? `Failed to install update: ${err.message}`
+                                    : 'Failed to download and install update.',
+                              });
+                              setIsInstallingUpdate(false);
+                            }
+                          }}
+                          className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                        >
+                          {isInstallingUpdate ? (
+                            <RefreshCw size={13} className="animate-spin" />
+                          ) : (
+                            <Download size={13} />
+                          )}
+                          {isInstallingUpdate
+                            ? downloadProgress !== null
+                              ? `Installing (${downloadProgress}%)...`
+                              : 'Downloading & Installing...'
+                            : 'Download, Install & Relaunch'}
+                        </button>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          {pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
+                            pendingUpdate.installerAssets.slice(0, 2).map((asset) => (
+                              <a
+                                key={asset.name}
+                                href={asset.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                              >
+                                <Download size={12} /> {asset.name}
+                              </a>
+                            ))
+                          ) : pendingUpdate.releaseUrl ? (
+                            <a
+                              href={pendingUpdate.releaseUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <ExternalLink size={12} /> Open Release on GitHub
+                            </a>
+                          ) : null}
+                        </div>
+                      )}
                     </div>
                     {pendingUpdate.body && (
                       <pre className="text-[11px] font-mono text-zinc-300 bg-zinc-950/70 border border-zinc-800 rounded-lg p-2.5 whitespace-pre-wrap max-h-28 overflow-y-auto">
@@ -576,6 +670,23 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     )}
                   </div>
                 )}
+
+                <details className="text-[11px] text-zinc-400 pt-1">
+                  <summary className="cursor-pointer hover:text-zinc-200 font-medium">
+                    How automatic GitHub push-to-update works ({isTauriEnvironment() ? 'Desktop Ready' : 'CI Workflow Included'})
+                  </summary>
+                  <div className="mt-2 space-y-1.5 bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 leading-relaxed">
+                    <div>
+                      1. Generate a Tauri updater keypair once with <code className="text-cyan-300">npx tauri signer generate -w ~/.tauri/notenotes.key</code>.
+                    </div>
+                    <div>
+                      2. In your GitHub repository Settings &rarr; Secrets &amp; Variables &rarr; Actions, add <code className="text-cyan-300">TAURI_SIGNING_PRIVATE_KEY</code> (Secret) and <code className="text-cyan-300">TAURI_SIGNING_PUBLIC_KEY</code> (Variable).
+                    </div>
+                    <div>
+                      3. Every push to <code className="text-cyan-300">main</code> (or a <code className="text-cyan-300">v*</code> tag) runs <code className="text-zinc-200">.github/workflows/release-windows.yml</code>, auto-bumps the version, signs the Windows installer + <code className="text-cyan-300">latest.json</code>, and publishes a GitHub Release that NoteNotes installs automatically.
+                    </div>
+                  </div>
+                </details>
               </div>
             </div>
           )}

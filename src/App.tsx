@@ -188,67 +188,86 @@ export default function App() {
           className="fixed bottom-4 left-4 z-[60] max-w-sm bg-zinc-900/95 border border-cyan-500/40 text-zinc-100 p-3.5 rounded-xl shadow-2xl space-y-2.5 text-xs backdrop-blur-sm"
         >
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2">
-              <Download size={15} className="text-cyan-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold text-white">
-                  NoteNotes v{startupUpdate.version} Available
-                </div>
-                <div className="text-zinc-400">
-                  Update from v{startupUpdate.currentVersion} and relaunch automatically.
+              <div className="flex items-start gap-2">
+                <Download size={15} className="text-cyan-400 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold text-white">
+                    NoteNotes v{startupUpdate.version} Available
+                  </div>
+                  <div className="text-zinc-400">
+                    {startupUpdate.mode === 'tauri-native'
+                      ? `Update from v${startupUpdate.currentVersion} and relaunch automatically.`
+                      : `New GitHub release found (current: v${startupUpdate.currentVersion}).`}
+                  </div>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowUpdatePrompt(false)}
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+                aria-label="Dismiss update notification"
+              >
+                <X size={13} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowUpdatePrompt(false)}
-              className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
-              aria-label="Dismiss update notification"
-            >
-              <X size={13} />
-            </button>
-          </div>
-          {updateErrorMsg && <div className="text-red-400 text-[11px]">{updateErrorMsg}</div>}
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowUpdatePrompt(false)}
-              className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 transition"
-            >
-              Later
-            </button>
-            <button
-              type="button"
-              disabled={isInstallingUpdate}
-              onClick={async () => {
-                setIsInstallingUpdate(true);
-                setUpdateErrorMsg(null);
-                try {
-                  await startupUpdate.downloadAndInstall((pct) => setUpdateProgressPct(pct));
-                  await startupUpdate.relaunchApp();
-                } catch (err) {
-                  setUpdateErrorMsg(
-                    err instanceof Error ? err.message : 'Update installation failed.'
-                  );
-                  setIsInstallingUpdate(false);
-                }
-              }}
-              className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-            >
-              {isInstallingUpdate ? (
-                <RefreshCw size={12} className="animate-spin" />
+            {updateErrorMsg && <div className="text-red-400 text-[11px]">{updateErrorMsg}</div>}
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowUpdatePrompt(false)}
+                className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 transition"
+              >
+                Later
+              </button>
+              {startupUpdate.mode === 'tauri-native' ? (
+                <button
+                  type="button"
+                  disabled={isInstallingUpdate}
+                  onClick={async () => {
+                    setIsInstallingUpdate(true);
+                    setUpdateErrorMsg(null);
+                    try {
+                      await startupUpdate.downloadAndInstall((pct) => setUpdateProgressPct(pct));
+                      await startupUpdate.relaunchApp();
+                    } catch (err) {
+                      setUpdateErrorMsg(
+                        err instanceof Error ? err.message : 'Update installation failed.'
+                      );
+                      setIsInstallingUpdate(false);
+                    }
+                  }}
+                  className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                >
+                  {isInstallingUpdate ? (
+                    <RefreshCw size={12} className="animate-spin" />
+                  ) : (
+                    <Download size={12} />
+                  )}
+                  {isInstallingUpdate
+                    ? updateProgressPct !== null
+                      ? `Installing (${updateProgressPct}%)...`
+                      : 'Installing...'
+                    : 'Install & Relaunch'}
+                </button>
               ) : (
-                <Download size={12} />
+                <a
+                  href={
+                    startupUpdate.installerAssets?.[0]?.url ||
+                    startupUpdate.releaseUrl ||
+                    '#'
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setShowUpdatePrompt(false)}
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                >
+                  <Download size={12} />
+                  Download Update
+                </a>
               )}
-              {isInstallingUpdate
-                ? updateProgressPct !== null
-                  ? `Installing (${updateProgressPct}%)...`
-                  : 'Installing...'
-                : 'Install & Relaunch'}
-            </button>
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       {vault.toastMessage && (
         <div
