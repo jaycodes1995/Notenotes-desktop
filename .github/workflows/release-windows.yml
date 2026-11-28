@@ -63,7 +63,7 @@ jobs:
           # Sync tauri.conf.json version + GitHub repo updater endpoint + public key
           $confPath = "src-tauri/tauri.conf.json"
           $conf = Get-Content $confPath -Raw | ConvertFrom-Json
-          $conf.version = $ver
+          $conf | Add-Member -MemberType NoteProperty -Name "version" -Value $ver -Force
           $repo = "${{ github.repository }}"
           $conf.plugins.updater.endpoints = @("https://github.com/$repo/releases/latest/download/latest.json")
           $pubKey = "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}"
