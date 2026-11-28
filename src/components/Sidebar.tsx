@@ -44,6 +44,8 @@ interface SidebarProps {
   onCreateNotebook: (path: string) => void;
   onRenameNotebook: (oldPath: string, newPath: string) => void;
   onDeleteNotebook: (path: string) => void;
+  onEmptyInbox: () => Promise<number> | void;
+  onEmptyTrash: () => Promise<number> | void;
   onImportMarkdownFiles: (files: FileList) => void;
   onOpenSyncModal: () => void;
   onOpenTaskModal: () => void;
@@ -122,6 +124,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCreateNotebook,
   onRenameNotebook,
   onDeleteNotebook,
+  onEmptyInbox,
+  onEmptyTrash,
   onImportMarkdownFiles,
   onOpenSyncModal,
   onOpenTaskModal,
@@ -141,6 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [newFolderName, setNewFolderName] = useState<string>('');
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState<string>('');
+  const [confirmingEmpty, setConfirmingEmpty] = useState<'inbox' | 'trash' | null>(null);
 
   const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
 
@@ -275,51 +280,93 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {!isRenaming && (
             <div className="flex items-center gap-1 shrink-0">
-              <div className="hidden group-hover:flex items-center gap-0.5">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setCreatingUnder(node.fullPath);
-                    setNewFolderName('');
-                    setExpandedPaths(prev => ({ ...prev, [node.fullPath]: true }));
-                  }}
-                  className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-cyan-400"
-                  title="New Sub-notebook"
+              {node.fullPath === 'Inbox' && confirmingEmpty === 'inbox' ? (
+                <div
+                  className="flex items-center gap-1"
+                  onClick={e => e.stopPropagation()}
                 >
-                  <FolderPlus size={12} />
-                </button>
-                {node.fullPath !== 'Inbox' && (
-                  <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmingEmpty(null);
+                      void onEmptyInbox();
+                    }}
+                    className="px-1.5 py-0.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 rounded text-[10px] font-medium"
+                    title="Move all Inbox notes to Trash"
+                  >
+                    Empty
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingEmpty(null)}
+                    className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
+                    title="Cancel"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="hidden group-hover:flex items-center gap-0.5">
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setRenamingPath(node.fullPath);
-                        setRenameValue(node.name);
+                        setCreatingUnder(node.fullPath);
+                        setNewFolderName('');
+                        setExpandedPaths(prev => ({ ...prev, [node.fullPath]: true }));
                       }}
-                      className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
-                      title="Rename Notebook"
+                      className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-cyan-400"
+                      title="New Sub-notebook"
                     >
-                      <Pencil size={11} />
+                      <FolderPlus size={12} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDeleteNotebook(node.fullPath);
-                      }}
-                      className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-red-400"
-                      title="Delete Notebook (moves notes to Inbox)"
-                    >
-                      <Trash2 size={11} />
-                    </button>
-                  </>
-                )}
-              </div>
-              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 group-hover:hidden">
-                {node.noteCount}
-              </span>
+                    {node.fullPath === 'Inbox' && node.noteCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmingEmpty('inbox');
+                        }}
+                        className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-amber-400"
+                        title="Empty Inbox (move notes to Trash)"
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    )}
+                    {node.fullPath !== 'Inbox' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenamingPath(node.fullPath);
+                            setRenameValue(node.name);
+                          }}
+                          className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
+                          title="Rename Notebook"
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteNotebook(node.fullPath);
+                          }}
+                          className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-red-400"
+                          title="Delete Notebook (moves notes to Inbox)"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 group-hover:hidden">
+                    {node.noteCount}
+                  </span>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -568,15 +615,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        <button
-          onClick={() => { setViewFilter('trash'); setSelectedNotebook(null); selectedTag(null); }}
-          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'trash' ? 'bg-red-500/20 text-red-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
-        >
-          <div className="flex items-center gap-2">
-            <Trash2 size={15} /> Trash
-          </div>
-          <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{trashCount}</span>
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => { setViewFilter('trash'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
+            className={`flex-1 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'trash' ? 'bg-red-500/20 text-red-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
+          >
+            <div className="flex items-center gap-2">
+              <Trash2 size={15} /> Trash
+            </div>
+            <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{trashCount}</span>
+          </button>
+          {trashCount > 0 && (
+            confirmingEmpty === 'trash' ? (
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmingEmpty(null);
+                    void onEmptyTrash();
+                  }}
+                  className="px-2 py-1 bg-red-500/25 hover:bg-red-500/40 border border-red-500/40 text-red-300 rounded-lg text-[10px] font-semibold transition"
+                  title="Permanently delete all trashed notes"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingEmpty(null)}
+                  className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                  title="Cancel"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingEmpty('trash')}
+                className="px-2 py-1.5 bg-zinc-800/80 hover:bg-red-500/20 hover:text-red-300 text-zinc-400 rounded-lg text-[11px] font-medium transition shrink-0"
+                title="Empty Trash (permanently delete all trashed notes)"
+              >
+                Empty
+              </button>
+            )
+          )}
+        </div>
 
         <button
           onClick={onOpenImportAppsModal}

@@ -10,7 +10,12 @@ import {
   Sparkles,
   Plus,
   Trash2,
+  CopyCheck,
+  RefreshCw,
+  Download,
+  CheckCircle2,
 } from 'lucide-react';
+import { AvailableAppUpdate, checkForUpdates, isTauriEnvironment } from '../lib/updater';
 import {
   CustomHotstring,
   EditorPreferences,
@@ -42,6 +47,8 @@ interface JoplinOptionsModalProps {
   onUpdateHotstrings: (next: HotstringMap) => void;
   customHotstrings: CustomHotstring[];
   onUpdateCustomHotstrings: (next: CustomHotstring[]) => void;
+  onCleanDuplicatesNow?: () => Promise<{ removedCount: number; trashedCount: number; deletedCount: number }>;
+  startupUpdate?: AvailableAppUpdate | null;
 }
 
 export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
@@ -56,12 +63,30 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   onUpdateHotstrings,
   customHotstrings,
   onUpdateCustomHotstrings,
+  onCleanDuplicatesNow,
+  startupUpdate = null,
 }) => {
   const [tab, setTab] = useState<'options' | 'shortcuts' | 'hotstrings'>(initialTab);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory>('all');
   const [search, setSearch] = useState('');
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
+  const [isCleaningDups, setIsCleaningDups] = useState(false);
+  const [cleanResultMsg, setCleanResultMsg] = useState<string | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
+  const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
+  const [updateStatusMsg, setUpdateStatusMsg] = useState<{
+    tone: 'info' | 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (startupUpdate) {
+      setPendingUpdate(startupUpdate);
+    }
+  }, [startupUpdate]);
 
   // New custom snippet form state
   const [newTrigger, setNewTrigger] = useState('');
@@ -341,6 +366,216 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     className="w-4 h-4 accent-cyan-500 cursor-pointer"
                   />
                 </label>
+              </div>
+
+              {/* Automatic Duplicate Prevention & Cleaner */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-white text-sm flex items-center gap-2">
+                      <CopyCheck size={15} className="text-cyan-400" />
+                      <span>Duplicate Prevention & Auto-Clean</span>
+                    </div>
+                    <div className="text-zinc-500 mt-0.5">
+                      Uses SHA-256 content hashes stored on note metadata for instant deduplication on import & sync.
+                    </div>
+                  </div>
+                  {onCleanDuplicatesNow && (
+                    <button
+                      type="button"
+                      disabled={isCleaningDups}
+                      onClick={async () => {
+                        setIsCleaningDups(true);
+                        setCleanResultMsg(null);
+                        try {
+                          const res = await onCleanDuplicatesNow();
+                          setCleanResultMsg(
+                            res.removedCount > 0
+                              ? `Removed ${res.removedCount} duplicate note${res.removedCount === 1 ? '' : 's'}${
+                                  res.deletedCount > 0 ? ' (permanently deleted)' : ' (moved to Trash)'
+                                }.`
+                              : 'Vault is clean — 0 duplicate notes found.'
+                          );
+                        } finally {
+                          setIsCleaningDups(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0"
+                    >
+                      {isCleaningDups ? <RefreshCw size={13} className="animate-spin" /> : <CopyCheck size={13} />}
+                      {isCleaningDups ? 'Cleaning...' : 'Clean Duplicates Now'}
+                    </button>
+                  )}
+                </div>
+
+                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">Auto-Clean Duplicates</div>
+                    <div className="text-zinc-500">
+                      Automatically skip identical SHA-256 notes and keep the newest copy when importing or syncing
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={editorPrefs.autoCleanDuplicates}
+                    onChange={e => onUpdateEditorPrefs({ ...editorPrefs, autoCleanDuplicates: e.target.checked })}
+                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">Trash Auto-Cleanup (Permanently Delete Duplicates)</div>
+                    <div className="text-zinc-500">
+                      Save a snapshot to Version History and permanently delete older duplicate copies instead of keeping them in Trash
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={editorPrefs.autoCleanupDuplicateTrash}
+                    onChange={e =>
+                      onUpdateEditorPrefs({ ...editorPrefs, autoCleanupDuplicateTrash: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                  />
+                </label>
+
+                {cleanResultMsg && (
+                  <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-3 py-2 rounded-lg text-xs">
+                    {cleanResultMsg}
+                  </div>
+                )}
+              </div>
+
+              {/* Desktop App Auto-Updates (Tauri-Safe) */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-white text-sm flex items-center gap-2">
+                      <Download size={15} className="text-cyan-400" />
+                      <span>Desktop App Updates</span>
+                    </div>
+                    <div className="text-zinc-500 mt-0.5">
+                      Check GitHub releases for new NoteNotes desktop builds and install updates in-place.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isCheckingUpdate || isInstallingUpdate}
+                    onClick={async () => {
+                      setIsCheckingUpdate(true);
+                      setUpdateStatusMsg(null);
+                      try {
+                        const res = await checkForUpdates();
+                        if (res.status === 'available') {
+                          setPendingUpdate(res.update);
+                          setUpdateStatusMsg({
+                            tone: 'info',
+                            text: `Update v${res.update.version} is available (current: v${res.update.currentVersion}).`,
+                          });
+                        } else if (res.status === 'up-to-date') {
+                          setPendingUpdate(null);
+                          setUpdateStatusMsg({ tone: 'success', text: res.message });
+                        } else if (res.status === 'unsupported') {
+                          setPendingUpdate(null);
+                          setUpdateStatusMsg({ tone: 'info', text: res.message });
+                        } else {
+                          setUpdateStatusMsg({ tone: 'error', text: res.message });
+                        }
+                      } finally {
+                        setIsCheckingUpdate(false);
+                      }
+                    }}
+                    className="px-3.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0 border border-zinc-700"
+                  >
+                    <RefreshCw size={13} className={isCheckingUpdate ? 'animate-spin text-cyan-400' : ''} />
+                    {isCheckingUpdate ? 'Checking...' : 'Check for Updates'}
+                  </button>
+                </div>
+
+                {!isTauriEnvironment() && !updateStatusMsg && !pendingUpdate && (
+                  <div className="text-[11px] text-zinc-500 border-t border-zinc-800/70 pt-2">
+                    Running in browser preview. Clicking Check for Updates safely skips native Tauri updater calls.
+                  </div>
+                )}
+
+                {updateStatusMsg && (
+                  <div
+                    className={`px-3 py-2 rounded-lg text-xs border flex items-center gap-2 ${
+                      updateStatusMsg.tone === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : updateStatusMsg.tone === 'error'
+                        ? 'bg-red-500/10 border-red-500/30 text-red-300'
+                        : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
+                    }`}
+                  >
+                    {updateStatusMsg.tone === 'success' ? (
+                      <CheckCircle2 size={14} className="shrink-0" />
+                    ) : updateStatusMsg.tone === 'error' ? (
+                      <AlertTriangle size={14} className="shrink-0" />
+                    ) : (
+                      <Download size={14} className="shrink-0" />
+                    )}
+                    <span>{updateStatusMsg.text}</span>
+                  </div>
+                )}
+
+                {pendingUpdate && (
+                  <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3.5 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-semibold text-white">
+                          NoteNotes v{pendingUpdate.version} is ready to install
+                        </div>
+                        <div className="text-[11px] text-cyan-200/80">
+                          Current version: v{pendingUpdate.currentVersion}
+                          {pendingUpdate.date ? ` · Released ${new Date(pendingUpdate.date).toLocaleDateString()}` : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isInstallingUpdate}
+                        onClick={async () => {
+                          setIsInstallingUpdate(true);
+                          setDownloadProgress(0);
+                          setUpdateStatusMsg(null);
+                          try {
+                            await pendingUpdate.downloadAndInstall((pct) => {
+                              setDownloadProgress(pct);
+                            });
+                            await pendingUpdate.relaunchApp();
+                          } catch (err) {
+                            setUpdateStatusMsg({
+                              tone: 'error',
+                              text:
+                                err instanceof Error
+                                  ? `Failed to install update: ${err.message}`
+                                  : 'Failed to download and install update.',
+                            });
+                            setIsInstallingUpdate(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                      >
+                        {isInstallingUpdate ? (
+                          <RefreshCw size={13} className="animate-spin" />
+                        ) : (
+                          <Download size={13} />
+                        )}
+                        {isInstallingUpdate
+                          ? downloadProgress !== null
+                            ? `Installing (${downloadProgress}%)...`
+                            : 'Downloading & Installing...'
+                          : 'Download, Install & Relaunch'}
+                      </button>
+                    </div>
+                    {pendingUpdate.body && (
+                      <pre className="text-[11px] font-mono text-zinc-300 bg-zinc-950/70 border border-zinc-800 rounded-lg p-2.5 whitespace-pre-wrap max-h-28 overflow-y-auto">
+                        {pendingUpdate.body}
+                      </pre>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}

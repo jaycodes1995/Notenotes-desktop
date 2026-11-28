@@ -33,9 +33,12 @@ import {
   PanelLeft,
   Sliders,
   Menu,
+  Cloud,
+  RefreshCw,
 } from 'lucide-react';
 import {
   CustomHotstring,
+  DriveBackupStatus,
   EditorPreferences,
   HotstringMap,
   Note,
@@ -93,6 +96,8 @@ interface EditorAreaProps {
   onUpdateNote: (id: string, updates: Partial<Note>) => void;
   onDeleteNote: (id: string, permanent?: boolean) => void;
   onRestoreNote: (id: string) => void;
+  onEmptyInbox: () => Promise<number> | void;
+  onEmptyTrash: () => Promise<number> | void;
   onTogglePin: (id: string) => void;
   onToggleTodoType: (id: string) => void;
   onToggleTodoCompleted: (id: string) => void;
@@ -111,9 +116,11 @@ interface EditorAreaProps {
   onToggleTask: (noteId: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
   onOpenOptionsModal: () => void;
+  onOpenSyncModal?: () => void;
   onOpenNoteProperties: () => void;
   onOpenHistoryDrawer: () => void;
   onFlushVersionSnapshot: (noteId: string) => void;
+  driveBackupStatus?: DriveBackupStatus;
   editorMode: 'edit' | 'preview' | 'split';
   setEditorMode: (m: 'edit' | 'preview' | 'split') => void;
   isFindReplaceOpen: boolean;
@@ -142,6 +149,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onUpdateNote,
   onDeleteNote,
   onRestoreNote,
+  onEmptyInbox,
+  onEmptyTrash,
   onTogglePin,
   onToggleTodoType,
   onToggleTodoCompleted,
@@ -160,9 +169,11 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onToggleTask,
   onOpenStatsModal,
   onOpenOptionsModal,
+  onOpenSyncModal,
   onOpenNoteProperties,
   onOpenHistoryDrawer,
   onFlushVersionSnapshot,
+  driveBackupStatus,
   editorMode,
   setEditorMode,
   isFindReplaceOpen,
@@ -179,6 +190,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   const [showNoteMenu, setShowNoteMenu] = useState<boolean>(false);
   const [findQuery, setFindQuery] = useState<string>('');
   const [replaceQuery, setReplaceQuery] = useState<string>('');
+  const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'inbox' | 'trash' | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
   const shortcutsRef = useRef<ShortcutMap>(shortcuts);
   shortcutsRef.current = shortcuts;
@@ -399,6 +411,74 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-0.5 shrink-0">
+                {viewFilter === 'trash' && filteredNotes.length > 0 && (
+                  confirmEmptyTarget === 'trash' ? (
+                    <div className="flex items-center gap-1 mr-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmEmptyTarget(null);
+                          void onEmptyTrash();
+                        }}
+                        className="px-2 py-0.5 bg-red-500/25 hover:bg-red-500/40 border border-red-500/40 text-red-200 rounded text-[11px] font-medium transition"
+                        title="Permanently delete all trashed notes"
+                      >
+                        Confirm Empty
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmEmptyTarget(null)}
+                        className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                        title="Cancel"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmEmptyTarget('trash')}
+                      className="px-2 py-1 mr-1 bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 rounded text-[11px] font-medium flex items-center gap-1 transition"
+                      title="Empty Trash (permanently delete all notes in Trash)"
+                    >
+                      <Trash2 size={11} /> Empty Trash
+                    </button>
+                  )
+                )}
+                {selectedNotebook === 'Inbox' && viewFilter !== 'trash' && filteredNotes.length > 0 && (
+                  confirmEmptyTarget === 'inbox' ? (
+                    <div className="flex items-center gap-1 mr-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmEmptyTarget(null);
+                          void onEmptyInbox();
+                        }}
+                        className="px-2 py-0.5 bg-amber-500/25 hover:bg-amber-500/40 border border-amber-500/40 text-amber-200 rounded text-[11px] font-medium transition"
+                        title="Move all Inbox notes to Trash"
+                      >
+                        Confirm Empty
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmEmptyTarget(null)}
+                        className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                        title="Cancel"
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmEmptyTarget('inbox')}
+                      className="px-2 py-1 mr-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 rounded text-[11px] font-medium flex items-center gap-1 transition"
+                      title="Empty Inbox (move all Inbox notes to Trash)"
+                    >
+                      <Trash2 size={11} /> Empty Inbox
+                    </button>
+                  )
+                )}
                 <button
                   onClick={() => onCreateNote(false)}
                   className="p-1 hover:bg-zinc-800 rounded text-cyan-400 hover:text-cyan-300"
@@ -1121,14 +1201,42 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <span>No note selected</span>
             )}
           </div>
-          <button
-            onClick={onOpenStatsModal}
-            className="flex items-center gap-1.5 text-zinc-400 hover:text-cyan-400 transition shrink-0"
-            title={`Open Vault Statistics (${shortcuts['app.vaultStats'] || 'Alt+S'})`}
-          >
-            <BarChart3 size={12} className="text-cyan-400" />
-            <span>Vault: {vaultWordStats.notesCount} notes · {vaultWordStats.words.toLocaleString()} words</span>
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {driveBackupStatus && (
+              <button
+                type="button"
+                onClick={onOpenSyncModal}
+                className="flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition"
+                title="Google Drive Backup Settings (NoteNotes_Backup)"
+              >
+                {driveBackupStatus.state === 'backing-up' ? (
+                  <RefreshCw size={11} className="animate-spin text-cyan-400" />
+                ) : (
+                  <Cloud
+                    size={11}
+                    className={
+                      driveBackupStatus.state === 'up-to-date'
+                        ? 'text-emerald-400'
+                        : driveBackupStatus.state === 'pending'
+                        ? 'text-amber-400'
+                        : driveBackupStatus.state === 'error'
+                        ? 'text-red-400'
+                        : 'text-zinc-500'
+                    }
+                  />
+                )}
+                <span className="hidden sm:inline">{driveBackupStatus.label}</span>
+              </button>
+            )}
+            <button
+              onClick={onOpenStatsModal}
+              className="flex items-center gap-1.5 text-zinc-400 hover:text-cyan-400 transition shrink-0"
+              title={`Open Vault Statistics (${shortcuts['app.vaultStats'] || 'Alt+S'})`}
+            >
+              <BarChart3 size={12} className="text-cyan-400" />
+              <span>Vault: {vaultWordStats.notesCount} notes · {vaultWordStats.words.toLocaleString()} words</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

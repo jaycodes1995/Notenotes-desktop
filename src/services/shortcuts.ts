@@ -16,6 +16,8 @@ export const DEFAULT_EDITOR_PREFS: EditorPreferences = {
   sortBy: 'updatedAt',
   sortOrder: 'desc',
   pinnedFirst: true,
+  autoCleanDuplicates: true,
+  autoCleanupDuplicateTrash: false,
 };
 
 export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [

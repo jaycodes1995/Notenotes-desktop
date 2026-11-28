@@ -36,6 +36,10 @@ export interface Note {
   author?: string;
   sourceUrl?: string;
   locked?: boolean;
+  contentHash?: string;
+  driveFileId?: string;
+  driveBackupFileId?: string;
+  lastBackedUpAt?: number;
   history?: NoteRevision[];
 }
 
@@ -51,6 +55,8 @@ export interface EditorPreferences {
   sortBy: NoteSortBy;
   sortOrder: NoteSortOrder;
   pinnedFirst: boolean;
+  autoCleanDuplicates: boolean;
+  autoCleanupDuplicateTrash: boolean;
 }
 
 export type ShortcutCategory = 'app' | 'note' | 'markdown';
@@ -127,6 +133,7 @@ export type SyncTargetType = 'local' | 'gdrive' | 'onedrive' | 'dropbox' | 'webd
 export interface SyncConfig {
   target: SyncTargetType;
   autoSync: boolean;
+  autoBackupDriveEdits?: boolean;
   syncIntervalMinutes: number;
   e2eeEnabled: boolean;
   e2eePassphrase?: string;
@@ -135,6 +142,7 @@ export interface SyncConfig {
   gdriveAccessToken?: string;
   gdriveFolderId?: string;
   gdriveFolderName?: string;
+  driveBackupFolderId?: string;
   oneDriveAccessToken?: string;
   dropboxAccessToken?: string;
   webdavUrl?: string;
@@ -171,8 +179,34 @@ export interface TaskItem {
   lineIndex: number;
 }
 
+export interface DriveBackupStatus {
+  state: 'idle' | 'backing-up' | 'up-to-date' | 'pending' | 'error';
+  pendingCount: number;
+  label: string;
+  lastRunAt?: number;
+}
+
 export interface BacklinkInfo {
   sourceNoteId: string;
   sourceTitle: string;
   snippet: string;
 }
+
+export interface ImportSkippedItem {
+  name: string;
+  folderPath: string;
+  reason: string;
+}
+
+export interface CloudDirectoryImportSummary {
+  notesCount: number;
+  importedCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  removedDuplicatesCount: number;
+  failedCount: number;
+  foldersCount: number;
+  scannedSubfoldersCount: number;
+  skippedItems: ImportSkippedItem[];
+}
+

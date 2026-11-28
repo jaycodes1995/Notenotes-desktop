@@ -29,6 +29,16 @@ export function normalizeDuplicateTitle(title: string): string {
   return (title || '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+export function normalizeNotebookPathKey(notebook?: string): string {
+  return (notebook || 'Inbox')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .join('/')
+    .toLowerCase();
+}
+
 export async function sha256Hex(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -49,6 +59,36 @@ export async function sha256Hex(text: string): Promise<string> {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+export async function computeNoteContentHash(content: string): Promise<string> {
+  const trimmedBody = (content || '').trim();
+  return trimmedBody ? sha256Hex(trimmedBody) : '';
+}
+
+async function resolveHashesFast(notes: Note[]): Promise<Record<string, string>> {
+  const hashesById: Record<string, string> = {};
+  const missing: Note[] = [];
+
+  for (const note of notes) {
+    if (typeof note.contentHash === 'string') {
+      hashesById[note.id] = note.contentHash;
+    } else {
+      missing.push(note);
+    }
+  }
+
+  // Compute missing hashes in small chunks only if any note lacks cached contentHash
+  for (let i = 0; i < missing.length; i += 40) {
+    const chunk = missing.slice(i, i + 40);
+    await Promise.all(
+      chunk.map(async note => {
+        hashesById[note.id] = await computeNoteContentHash(note.content);
+      })
+    );
+  }
+
+  return hashesById;
+}
+
 export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateScanResult> {
   const eligible: Note[] = [];
   let ignoredCount = 0;
@@ -61,13 +101,7 @@ export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateSc
     eligible.push(n);
   }
 
-  const hashesById: Record<string, string> = {};
-  await Promise.all(
-    eligible.map(async note => {
-      const trimmedBody = (note.content || '').trim();
-      hashesById[note.id] = trimmedBody ? await sha256Hex(trimmedBody) : '';
-    })
-  );
+  const hashesById = await resolveHashesFast(eligible);
 
   // Union-Find over eligible note indices
   const parent = eligible.map((_, idx) => idx);
@@ -164,6 +198,93 @@ export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateSc
     groups,
     hashesById,
   };
+}
+
+export interface AutoCleanDuplicateRemoval {
+  keepNote: Note;
+  olderNote: Note;
+}
+
+export interface AutoCleanDuplicatePlan {
+  removals: AutoCleanDuplicateRemoval[];
+  hashesById: Record<string, string>;
+}
+
+/**
+ * Fast in-memory duplicate resolver for automatic background / one-click vault cleanup.
+ * Groups eligible active notes sharing:
+ *   1. Identical non-empty SHA-256 contentHash, OR
+ *   2. Identical normalized title AND normalized folder path
+ * Keeps the newest copy (updatedAt desc, rev desc) in each group and marks older copies for removal.
+ */
+export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCleanDuplicatePlan> {
+  const eligible = notes.filter(n => !n.trash && !isIgnoredDuplicateFolder(n.notebook));
+  const hashesById = await resolveHashesFast(eligible);
+
+  const parent = eligible.map((_, idx) => idx);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const byHash = new Map<string, number[]>();
+  const byTitleAndFolder = new Map<string, number[]>();
+
+  eligible.forEach((note, idx) => {
+    const hash = hashesById[note.id];
+    if (hash) {
+      const list = byHash.get(hash) || [];
+      list.push(idx);
+      byHash.set(hash, list);
+    }
+
+    const normTitle = normalizeDuplicateTitle(note.title);
+    if (normTitle) {
+      const tfKey = `${normTitle}:::${normalizeNotebookPathKey(note.notebook)}`;
+      const list = byTitleAndFolder.get(tfKey) || [];
+      list.push(idx);
+      byTitleAndFolder.set(tfKey, list);
+    }
+  });
+
+  for (const idxs of byHash.values()) {
+    if (idxs.length > 1) {
+      for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+    }
+  }
+  for (const idxs of byTitleAndFolder.values()) {
+    if (idxs.length > 1) {
+      for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+    }
+  }
+
+  const components = new Map<number, Note[]>();
+  eligible.forEach((note, idx) => {
+    const root = find(idx);
+    const list = components.get(root) || [];
+    list.push(note);
+    components.set(root, list);
+  });
+
+  const removals: AutoCleanDuplicateRemoval[] = [];
+  for (const groupNotes of components.values()) {
+    if (groupNotes.length < 2) continue;
+    const sorted = [...groupNotes].sort((a, b) => b.updatedAt - a.updatedAt || b.rev - a.rev);
+    const keepNote = sorted[0];
+    for (let i = 1; i < sorted.length; i++) {
+      removals.push({ keepNote, olderNote: sorted[i] });
+    }
+  }
+
+  return { removals, hashesById };
 }
 
 export function buildMergedNoteUpdates(primary: Note, duplicates: Note[], hashesById: Record<string, string>): Partial<Note> {

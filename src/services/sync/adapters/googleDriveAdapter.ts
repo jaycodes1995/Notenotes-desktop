@@ -1,4 +1,4 @@
-import { DriveFolder, Note, SyncConfig, SyncProgress } from '../../../types/note';
+import { DriveFolder, ImportSkippedItem, Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { getGoogleDriveAccessToken } from '../../auth/firebaseAuth';
 import { parseMarkdownToNote } from '../markdownParser';
@@ -19,14 +19,19 @@ export interface CloudImportResult {
   notes: Note[];
   folders: string[];
   failedCount?: number;
+  scannedSubfoldersCount?: number;
+  skippedItems?: ImportSkippedItem[];
 }
 
+export const DEFAULT_DRIVE_BACKUP_FOLDER = 'NoteNotes_Backup';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
 const GDOC_MIME = 'application/vnd.google-apps.document';
 const MARKDOWN_EXT_RE = /\.md$/i;
 const EXTRA_MARKDOWN_EXT_RE = /\.(md|markdown|mdown|mkd)$/i;
+const FOLDER_QUERY_BATCH_SIZE = 15;
 const DOWNLOAD_BATCH_SIZE = 5;
+const MAX_SKIPPED_DETAILS = 150;
 
 function resolveDriveToken(config?: SyncConfig): string | null {
   return config?.gdriveAccessToken?.trim() || getGoogleDriveAccessToken();
@@ -50,12 +55,33 @@ function isSupportedNoteEntry(name: string, mimeType: string): boolean {
   return false;
 }
 
-async function fetchDriveWithRetry(url: string, token: string, attempt = 0): Promise<Response> {
+async function fetchDriveWithRetry(
+  url: string,
+  token: string,
+  buildInit?: () => RequestInit,
+  attempt = 0
+): Promise<Response> {
+  const customInit = buildInit ? buildInit() : {};
+  const headers = new Headers(customInit.headers || {});
+  headers.set('Authorization', `Bearer ${token}`);
+
   const res = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
+    ...customInit,
+    headers,
   });
 
   if ((res.status === 429 || res.status === 403 || res.status === 503) && attempt < 4) {
+    // Do not sleep/retry on permanent OAuth scope insufficiency errors
+    if (res.status === 403) {
+      try {
+        const bodyPreview = await res.clone().text();
+        if (/insufficient|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(bodyPreview)) {
+          return res;
+        }
+      } catch {
+        // Proceed with backoff if body clone isn't readable
+      }
+    }
     // Exponential backoff with small jitter for Google Drive rate limits (429 / 403)
     const retryAfterHeader = res.headers.get('Retry-After');
     const retryAfterMs = retryAfterHeader && /^\d+$/.test(retryAfterHeader)
@@ -63,7 +89,7 @@ async function fetchDriveWithRetry(url: string, token: string, attempt = 0): Pro
       : 0;
     const backoffMs = Math.max(retryAfterMs, 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
     await new Promise(resolve => setTimeout(resolve, backoffMs));
-    return fetchDriveWithRetry(url, token, attempt + 1);
+    return fetchDriveWithRetry(url, token, buildInit, attempt + 1);
   }
 
   return res;
@@ -100,15 +126,14 @@ async function downloadDriveNoteText(token: string, fileId: string, mimeType: st
   }
 }
 
-async function fetchDriveFolderChildren(token: string, folderId: string): Promise<DriveFileEntry[]> {
+async function fetchDriveFilesPaginated(token: string, q: string): Promise<DriveFileEntry[]> {
   const entries: DriveFileEntry[] = [];
   let pageToken: string | undefined;
 
   do {
-    const q = `'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`;
     const params = new URLSearchParams({
       q,
-      fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents,shortcutDetails(targetId,targetMimeType))',
+      fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents,shortcutDetails)',
       pageSize: '1000',
       supportsAllDrives: 'true',
       includeItemsFromAllDrives: 'true',
@@ -135,6 +160,24 @@ async function fetchDriveFolderChildren(token: string, folderId: string): Promis
   } while (pageToken);
 
   return entries;
+}
+
+async function resolveCanonicalDriveRootId(token: string): Promise<string> {
+  try {
+    const res = await fetchDriveWithRetry(
+      'https://www.googleapis.com/drive/v3/files/root?fields=id&supportsAllDrives=true',
+      token
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (typeof data.id === 'string' && data.id.trim()) {
+        return data.id;
+      }
+    }
+  } catch {
+    // Fallback to literal 'root'
+  }
+  return 'root';
 }
 
 export async function listDriveFolders(token: string, parentId = 'root'): Promise<DriveFolder[]> {
@@ -177,12 +220,15 @@ export async function listDriveFolders(token: string, parentId = 'root'): Promis
   return folders;
 }
 
-export async function ensureNoteNotesDriveFolder(token: string, folderName = 'NoteNotes'): Promise<string> {
-  const q = `name = '${folderName.replace(/'/g, "\\'")}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+export async function ensureNoteNotesDriveFolder(
+  token: string,
+  folderName = DEFAULT_DRIVE_BACKUP_FOLDER
+): Promise<string> {
+  const q = `name = '${folderName.replace(/'/g, "\\'")}' and 'root' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`;
   const params = new URLSearchParams({
     q,
     fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents)',
-    pageSize: '1000',
+    pageSize: '100',
     supportsAllDrives: 'true',
     includeItemsFromAllDrives: 'true',
   });
@@ -199,20 +245,22 @@ export async function ensureNoteNotesDriveFolder(token: string, folderName = 'No
     }
   }
 
-  const createRes = await fetch('https://www.googleapis.com/drive/v3/files', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      name: folderName,
-      mimeType: FOLDER_MIME,
-    }),
-  });
+  const createRes = await fetchDriveWithRetry(
+    'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id',
+    token,
+    () => ({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: folderName,
+        mimeType: FOLDER_MIME,
+        parents: ['root'],
+      }),
+    })
+  );
 
   if (!createRes.ok) {
-    throw new Error('Could not create NoteNotes folder in Google Drive');
+    throw new Error(`Could not create "${folderName}" folder in Google Drive`);
   }
 
   const created = await createRes.json();
@@ -220,9 +268,12 @@ export async function ensureNoteNotesDriveFolder(token: string, folderName = 'No
 }
 
 /**
- * Recursively scans a Google Drive directory (and all nested subfolders & Drive shortcuts)
- * for folders and Markdown/Google Doc files, ignoring hidden dot-folders (.*, .obsidian, .trash).
- * Downloads note bodies in throttled batches of 5 with retry backoff on 429/403 rate limits.
+ * Captures 100% of nested .md and Google Doc files inside a Google Drive folder tree:
+ * 1. Fetches all non-trashed folders (`pageSize=1000` + `nextPageToken` loop) and Drive shortcuts.
+ * 2. Builds the full parent-child tree in memory from `folderId` (resolving folder shortcuts and skipping dot-folders).
+ * 3. Chunks collected folder IDs into batches of 15 and queries `( 'id1' in parents or ... ) and trashed = false`.
+ * 4. Downloads note bodies in throttled batches of 5 with retry backoff on HTTP 429/403 rate limits.
+ * 5. Keys notes by `driveFileId` + full `folderPath + filename` so same-named files in different subfolders never collide.
  */
 export async function scanDriveDirectoryForImport(
   token: string,
@@ -236,9 +287,116 @@ export async function scanDriveDirectoryForImport(
     current: 0,
     total: 0,
     percentage: 5,
-    message: `Scanning "${folderName}" folder tree...`,
+    message: `Fetching Google Drive folder tree for "${folderName}"...`,
   });
 
+  const skippedItems: ImportSkippedItem[] = [];
+  const pushSkipped = (item: ImportSkippedItem) => {
+    if (skippedItems.length < MAX_SKIPPED_DETAILS) {
+      skippedItems.push(item);
+    }
+  };
+
+  // Step 1: Resolve canonical root ID (if 'root') and fetch ALL non-trashed folders & shortcuts
+  const [canonicalRootId, allFolders, allShortcuts] = await Promise.all([
+    folderId === 'root' ? resolveCanonicalDriveRootId(token) : Promise.resolve(folderId),
+    fetchDriveFilesPaginated(token, `mimeType = '${FOLDER_MIME}' and trashed = false`),
+    fetchDriveFilesPaginated(token, `mimeType = '${SHORTCUT_MIME}' and trashed = false`),
+  ]);
+
+  // Step 2: Build full parent-child tree in memory
+  const childrenByParent = new Map<string, DriveFileEntry[]>();
+  const appendChild = (parentId: string, entry: DriveFileEntry) => {
+    const list = childrenByParent.get(parentId);
+    if (list) {
+      list.push(entry);
+    } else {
+      childrenByParent.set(parentId, [entry]);
+    }
+  };
+
+  for (const folder of allFolders) {
+    if (!Array.isArray(folder.parents)) continue;
+    for (const parentId of folder.parents) {
+      appendChild(parentId, folder);
+    }
+  }
+
+  for (const shortcut of allShortcuts) {
+    if (
+      shortcut.shortcutDetails?.targetMimeType !== FOLDER_MIME ||
+      !shortcut.shortcutDetails.targetId ||
+      !Array.isArray(shortcut.parents)
+    ) {
+      continue;
+    }
+    for (const parentId of shortcut.parents) {
+      appendChild(parentId, shortcut);
+    }
+  }
+
+  const discoveredFolders = new Set<string>();
+  const folderPathById = new Map<string, string>();
+  const visitedFolderIds = new Set<string>();
+  const rootNotebookLabel = folderId === 'root' ? 'Google Drive' : folderName;
+  discoveredFolders.add(rootNotebookLabel);
+
+  const queue: { id: string; notebookPath: string }[] = [
+    { id: canonicalRootId, notebookPath: rootNotebookLabel },
+  ];
+  if (folderId === 'root' && canonicalRootId !== 'root') {
+    queue.push({ id: 'root', notebookPath: rootNotebookLabel });
+  }
+
+  while (queue.length > 0 && visitedFolderIds.size < 10000) {
+    const current = queue.shift()!;
+    if (visitedFolderIds.has(current.id)) continue;
+    visitedFolderIds.add(current.id);
+    folderPathById.set(current.id, current.notebookPath);
+
+    const childEntries = childrenByParent.get(current.id) || [];
+    for (const entry of childEntries) {
+      const isFolderShortcut =
+        entry.mimeType === SHORTCUT_MIME &&
+        entry.shortcutDetails?.targetMimeType === FOLDER_MIME &&
+        Boolean(entry.shortcutDetails.targetId);
+
+      if (entry.mimeType !== FOLDER_MIME && !isFolderShortcut) continue;
+
+      if (isHiddenDotName(entry.name)) {
+        pushSkipped({
+          name: entry.name,
+          folderPath: current.notebookPath,
+          reason: 'Hidden dot-folder ignored (.obsidian / .trash / .*)',
+        });
+        continue;
+      }
+
+      const targetFolderId = isFolderShortcut ? entry.shortcutDetails!.targetId! : entry.id;
+      const cleanName = entry.name.replace(/\//g, '-').trim() || 'Subfolder';
+      const subPath = `${current.notebookPath}/${cleanName}`;
+      discoveredFolders.add(subPath);
+
+      if (!visitedFolderIds.has(targetFolderId)) {
+        queue.push({ id: targetFolderId, notebookPath: subPath });
+      }
+    }
+  }
+
+  const allTargetFolderIds = Array.from(visitedFolderIds);
+  const rootIdCount = folderId === 'root' && canonicalRootId !== 'root' ? 2 : 1;
+  const scannedSubfoldersCount = Math.max(0, allTargetFolderIds.length - rootIdCount);
+
+  onProgress?.({
+    active: true,
+    phase: 'scanning',
+    current: 0,
+    total: allTargetFolderIds.length,
+    percentage: 18,
+    message: `Tree mapped (${scannedSubfoldersCount} nested subfolder(s)). Querying files across folder batches...`,
+  });
+
+  // Step 3: Chunk collected folder IDs into batches of 15 and query files.list with nextPageToken loop
   interface DiscoveredDriveNote {
     id: string;
     name: string;
@@ -248,26 +406,35 @@ export async function scanDriveDirectoryForImport(
   }
 
   const discovered: DiscoveredDriveNote[] = [];
-  const discoveredFolders = new Set<string>();
-  const visitedFolderIds = new Set<string>();
-  const rootNotebookLabel = folderId === 'root' ? 'Google Drive' : folderName;
-  discoveredFolders.add(rootNotebookLabel);
+  const seenNoteKeys = new Set<string>();
+  const totalChunks = Math.max(1, Math.ceil(allTargetFolderIds.length / FOLDER_QUERY_BATCH_SIZE));
 
-  const queue: { id: string; notebookPath: string }[] = [
-    { id: folderId, notebookPath: rootNotebookLabel },
-  ];
+  for (let start = 0; start < allTargetFolderIds.length; start += FOLDER_QUERY_BATCH_SIZE) {
+    const chunkIndex = Math.floor(start / FOLDER_QUERY_BATCH_SIZE) + 1;
+    const chunk = allTargetFolderIds.slice(start, start + FOLDER_QUERY_BATCH_SIZE);
+    const parentClause = chunk
+      .map(id => `'${id.replace(/'/g, "\\'")}' in parents`)
+      .join(' or ');
+    const q = `( ${parentClause} ) and trashed = false`;
 
-  let visitedFolders = 0;
-  while (queue.length > 0 && visitedFolders < 5000) {
-    const currentFolder = queue.shift()!;
-    if (visitedFolderIds.has(currentFolder.id)) continue;
-    visitedFolderIds.add(currentFolder.id);
-    visitedFolders++;
+    const entries = await fetchDriveFilesPaginated(token, q);
 
-    const children = await fetchDriveFolderChildren(token, currentFolder.id);
+    for (const entry of entries) {
+      // Skip folders and folder shortcuts (already traversed in Step 2)
+      if (
+        entry.mimeType === FOLDER_MIME ||
+        (entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetMimeType === FOLDER_MIME)
+      ) {
+        continue;
+      }
 
-    for (const entry of children) {
-      const targetId =
+      const matchingParents = (entry.parents || []).filter(p => folderPathById.has(p));
+      const parentNotebooks =
+        matchingParents.length > 0
+          ? Array.from(new Set(matchingParents.map(p => folderPathById.get(p)!)))
+          : [rootNotebookLabel];
+
+      const effectiveId =
         entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetId
           ? entry.shortcutDetails.targetId
           : entry.id;
@@ -276,23 +443,34 @@ export async function scanDriveDirectoryForImport(
           ? entry.shortcutDetails.targetMimeType
           : entry.mimeType;
 
-      if (effectiveMime === FOLDER_MIME) {
-        // Ignore hidden dot-folders (.obsidian, .trash, or any folder starting with '.')
+      for (const notebookPath of parentNotebooks) {
         if (isHiddenDotName(entry.name)) {
+          pushSkipped({
+            name: entry.name,
+            folderPath: notebookPath,
+            reason: 'Hidden dot-file ignored',
+          });
           continue;
         }
-        const cleanName = entry.name.replace(/\//g, '-').trim() || 'Subfolder';
-        const subPath = `${currentFolder.notebookPath}/${cleanName}`;
-        discoveredFolders.add(subPath);
-        if (!visitedFolderIds.has(targetId)) {
-          queue.push({ id: targetId, notebookPath: subPath });
+
+        if (!isSupportedNoteEntry(entry.name, effectiveMime)) {
+          pushSkipped({
+            name: entry.name,
+            folderPath: notebookPath,
+            reason: `Unsupported file format (${effectiveMime || 'non-Markdown'})`,
+          });
+          continue;
         }
-      } else if (isSupportedNoteEntry(entry.name, effectiveMime)) {
+
+        const dedupeKey = `${effectiveId}:::${notebookPath}`;
+        if (seenNoteKeys.has(dedupeKey)) continue;
+        seenNoteKeys.add(dedupeKey);
+
         discovered.push({
-          id: targetId,
+          id: effectiveId,
           name: entry.name,
           mimeType: effectiveMime,
-          notebook: currentFolder.notebookPath,
+          notebook: notebookPath,
           modifiedTime: entry.modifiedTime,
         });
       }
@@ -303,8 +481,8 @@ export async function scanDriveDirectoryForImport(
       phase: 'scanning',
       current: discovered.length,
       total: discovered.length,
-      percentage: Math.min(25, 5 + Math.round((visitedFolders / Math.max(1, visitedFolders + queue.length)) * 20)),
-      message: `Scanned ${visitedFolders} folder(s), found ${discovered.length} note(s)...`,
+      percentage: Math.min(35, 18 + Math.round((chunkIndex / totalChunks) * 17)),
+      message: `Scanned batch ${chunkIndex}/${totalChunks} (${scannedSubfoldersCount} subfolder(s)), found ${discovered.length} note(s)...`,
     });
   }
 
@@ -315,16 +493,22 @@ export async function scanDriveDirectoryForImport(
       current: 0,
       total: 0,
       percentage: 100,
-      message: `Scanned "${folderName}": ${discoveredFolders.size} folder(s), 0 Markdown/Google Doc notes found.`,
+      message: `Scanned "${folderName}": ${scannedSubfoldersCount} subfolder(s), 0 Markdown/Google Doc notes found.`,
     });
-    return { notes: [], folders: Array.from(discoveredFolders), failedCount: 0 };
+    return {
+      notes: [],
+      folders: Array.from(discoveredFolders),
+      failedCount: 0,
+      scannedSubfoldersCount,
+      skippedItems,
+    };
   }
 
   const importedNotes: Note[] = [];
   let completed = 0;
   let failedDownloads = 0;
 
-  // Download note contents in throttled batches of 5 files at a time
+  // Step 4: Download note contents in throttled batches of 5 files at a time
   for (let start = 0; start < discovered.length; start += DOWNLOAD_BATCH_SIZE) {
     const batch = discovered.slice(start, start + DOWNLOAD_BATCH_SIZE);
     await Promise.all(
@@ -336,15 +520,21 @@ export async function scanDriveDirectoryForImport(
           const fallbackTitle = item.name.replace(EXTRA_MARKDOWN_EXT_RE, '').trim() || 'Untitled Note';
           const parsed = parseMarkdownToNote(text, fallbackTitle, item.notebook, 'gdrive', item.modifiedTime, {
             preserveNotebook: true,
-            uniqueSeed: `gdrive_${item.id}`,
+            uniqueSeed: `gdrive_${item.id}:::${item.notebook}/${item.name}`,
           });
+          parsed.driveFileId = item.id;
           discoveredFolders.add(parsed.notebook);
           importedNotes.push(parsed);
         } else {
           failedDownloads++;
+          pushSkipped({
+            name: item.name,
+            folderPath: item.notebook,
+            reason: 'Failed to download note content from Google Drive (rate limit or permissions)',
+          });
         }
 
-        const pct = Math.round(25 + (completed / discovered.length) * 75);
+        const pct = Math.round(35 + (completed / discovered.length) * 65);
         onProgress?.({
           active: true,
           phase: 'downloading',
@@ -359,7 +549,7 @@ export async function scanDriveDirectoryForImport(
 
   if (importedNotes.length === 0 && failedDownloads > 0) {
     throw new Error(
-      `Found ${discovered.length} note file(s) in subfolders, but Google Drive denied download access or rate-limited all requests. Sign out and sign in with Google again to refresh Drive read permissions.`
+      `Found ${discovered.length} note file(s) across ${scannedSubfoldersCount} subfolder(s), but Google Drive denied download access or rate-limited all requests. Sign out and sign in with Google again to refresh Drive read permissions.`
     );
   }
 
@@ -367,6 +557,8 @@ export async function scanDriveDirectoryForImport(
     notes: importedNotes,
     folders: Array.from(discoveredFolders),
     failedCount: failedDownloads,
+    scannedSubfoldersCount,
+    skippedItems,
   };
 }
 
@@ -378,6 +570,417 @@ export async function scanDriveFolderForMarkdown(
 ): Promise<Note[]> {
   const result = await scanDriveDirectoryForImport(token, folderId, folderName, onProgress);
   return result.notes;
+}
+
+export function serializeNoteToDriveMarkdown(note: Note): string {
+  const escapeYaml = (val: string) => (val || '').replace(/"/g, '\\"');
+  const fmLines = [
+    '---',
+    `title: "${escapeYaml(note.title || 'Untitled Note')}"`,
+    `notebook: "${escapeYaml(note.notebook || 'Inbox')}"`,
+    `tags: [${(note.tags || []).map(t => `"${escapeYaml(t)}"`).join(', ')}]`,
+    `pinned: ${Boolean(note.pinned)}`,
+    ...(note.isTodo ? [`is_todo: true`, `todo_completed: ${Boolean(note.todoCompleted)}`] : []),
+    ...(note.author ? [`author: "${escapeYaml(note.author)}"`] : []),
+    ...(note.sourceUrl ? [`source_url: "${escapeYaml(note.sourceUrl)}"`] : []),
+    `updatedAt: ${note.updatedAt}`,
+    ...(note.createdAt ? [`createdAt: ${note.createdAt}`] : []),
+    `rev: ${note.rev}`,
+    '---',
+    '',
+  ];
+  return fmLines.join('\n') + (note.content || '');
+}
+
+function sanitizeDriveFileName(title: string): string {
+  const cleaned = (title || 'Untitled Note').replace(/[\\/:*?"<>|]/g, '_').trim();
+  const base = cleaned || 'Untitled Note';
+  return base.toLowerCase().endsWith('.md') ? base : `${base}.md`;
+}
+
+function isHiddenNotebookPath(notebook?: string): boolean {
+  if (!notebook) return false;
+  return /(^|\/)\.[^/]+(\/|$)/i.test(notebook.replace(/\\/g, '/').trim());
+}
+
+function resolveRelativeNotebookSegments(notebook: string, rootFolderName: string): string[] {
+  const rawParts = (notebook || 'Inbox')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  if (rawParts.length === 0) return [];
+
+  const rootLower = (rootFolderName || DEFAULT_DRIVE_BACKUP_FOLDER).trim().toLowerCase();
+  const firstLower = rawParts[0].toLowerCase();
+  if (firstLower === rootLower || firstLower === 'notenotes_backup' || firstLower === 'google drive') {
+    return rawParts.slice(1);
+  }
+  return rawParts;
+}
+
+export interface DriveBackupUpdate {
+  noteId: string;
+  driveBackupFileId: string;
+  lastBackedUpAt: number;
+}
+
+export interface DriveBackupResult {
+  backedUpNotes: DriveBackupUpdate[];
+  failedCount: number;
+}
+
+/**
+ * Safely uploads new or locally modified .md notes one-way into `NoteNotes_Backup`
+ * in batches of 5 with retry backoff on 429/403 rate limits.
+ * - Recreates the note's notebook folder tree inside `rootFolderId` (`application/vnd.google-apps.folder`).
+ * - Uses POST ?uploadType=multipart when `driveBackupFileId` is missing and stores the returned `id`.
+ * - Uses PATCH /{driveBackupFileId}?uploadType=multipart in-place when `driveBackupFileId` already exists.
+ */
+export async function backupNotesToGoogleDrive(
+  token: string,
+  notes: Note[],
+  rootFolderId: string,
+  rootFolderName = DEFAULT_DRIVE_BACKUP_FOLDER,
+  onProgress?: (progress: SyncProgress) => void
+): Promise<DriveBackupResult> {
+  const dirtyNotes = notes.filter(
+    n =>
+      !n.trash &&
+      !isHiddenNotebookPath(n.notebook) &&
+      (!n.driveBackupFileId || !n.lastBackedUpAt || n.updatedAt > n.lastBackedUpAt)
+  );
+
+  if (dirtyNotes.length === 0) {
+    return { backedUpNotes: [], failedCount: 0 };
+  }
+
+  const folderPromiseCache = new Map<string, Promise<string>>();
+
+  const ensureChildFolder = (parentId: string, name: string): Promise<string> => {
+    const cleanName = name.replace(/\//g, '-').trim() || 'Folder';
+    const cacheKey = `${parentId}:::${cleanName.toLowerCase()}`;
+    const cached = folderPromiseCache.get(cacheKey);
+    if (cached) return cached;
+
+    const promise = (async () => {
+      const q = `'${parentId.replace(/'/g, "\\'")}' in parents and name = '${cleanName.replace(/'/g, "\\'")}' and mimeType = '${FOLDER_MIME}' and trashed = false`;
+      const params = new URLSearchParams({
+        q,
+        fields: 'nextPageToken,files(id,name)',
+        pageSize: '10',
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+      });
+      const searchRes = await fetchDriveWithRetry(
+        `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
+        token
+      );
+      if (searchRes.ok) {
+        const searchData = await searchRes.json();
+        if (searchData.files && searchData.files.length > 0) {
+          return searchData.files[0].id as string;
+        }
+      }
+
+      const createRes = await fetchDriveWithRetry(
+        'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id',
+        token,
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            mimeType: FOLDER_MIME,
+            parents: [parentId],
+          }),
+        })
+      );
+      if (!createRes.ok) {
+        const errText = await createRes.text();
+        throw new Error(`Failed to create Drive subfolder "${cleanName}" (${createRes.status}): ${errText}`);
+      }
+      const created = await createRes.json();
+      return created.id as string;
+    })();
+
+    folderPromiseCache.set(cacheKey, promise);
+    return promise;
+  };
+
+  const resolveNotebookFolderId = async (notebook: string): Promise<string> => {
+    const segments = resolveRelativeNotebookSegments(notebook, rootFolderName);
+    let currentParentId = rootFolderId;
+    for (const seg of segments) {
+      currentParentId = await ensureChildFolder(currentParentId, seg);
+    }
+    return currentParentId;
+  };
+
+  const buildMultipartForm = (metadata: Record<string, unknown>, markdownContent: string): FormData => {
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    form.append('file', new Blob([markdownContent], { type: 'text/markdown' }));
+    return form;
+  };
+
+  const uploadOrUpdateSingle = async (note: Note): Promise<DriveBackupUpdate> => {
+    const parentId = await resolveNotebookFolderId(note.notebook);
+    const fileName = sanitizeDriveFileName(note.title);
+    const markdownContent = serializeNoteToDriveMarkdown(note);
+
+    if (note.driveBackupFileId) {
+      const patchRes = await fetchDriveWithRetry(
+        `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+          note.driveBackupFileId
+        )}?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime`,
+        token,
+        () => ({
+          method: 'PATCH',
+          body: buildMultipartForm({ name: fileName, mimeType: 'text/markdown' }, markdownContent),
+        })
+      );
+
+      if (patchRes.ok) {
+        const data = await patchRes.json();
+        const modMs = data.modifiedTime ? new Date(data.modifiedTime).getTime() : Date.now();
+        return {
+          noteId: note.id,
+          driveBackupFileId: (data.id as string) || note.driveBackupFileId,
+          lastBackedUpAt: Math.max(note.updatedAt, Number.isFinite(modMs) ? modMs : Date.now()),
+        };
+      }
+
+      if (patchRes.status !== 404) {
+        const errText = await patchRes.text();
+        if (patchRes.status === 403 || patchRes.status === 401) {
+          throw new Error(
+            'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+          );
+        }
+        throw new Error(`Drive backup update failed for "${note.title}" (${patchRes.status}): ${errText}`);
+      }
+      // If 404 (backup file was deleted in Drive), fall through to POST a fresh backup file
+    }
+
+    const postRes = await fetchDriveWithRetry(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,modifiedTime',
+      token,
+      () => ({
+        method: 'POST',
+        body: buildMultipartForm(
+          { name: fileName, mimeType: 'text/markdown', parents: [parentId] },
+          markdownContent
+        ),
+      })
+    );
+
+    if (!postRes.ok) {
+      const errText = await postRes.text();
+      if (postRes.status === 403 || postRes.status === 401) {
+        throw new Error(
+          'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+        );
+      }
+      throw new Error(`Drive backup upload failed for "${note.title}" (${postRes.status}): ${errText}`);
+    }
+
+    const created = await postRes.json();
+    const modMs = created.modifiedTime ? new Date(created.modifiedTime).getTime() : Date.now();
+    return {
+      noteId: note.id,
+      driveBackupFileId: created.id as string,
+      lastBackedUpAt: Math.max(note.updatedAt, Number.isFinite(modMs) ? modMs : Date.now()),
+    };
+  };
+
+  const backedUpNotes: DriveBackupUpdate[] = [];
+  let failedCount = 0;
+  let processed = 0;
+  let authFatalError: Error | null = null;
+
+  for (let i = 0; i < dirtyNotes.length; i += DOWNLOAD_BATCH_SIZE) {
+    const batch = dirtyNotes.slice(i, i + DOWNLOAD_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async note => {
+        try {
+          const updatedMeta = await uploadOrUpdateSingle(note);
+          backedUpNotes.push(updatedMeta);
+        } catch (err) {
+          failedCount++;
+          if (err instanceof Error && err.message.includes('permission denied')) {
+            authFatalError = err;
+          }
+          console.error(`Failed backing up "${note.title}" to Google Drive:`, err);
+        } finally {
+          processed++;
+          const pct = Math.round((processed / dirtyNotes.length) * 100);
+          onProgress?.({
+            active: true,
+            phase: 'uploading',
+            current: processed,
+            total: dirtyNotes.length,
+            percentage: pct,
+            message: `Backing up to NoteNotes_Backup (${processed}/${dirtyNotes.length}): ${note.title}`,
+          });
+        }
+      })
+    );
+
+    if (authFatalError) {
+      throw authFatalError;
+    }
+  }
+
+  return { backedUpNotes, failedCount };
+}
+
+export async function backupDatedSnapshotToGoogleDrive(
+  token: string,
+  notes: Note[],
+  rootFolderId: string,
+  onProgress?: (progress: SyncProgress) => void
+): Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }> {
+  const activeNotes = notes.filter(n => !n.trash && !isHiddenNotebookPath(n.notebook));
+  if (activeNotes.length === 0) {
+    throw new Error('No active notes to snapshot.');
+  }
+
+  const now = new Date();
+  const pad = (n: number) => n.toString().padStart(2, '0');
+  const snapshotFolderName = `Backup_${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+  onProgress?.({
+    active: true,
+    phase: 'uploading',
+    current: 0,
+    total: activeNotes.length,
+    percentage: 5,
+    message: `Creating dated snapshot folder "${snapshotFolderName}" inside NoteNotes_Backup...`,
+  });
+
+  const createFolderRes = await fetchDriveWithRetry(
+    'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id',
+    token,
+    () => ({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: snapshotFolderName,
+        mimeType: FOLDER_MIME,
+        parents: [rootFolderId],
+      }),
+    })
+  );
+
+  if (!createFolderRes.ok) {
+    const errText = await createFolderRes.text();
+    throw new Error(`Failed to create dated snapshot folder "${snapshotFolderName}" (${createFolderRes.status}): ${errText}`);
+  }
+
+  const snapshotFolderData = await createFolderRes.json();
+  const snapshotFolderId = snapshotFolderData.id as string;
+
+  const folderPromiseCache = new Map<string, Promise<string>>();
+
+  const ensureChildFolder = (parentId: string, name: string): Promise<string> => {
+    const cleanName = name.replace(/\//g, '-').trim() || 'Folder';
+    const cacheKey = `${parentId}:::${cleanName.toLowerCase()}`;
+    const cached = folderPromiseCache.get(cacheKey);
+    if (cached) return cached;
+
+    const promise = (async () => {
+      const createRes = await fetchDriveWithRetry(
+        'https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id',
+        token,
+        () => ({
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: cleanName,
+            mimeType: FOLDER_MIME,
+            parents: [parentId],
+          }),
+        })
+      );
+      if (!createRes.ok) {
+        const errText = await createRes.text();
+        throw new Error(`Failed to create Drive subfolder "${cleanName}" (${createRes.status}): ${errText}`);
+      }
+      const created = await createRes.json();
+      return created.id as string;
+    })();
+
+    folderPromiseCache.set(cacheKey, promise);
+    return promise;
+  };
+
+  const resolveNotebookFolderId = async (notebook: string): Promise<string> => {
+    const segments = resolveRelativeNotebookSegments(notebook, DEFAULT_DRIVE_BACKUP_FOLDER);
+    let currentParentId = snapshotFolderId;
+    for (const seg of segments) {
+      currentParentId = await ensureChildFolder(currentParentId, seg);
+    }
+    return currentParentId;
+  };
+
+  const buildMultipartForm = (metadata: Record<string, unknown>, markdownContent: string): FormData => {
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    form.append('file', new Blob([markdownContent], { type: 'text/markdown' }));
+    return form;
+  };
+
+  let backedUpCount = 0;
+  let failedCount = 0;
+  let processed = 0;
+
+  for (let i = 0; i < activeNotes.length; i += DOWNLOAD_BATCH_SIZE) {
+    const batch = activeNotes.slice(i, i + DOWNLOAD_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async note => {
+        try {
+          const parentId = await resolveNotebookFolderId(note.notebook);
+          const fileName = sanitizeDriveFileName(note.title);
+          const markdownContent = serializeNoteToDriveMarkdown(note);
+
+          const postRes = await fetchDriveWithRetry(
+            'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id',
+            token,
+            () => ({
+              method: 'POST',
+              body: buildMultipartForm(
+                { name: fileName, mimeType: 'text/markdown', parents: [parentId] },
+                markdownContent
+              ),
+            })
+          );
+
+          if (!postRes.ok) {
+            throw new Error(`Failed to upload "${note.title}" to snapshot folder`);
+          }
+          backedUpCount++;
+        } catch (err) {
+          failedCount++;
+          console.error(`Failed uploading note to dated snapshot folder:`, err);
+        } finally {
+          processed++;
+          const pct = Math.round((processed / activeNotes.length) * 100);
+          onProgress?.({
+            active: true,
+            phase: 'uploading',
+            current: processed,
+            total: activeNotes.length,
+            percentage: pct,
+            message: `Uploading snapshot (${processed}/${activeNotes.length}): ${note.title}`,
+          });
+        }
+      })
+    );
+  }
+
+  return { snapshotFolderName, backedUpCount, failedCount };
 }
 
 export const googleDriveAdapter: SyncTargetAdapter = {
@@ -452,7 +1055,8 @@ export const googleDriveAdapter: SyncTargetAdapter = {
       throw new Error('Missing Google Drive access token. Sign in with Google first.');
     }
 
-    const parentFolderId = config.gdriveFolderId || (await ensureNoteNotesDriveFolder(token, 'NoteNotes'));
+    const parentFolderId =
+      config.driveBackupFolderId || (await ensureNoteNotesDriveFolder(token, DEFAULT_DRIVE_BACKUP_FOLDER));
     const fileName = file.path.split('/').pop() || file.path;
 
     const q = encodeURIComponent(`name = '${fileName.replace(/'/g, "\\'")}' and '${parentFolderId}' in parents and trashed = false`);
@@ -467,14 +1071,25 @@ export const googleDriveAdapter: SyncTargetAdapter = {
     }
 
     if (existingId) {
-      await fetch(`https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=media`, {
-        method: 'PATCH',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'text/markdown',
-        },
-        body: file.content,
-      });
+      const patchRes = await fetchDriveWithRetry(
+        `https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=multipart`,
+        token,
+        () => {
+          const patchForm = new FormData();
+          patchForm.append(
+            'metadata',
+            new Blob([JSON.stringify({ name: fileName, mimeType: 'text/markdown' })], {
+              type: 'application/json',
+            })
+          );
+          patchForm.append('file', new Blob([file.content], { type: 'text/markdown' }));
+          return { method: 'PATCH', body: patchForm };
+        }
+      );
+      if (!patchRes.ok) {
+        const errText = await patchRes.text();
+        throw new Error(`Google Drive update failed (${patchRes.status}): ${errText}`);
+      }
       return;
     }
 
@@ -483,15 +1098,17 @@ export const googleDriveAdapter: SyncTargetAdapter = {
       mimeType: 'text/markdown',
       parents: [parentFolderId],
     };
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-    form.append('file', new Blob([file.content], { type: 'text/markdown' }));
 
-    const uploadRes = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
-      body: form,
-    });
+    const uploadRes = await fetchDriveWithRetry(
+      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart',
+      token,
+      () => {
+        const form = new FormData();
+        form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+        form.append('file', new Blob([file.content], { type: 'text/markdown' }));
+        return { method: 'POST', body: form };
+      }
+    );
 
     if (!uploadRes.ok) {
       const errText = await uploadRes.text();

@@ -5,12 +5,15 @@ import {
   NoteVersion,
   SyncConfig,
   SyncProgress,
+  DriveBackupStatus,
   TaskItem,
   BacklinkInfo,
   EditorPreferences,
   ShortcutMap,
   HotstringMap,
   CustomHotstring,
+  ImportSkippedItem,
+  CloudDirectoryImportSummary,
 } from '../types/note';
 import {
   DEFAULT_EDITOR_PREFS,
@@ -29,6 +32,10 @@ import {
   googleDriveAdapter,
   scanDriveDirectoryForImport,
   ensureNoteNotesDriveFolder,
+  backupNotesToGoogleDrive,
+  backupDatedSnapshotToGoogleDrive,
+  DEFAULT_DRIVE_BACKUP_FOLDER,
+  DriveBackupUpdate,
 } from '../services/sync/adapters/googleDriveAdapter';
 import { oneDriveAdapter, scanOneDriveFolderForImport } from '../services/sync/adapters/oneDriveAdapter';
 import { dropboxAdapter, scanDropboxFolderForImport } from '../services/sync/adapters/dropboxAdapter';
@@ -49,6 +56,13 @@ import {
   saveNoteVersionSnapshot,
   toggleVersionMilestonePin,
 } from '../services/versionHistory';
+import {
+  computeNoteContentHash,
+  findAutoCleanDuplicatePlan,
+  isIgnoredDuplicateFolder,
+  normalizeDuplicateTitle,
+  normalizeNotebookPathKey,
+} from '../services/duplicateScanner';
 
 const QUICK_CACHE_KEY = 'notenotes_quick_cache_v1';
 const AUTO_SNAPSHOT_DEBOUNCE_MS = 5 * 60 * 1000; // 5 minutes idle after last edit
@@ -161,6 +175,8 @@ export function useNotesVault() {
     initialCache?.openTabs && initialCache.openTabs.length > 0 ? initialCache.openTabs : ['welcome']
   );
   const [syncConfig, setSyncConfig] = useState<SyncConfig>(DEFAULT_SYNC_CONFIG);
+  const syncConfigRef = useRef<SyncConfig>(syncConfig);
+  syncConfigRef.current = syncConfig;
 
   // Navigation filters
   const [selectedNotebook, setSelectedNotebook] = useState<string | null>(null);
@@ -186,6 +202,13 @@ export function useNotesVault() {
   );
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const isSyncingRef = useRef<boolean>(isSyncing);
+  isSyncingRef.current = isSyncing;
+  const [isBackingUpDrive, setIsBackingUpDrive] = useState<boolean>(false);
+  const isBackingUpDriveRef = useRef<boolean>(isBackingUpDrive);
+  isBackingUpDriveRef.current = isBackingUpDrive;
+  const [driveBackupError, setDriveBackupError] = useState<string | null>(null);
+  const [lastDriveBackupAt, setLastDriveBackupAt] = useState<number | null>(null);
   const [syncProgress, setSyncProgress] = useState<SyncProgress>(IDLE_SYNC_PROGRESS);
   const [customNotebooks, setCustomNotebooks] = useState<string[]>(
     () => initialCache?.customNotebooks || ['Getting Started', 'Guides', 'Work/Projects', 'Personal/Journal']
@@ -193,24 +216,70 @@ export function useNotesVault() {
   const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() =>
     initialCache?.editorPrefs ? { ...DEFAULT_EDITOR_PREFS, ...initialCache.editorPrefs } : DEFAULT_EDITOR_PREFS
   );
+  const editorPrefsRef = useRef<EditorPreferences>(editorPrefs);
+  editorPrefsRef.current = editorPrefs;
+
+  const activeNoteIdRef = useRef<string>(activeNoteId);
+  activeNoteIdRef.current = activeNoteId;
+
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => getDefaultShortcutMap());
   const [hotstrings, setHotstrings] = useState<HotstringMap>(() => getDefaultHotstringMap());
   const [customHotstrings, setCustomHotstrings] = useState<CustomHotstring[]>(DEFAULT_CUSTOM_HOTSTRINGS);
 
+  const [toastMessage, setToastMessage] = useState<{
+    id: number;
+    text: string;
+    tone: 'success' | 'info';
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((text: string, tone: 'success' | 'info' = 'success') => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    const id = Date.now();
+    setToastMessage({ id, text, tone });
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(prev => (prev?.id === id ? null : prev));
+      toastTimerRef.current = null;
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage(null);
+  }, []);
+
   // Per-note version baseline, dirty flags, and 5-minute idle timers
   const versionBaselineRef = useRef<Map<string, { title: string; content: string }>>(new Map());
   const versionTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const contentHashTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const autoDriveBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyVersionNoteIdsRef = useRef<Set<string>>(new Set());
   const prevActiveNoteIdRef = useRef<string>(activeNoteId);
 
-  // Clean up any pending version debounce timers on unmount
+  // Clean up any pending timers on unmount
   useEffect(() => {
     const timers = versionTimersRef.current;
+    const hashTimers = contentHashTimersRef.current;
     return () => {
       for (const timer of timers.values()) {
         clearTimeout(timer);
       }
       timers.clear();
+      for (const timer of hashTimers.values()) {
+        clearTimeout(timer);
+      }
+      hashTimers.clear();
+      if (autoDriveBackupTimerRef.current) {
+        clearTimeout(autoDriveBackupTimerRef.current);
+      }
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
     };
   }, []);
 
@@ -307,6 +376,46 @@ export function useNotesVault() {
 
       // Lazily initialize Firestore persistentLocalCache after local-first mount
       scheduleLazyFirestoreInit();
+
+      // Lazily backfill missing contentHash metadata after startup render so 1,000+ note boots stay <400ms
+      const loadedNotes = allNotes.length > 0 ? allNotes : INITIAL_NOTES;
+      const missingHashes = loadedNotes.filter(n => typeof n.contentHash !== 'string');
+      if (missingHashes.length > 0) {
+        setTimeout(() => {
+          void (async () => {
+            const hashMap = new Map<string, string>();
+            for (let i = 0; i < missingHashes.length; i += 25) {
+              const batch = missingHashes.slice(i, i + 25);
+              await Promise.all(
+                batch.map(async note => {
+                  hashMap.set(note.id, await computeNoteContentHash(note.content));
+                })
+              );
+              // Yield between batches so typing/rendering stays silky smooth
+              await new Promise(resolve => setTimeout(resolve, 0));
+            }
+
+            const toUpdate: Note[] = [];
+            setNotes(prev =>
+              prev.map(n => {
+                const computed = hashMap.get(n.id);
+                if (computed === undefined || typeof n.contentHash === 'string') return n;
+                const next = { ...n, contentHash: computed };
+                toUpdate.push(next);
+                return next;
+              })
+            );
+
+            if (toUpdate.length > 0) {
+              const txWrite = database.transaction('notes', 'readwrite');
+              for (const n of toUpdate) {
+                await txWrite.store.put(n);
+              }
+              await txWrite.done;
+            }
+          })();
+        }, 500);
+      }
     }
     void initDB();
   }, []);
@@ -328,71 +437,711 @@ export function useNotesVault() {
     }
   }, [db]);
 
-  const importNotesBatch = useCallback(
-    async (importedNotes: Note[]): Promise<{ importedCount: number; updatedCount: number }> => {
-      if (importedNotes.length === 0) return { importedCount: 0, updatedCount: 0 };
+  const cleanVaultDuplicates = useCallback(
+    async (options?: {
+      showEmptyToast?: boolean;
+      overrideNotes?: Note[];
+      suppressToast?: boolean;
+    }): Promise<{ removedCount: number; trashedCount: number; deletedCount: number }> => {
+      const activeDb = dbRef.current || db;
+      const sourceNotes = options?.overrideNotes || notesRef.current;
+      const plan = await findAutoCleanDuplicatePlan(sourceNotes);
 
-      const existingMap = new Map(notesRef.current.map(n => [n.id, n]));
+      const permanentlyDelete = Boolean(editorPrefsRef.current.autoCleanupDuplicateTrash);
+      const removalMap = new Map<string, { keepNote: Note; olderNote: Note }>();
+      for (const item of plan.removals) {
+        removalMap.set(item.olderNote.id, item);
+      }
+
+      const toPersist: Note[] = [];
+      const toDeleteIds: string[] = [];
+      let trashedCount = 0;
+      let deletedCount = 0;
+      const now = Date.now();
+
+      for (const item of plan.removals) {
+        const { keepNote, olderNote } = item;
+        await saveNoteVersionSnapshot(activeDb, olderNote, 'auto', false);
+        if (permanentlyDelete) {
+          // Also archive onto the winning note's history before permanently deleting older duplicate
+          if (keepNote.id !== olderNote.id) {
+            await saveNoteVersionSnapshot(activeDb, { ...olderNote, id: keepNote.id }, 'auto', false);
+          }
+          toDeleteIds.push(olderNote.id);
+          deletedCount++;
+        } else {
+          const olderHash = plan.hashesById[olderNote.id] ?? olderNote.contentHash;
+          toPersist.push({
+            ...olderNote,
+            contentHash: olderHash,
+            trash: true,
+            updatedAt: now,
+            rev: olderNote.rev + 1,
+          });
+          trashedCount++;
+        }
+      }
+
+      // Also persist any newly computed contentHash onto remaining active notes
+      for (const n of sourceNotes) {
+        if (removalMap.has(n.id) || n.trash) continue;
+        const computed = plan.hashesById[n.id];
+        if (typeof computed === 'string' && typeof n.contentHash !== 'string') {
+          toPersist.push({ ...n, contentHash: computed });
+        }
+      }
+
+      const deleteSet = new Set(toDeleteIds);
+      const persistMap = new Map(toPersist.map(n => [n.id, n]));
+
+      if (activeDb && (toPersist.length > 0 || toDeleteIds.length > 0)) {
+        const tx = activeDb.transaction('notes', 'readwrite');
+        for (const n of toPersist) {
+          await tx.store.put(n);
+        }
+        for (const id of toDeleteIds) {
+          await tx.store.delete(id);
+        }
+        await tx.done;
+      }
+
+      const nextNotes = sourceNotes
+        .filter(n => !deleteSet.has(n.id))
+        .map(n => persistMap.get(n.id) || n);
+
+      if (toPersist.length > 0 || toDeleteIds.length > 0) {
+        notesRef.current = nextNotes;
+        setNotes(nextNotes);
+      }
+
+      if (removalMap.size > 0) {
+        setOpenTabs(prev => prev.filter(id => !removalMap.has(id)));
+        const currentActive = activeNoteIdRef.current;
+        const removedActive = removalMap.get(currentActive);
+        if (removedActive) {
+          setActiveNoteId(removedActive.keepNote.id);
+        }
+      }
+
+      const removedCount = plan.removals.length;
+      if (!options?.suppressToast) {
+        if (removedCount > 0) {
+          showToast(
+            `Removed ${removedCount} duplicate note${removedCount === 1 ? '' : 's'}${
+              permanentlyDelete ? ' (permanently deleted)' : ''
+            }`
+          );
+        } else if (options?.showEmptyToast) {
+          showToast('Vault is already clean — 0 duplicate notes found', 'info');
+        }
+      }
+
+      return { removedCount, trashedCount, deletedCount };
+    },
+    [db, showToast]
+  );
+
+  const importNotesBatch = useCallback(
+    async (
+      importedNotes: Note[],
+      options?: {
+        source?: 'gdrive' | 'cloud' | 'local' | 'firebase' | 'zip' | 'app';
+        runAutoClean?: boolean;
+        showToastOnClean?: boolean;
+        skipAutoSwitchTab?: boolean;
+      }
+    ): Promise<{
+      importedCount: number;
+      updatedCount: number;
+      skippedCount: number;
+      removedDuplicatesCount: number;
+      skippedItems: ImportSkippedItem[];
+    }> => {
+      const activeDb = dbRef.current || db;
+      const autoCleanEnabled =
+        options?.runAutoClean !== undefined
+          ? options.runAutoClean
+          : editorPrefsRef.current.autoCleanDuplicates;
+      const permanentlyDelete = Boolean(editorPrefsRef.current.autoCleanupDuplicateTrash);
+
+      if (importedNotes.length === 0) {
+        if (autoCleanEnabled) {
+          const cleanRes = await cleanVaultDuplicates({ suppressToast: true });
+          if ((options?.showToastOnClean || cleanRes.removedCount > 0) && cleanRes.removedCount > 0) {
+            showToast(
+              `Removed ${cleanRes.removedCount} duplicate note${cleanRes.removedCount === 1 ? '' : 's'}`
+            );
+          }
+          return {
+            importedCount: 0,
+            updatedCount: 0,
+            skippedCount: 0,
+            removedDuplicatesCount: cleanRes.removedCount,
+            skippedItems: [],
+          };
+        }
+        return {
+          importedCount: 0,
+          updatedCount: 0,
+          skippedCount: 0,
+          removedDuplicatesCount: 0,
+          skippedItems: [],
+        };
+      }
+
+      // Compute normalized SHA-256 content hashes for incoming notes and any unhashed active notes
+      const workingNotes = [...notesRef.current];
+      const hashedExisting = await Promise.all(
+        workingNotes.map(async n => {
+          if (n.trash || isIgnoredDuplicateFolder(n.notebook) || typeof n.contentHash === 'string') {
+            return n;
+          }
+          return { ...n, contentHash: await computeNoteContentHash(n.content) };
+        })
+      );
+
+      const incomingWithHashes = await Promise.all(
+        importedNotes.map(async n => ({
+          ...n,
+          contentHash:
+            typeof n.contentHash === 'string'
+              ? n.contentHash
+              : await computeNoteContentHash(n.content),
+        }))
+      );
+
+      const noteStateMap = new Map<string, Note>(hashedExisting.map(n => [n.id, n]));
+      const activeHashMap = new Map<string, Note>();
+      const activeTitleFolderMap = new Map<string, Note>();
+      const activeDriveFileFolderMap = new Map<string, Note>();
+      const deletedIds = new Set<string>();
+      const changedNoteIds = new Set<string>();
+
+      const indexActiveNote = (n: Note) => {
+        if (n.trash || isIgnoredDuplicateFolder(n.notebook)) return;
+        if (n.contentHash) {
+          activeHashMap.set(n.contentHash, n);
+        }
+        const normTitle = normalizeDuplicateTitle(n.title);
+        if (normTitle) {
+          activeTitleFolderMap.set(`${normTitle}:::${normalizeNotebookPathKey(n.notebook)}`, n);
+        }
+        if (n.driveFileId) {
+          activeDriveFileFolderMap.set(`${n.driveFileId}:::${normalizeNotebookPathKey(n.notebook)}`, n);
+        }
+      };
+
+      const unindexActiveNote = (n: Note) => {
+        if (n.contentHash && activeHashMap.get(n.contentHash)?.id === n.id) {
+          activeHashMap.delete(n.contentHash);
+        }
+        const normTitle = normalizeDuplicateTitle(n.title);
+        if (normTitle) {
+          const tfKey = `${normTitle}:::${normalizeNotebookPathKey(n.notebook)}`;
+          if (activeTitleFolderMap.get(tfKey)?.id === n.id) {
+            activeTitleFolderMap.delete(tfKey);
+          }
+        }
+        if (n.driveFileId) {
+          const dfKey = `${n.driveFileId}:::${normalizeNotebookPathKey(n.notebook)}`;
+          if (activeDriveFileFolderMap.get(dfKey)?.id === n.id) {
+            activeDriveFileFolderMap.delete(dfKey);
+          }
+        }
+      };
+
+      for (const n of hashedExisting) {
+        if (n.contentHash !== workingNotes.find(w => w.id === n.id)?.contentHash) {
+          changedNoteIds.add(n.id);
+        }
+        indexActiveNote(n);
+      }
+
       let importedCount = 0;
       let updatedCount = 0;
-      const activeDb = dbRef.current || db;
+      let skippedCount = 0;
+      let removedDuplicatesCount = 0;
+      let firstKeptId: string | null = null;
+      const skippedItems: ImportSkippedItem[] = [];
+      const now = Date.now();
 
-      // Capture pre-sync snapshots before cloud sync / import replaces existing local notes
-      for (const incomingNote of importedNotes) {
-        const prevNote = existingMap.get(incomingNote.id);
-        if (prevNote) {
-          updatedCount++;
-          if (prevNote.content !== incomingNote.content || prevNote.title !== incomingNote.title) {
-            await saveNoteVersionSnapshot(activeDb, prevNote, 'pre-sync', false);
-            dirtyVersionNoteIdsRef.current.delete(prevNote.id);
-            const pendingTimer = versionTimersRef.current.get(prevNote.id);
+      for (const incoming of incomingWithHashes) {
+        if (incoming.trash) {
+          noteStateMap.set(incoming.id, incoming);
+          changedNoteIds.add(incoming.id);
+          continue;
+        }
+
+        const driveFolderMatch = incoming.driveFileId
+          ? activeDriveFileFolderMap.get(`${incoming.driveFileId}:::${normalizeNotebookPathKey(incoming.notebook)}`)
+          : undefined;
+        const resolvedIncoming =
+          driveFolderMatch && driveFolderMatch.id !== incoming.id
+            ? { ...incoming, id: driveFolderMatch.id }
+            : incoming;
+
+        // 1. Exact SHA-256 content hash match against existing active notes -> skip creating duplicate
+        if (resolvedIncoming.contentHash && activeHashMap.has(resolvedIncoming.contentHash)) {
+          const existingMatch = activeHashMap.get(resolvedIncoming.contentHash)!;
+          skippedCount++;
+          if (skippedItems.length < 150) {
+            skippedItems.push({
+              name: resolvedIncoming.title,
+              folderPath: resolvedIncoming.notebook,
+              reason:
+                existingMatch.id === resolvedIncoming.id
+                  ? 'Unchanged (already up to date)'
+                  : `Identical content (SHA-256 match with "${existingMatch.title}" in ${existingMatch.notebook})`,
+            });
+          }
+          continue;
+        }
+
+        const prevById = noteStateMap.get(resolvedIncoming.id) || driveFolderMatch;
+        const normTitle = normalizeDuplicateTitle(resolvedIncoming.title);
+        const tfKey = normTitle ? `${normTitle}:::${normalizeNotebookPathKey(resolvedIncoming.notebook)}` : '';
+        const existingTitleFolder = tfKey ? activeTitleFolderMap.get(tfKey) : undefined;
+
+        // 2. Exact same title + folder collision with a different note ID -> keep newer, snapshot & remove/trash older
+        if (existingTitleFolder && existingTitleFolder.id !== incoming.id) {
+          if (incoming.updatedAt >= existingTitleFolder.updatedAt) {
+            // Incoming is newer or same age: keep incoming, snapshot & trash/delete existing
+            await saveNoteVersionSnapshot(activeDb, existingTitleFolder, 'pre-sync', false);
+            unindexActiveNote(existingTitleFolder);
+            dirtyVersionNoteIdsRef.current.delete(existingTitleFolder.id);
+            const pendingTimer = versionTimersRef.current.get(existingTitleFolder.id);
             if (pendingTimer) {
               clearTimeout(pendingTimer);
-              versionTimersRef.current.delete(prevNote.id);
+              versionTimersRef.current.delete(existingTitleFolder.id);
+            }
+
+            if (permanentlyDelete) {
+              await saveNoteVersionSnapshot(
+                activeDb,
+                { ...existingTitleFolder, id: incoming.id },
+                'pre-sync',
+                false
+              );
+              noteStateMap.delete(existingTitleFolder.id);
+              deletedIds.add(existingTitleFolder.id);
+            } else {
+              const trashedOlder: Note = {
+                ...existingTitleFolder,
+                trash: true,
+                updatedAt: now,
+                rev: existingTitleFolder.rev + 1,
+              };
+              noteStateMap.set(trashedOlder.id, trashedOlder);
+              changedNoteIds.add(trashedOlder.id);
+            }
+
+            noteStateMap.set(incoming.id, incoming);
+            changedNoteIds.add(incoming.id);
+            indexActiveNote(incoming);
+            versionBaselineRef.current.set(incoming.id, {
+              title: incoming.title,
+              content: incoming.content,
+            });
+            if (!firstKeptId) firstKeptId = incoming.id;
+            importedCount++;
+            removedDuplicatesCount++;
+          } else {
+            // Existing note is strictly newer: keep existing, snapshot older incoming, trash or discard
+            await saveNoteVersionSnapshot(activeDb, incoming, 'pre-sync', false);
+            await saveNoteVersionSnapshot(
+              activeDb,
+              { ...incoming, id: existingTitleFolder.id },
+              'pre-sync',
+              false
+            );
+            if (!permanentlyDelete) {
+              const trashedIncoming: Note = {
+                ...incoming,
+                trash: true,
+                updatedAt: now,
+              };
+              noteStateMap.set(trashedIncoming.id, trashedIncoming);
+              changedNoteIds.add(trashedIncoming.id);
+            }
+            if (!firstKeptId) firstKeptId = existingTitleFolder.id;
+            removedDuplicatesCount++;
+          }
+          continue;
+        }
+
+        // 3. Genuine update to same existing note ID (pre-sync snapshot before overwrite)
+        if (prevById) {
+          unindexActiveNote(prevById);
+          updatedCount++;
+          if (prevById.content !== incoming.content || prevById.title !== incoming.title) {
+            await saveNoteVersionSnapshot(activeDb, prevById, 'pre-sync', false);
+            dirtyVersionNoteIdsRef.current.delete(prevById.id);
+            const pendingTimer = versionTimersRef.current.get(prevById.id);
+            if (pendingTimer) {
+              clearTimeout(pendingTimer);
+              versionTimersRef.current.delete(prevById.id);
             }
           }
         } else {
           importedCount++;
         }
-        versionBaselineRef.current.set(incomingNote.id, {
-          title: incomingNote.title,
-          content: incomingNote.content,
+
+        noteStateMap.set(incoming.id, incoming);
+        changedNoteIds.add(incoming.id);
+        indexActiveNote(incoming);
+        versionBaselineRef.current.set(incoming.id, {
+          title: incoming.title,
+          content: incoming.content,
         });
+        if (!firstKeptId) firstKeptId = incoming.id;
       }
 
-      if (activeDb) {
+      if (activeDb && (changedNoteIds.size > 0 || deletedIds.size > 0)) {
         const tx = activeDb.transaction('notes', 'readwrite');
-        for (const note of importedNotes) {
-          await tx.store.put(note);
+        for (const id of changedNoteIds) {
+          const noteToPut = noteStateMap.get(id);
+          if (noteToPut) await tx.store.put(noteToPut);
+        }
+        for (const id of deletedIds) {
+          await tx.store.delete(id);
         }
         await tx.done;
       }
 
-      setNotes(prev => {
-        const map = new Map(prev.map(n => [n.id, n]));
-        for (const note of importedNotes) {
-          map.set(note.id, note);
-        }
-        return Array.from(map.values());
-      });
+      let finalNotes = Array.from(noteStateMap.values());
+      notesRef.current = finalNotes;
+      setNotes(finalNotes);
 
-      if (importedNotes[0]) {
-        setActiveNoteId(importedNotes[0].id);
-        setOpenTabs(prev => (prev.includes(importedNotes[0].id) ? prev : [...prev, importedNotes[0].id]));
+      if (deletedIds.size > 0 || removedDuplicatesCount > 0) {
+        const trashedOrDeletedIds = new Set<string>(deletedIds);
+        for (const n of finalNotes) {
+          if (n.trash && changedNoteIds.has(n.id)) trashedOrDeletedIds.add(n.id);
+        }
+        if (trashedOrDeletedIds.size > 0) {
+          setOpenTabs(prev => prev.filter(t => !trashedOrDeletedIds.has(t)));
+        }
       }
 
-      return { importedCount, updatedCount };
+      if (firstKeptId && !options?.skipAutoSwitchTab) {
+        setActiveNoteId(firstKeptId);
+        setOpenTabs(prev => (prev.includes(firstKeptId!) ? prev : [...prev, firstKeptId!]));
+      }
+
+      // Run background vault duplicate auto-cleaner if enabled
+      if (autoCleanEnabled) {
+        const cleanRes = await cleanVaultDuplicates({
+          overrideNotes: finalNotes,
+          suppressToast: true,
+        });
+        removedDuplicatesCount += cleanRes.removedCount;
+      }
+
+      if (options?.showToastOnClean || removedDuplicatesCount > 0) {
+        if (removedDuplicatesCount > 0 && skippedCount > 0) {
+          showToast(
+            `Removed ${removedDuplicatesCount} duplicate note${removedDuplicatesCount === 1 ? '' : 's'} (${skippedCount} exact skipped)`
+          );
+        } else if (removedDuplicatesCount > 0) {
+          showToast(
+            `Removed ${removedDuplicatesCount} duplicate note${removedDuplicatesCount === 1 ? '' : 's'}`
+          );
+        } else if (skippedCount > 0) {
+          showToast(
+            `Skipped ${skippedCount} duplicate note${skippedCount === 1 ? '' : 's'} already in vault`,
+            'info'
+          );
+        }
+      }
+
+      return { importedCount, updatedCount, skippedCount, removedDuplicatesCount, skippedItems };
+    },
+    [db, cleanVaultDuplicates, showToast]
+  );
+
+  const applyDriveBackupUpdates = useCallback(
+    async (updates: DriveBackupUpdate[]) => {
+      if (updates.length === 0) return;
+      const updateMap = new Map(updates.map(u => [u.noteId, u]));
+      const persisted: Note[] = [];
+      const nextNotes = notesRef.current.map(n => {
+        const meta = updateMap.get(n.id);
+        if (!meta) return n;
+        const next: Note = {
+          ...n,
+          driveBackupFileId: meta.driveBackupFileId,
+          lastBackedUpAt: meta.lastBackedUpAt,
+        };
+        persisted.push(next);
+        return next;
+      });
+
+      if (persisted.length === 0) return;
+      notesRef.current = nextNotes;
+      setNotes(nextNotes);
+
+      const activeDb = dbRef.current || db;
+      if (activeDb) {
+        const tx = activeDb.transaction('notes', 'readwrite');
+        for (const n of persisted) {
+          await tx.store.put(n);
+        }
+        await tx.done;
+      }
     },
     [db]
   );
 
+  const backupNotesToDrive = useCallback(
+    async (opts?: {
+      tokenOverride?: string;
+      silent?: boolean;
+      onProgress?: (progress: SyncProgress) => void;
+    }): Promise<{ backedUpCount: number; failedCount: number }> => {
+      const cfg = syncConfigRef.current;
+      let token =
+        opts?.tokenOverride?.trim() ||
+        cfg.gdriveAccessToken?.trim() ||
+        getGoogleDriveAccessToken('backup');
+
+      if (!token) {
+        if (opts?.silent) {
+          // Background debounced auto-backup must never pop up OAuth UI spontaneously
+          return { backedUpCount: 0, failedCount: 0 };
+        }
+        const currentUser = getCurrentUser();
+        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+      }
+
+      const dirtyNotes = notesRef.current.filter(
+        n =>
+          !n.trash &&
+          !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim()) &&
+          (!n.driveBackupFileId || !n.lastBackedUpAt || n.updatedAt > n.lastBackedUpAt)
+      );
+
+      if (dirtyNotes.length === 0) {
+        setDriveBackupError(null);
+        setLastDriveBackupAt(Date.now());
+        if (!opts?.silent) {
+          setSyncProgress({
+            active: false,
+            phase: 'done',
+            current: 0,
+            total: 0,
+            percentage: 100,
+            message: `Drive Backup: All notes are already backed up in ${DEFAULT_DRIVE_BACKUP_FOLDER}.`,
+          });
+          showToast('Drive Backup: Up to date', 'info');
+        }
+        return { backedUpCount: 0, failedCount: 0 };
+      }
+
+      setIsBackingUpDrive(true);
+      if (!opts?.silent) {
+        setIsSyncing(true);
+        setSyncProgress({
+          active: true,
+          phase: 'uploading',
+          current: 0,
+          total: dirtyNotes.length,
+          percentage: 5,
+          message: `Preparing backup of ${dirtyNotes.length} note(s) to ${DEFAULT_DRIVE_BACKUP_FOLDER}...`,
+        });
+      }
+      setDriveBackupError(null);
+
+      try {
+        let backupRootId = cfg.driveBackupFolderId;
+        if (!backupRootId) {
+          backupRootId = await ensureNoteNotesDriveFolder(token, DEFAULT_DRIVE_BACKUP_FOLDER);
+          const nextCfg: SyncConfig = {
+            ...syncConfigRef.current,
+            driveBackupFolderId: backupRootId,
+          };
+          syncConfigRef.current = nextCfg;
+          setSyncConfig(nextCfg);
+          const activeDb = dbRef.current || db;
+          if (activeDb) {
+            await activeDb.put('config', nextCfg, 'syncConfig');
+          }
+        }
+
+        const res = await backupNotesToGoogleDrive(
+          token,
+          notesRef.current,
+          backupRootId,
+          DEFAULT_DRIVE_BACKUP_FOLDER,
+          opts?.silent ? undefined : opts?.onProgress || (p => setSyncProgress(p))
+        );
+
+        if (res.backedUpNotes.length > 0) {
+          await applyDriveBackupUpdates(res.backedUpNotes);
+          setLastDriveBackupAt(Date.now());
+          showToast(
+            `Backed up ${res.backedUpNotes.length} note${
+              res.backedUpNotes.length === 1 ? '' : 's'
+            } to ${DEFAULT_DRIVE_BACKUP_FOLDER}`
+          );
+        } else if (res.failedCount === 0) {
+          setLastDriveBackupAt(Date.now());
+        }
+
+        if (res.failedCount > 0) {
+          setDriveBackupError(`${res.failedCount} note(s) failed to back up.`);
+        }
+
+        if (!opts?.silent) {
+          setSyncProgress({
+            active: false,
+            phase: res.failedCount > 0 && res.backedUpNotes.length === 0 ? 'error' : 'done',
+            current: res.backedUpNotes.length,
+            total: res.backedUpNotes.length + res.failedCount,
+            percentage: 100,
+            message: `Drive Backup complete: ${res.backedUpNotes.length} backed up to ${DEFAULT_DRIVE_BACKUP_FOLDER}${
+              res.failedCount > 0 ? `, ${res.failedCount} failed` : ''
+            }.`,
+          });
+        }
+
+        return { backedUpCount: res.backedUpNotes.length, failedCount: res.failedCount };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive backup failed.';
+        setDriveBackupError(msg);
+        if (!opts?.silent) {
+          setSyncProgress({
+            active: false,
+            phase: 'error',
+            current: 0,
+            total: 0,
+            percentage: 0,
+            message: msg,
+          });
+          throw err;
+        }
+        console.warn('Background Google Drive auto-backup failed:', err);
+        return { backedUpCount: 0, failedCount: dirtyNotes.length };
+      } finally {
+        setIsBackingUpDrive(false);
+        if (!opts?.silent) {
+          setIsSyncing(false);
+        }
+      }
+    },
+    [db, applyDriveBackupUpdates, showToast]
+  );
+
+  const backupToGoogleDrive = useCallback(
+    async (tokenOverride?: string) => {
+      return backupNotesToDrive({ tokenOverride, silent: false });
+    },
+    [backupNotesToDrive]
+  );
+
+  const createDatedDriveSnapshot = useCallback(
+    async (tokenOverride?: string): Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }> => {
+      const cfg = syncConfigRef.current;
+      let token =
+        tokenOverride?.trim() ||
+        cfg.gdriveAccessToken?.trim() ||
+        getGoogleDriveAccessToken('backup');
+
+      if (!token) {
+        const currentUser = getCurrentUser();
+        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+      }
+
+      setIsBackingUpDrive(true);
+      setIsSyncing(true);
+      setSyncProgress({
+        active: true,
+        phase: 'uploading',
+        current: 0,
+        total: notesRef.current.filter(n => !n.trash).length,
+        percentage: 5,
+        message: 'Preparing dated snapshot folder in Google Drive...',
+      });
+      setDriveBackupError(null);
+
+      try {
+        let backupRootId = cfg.driveBackupFolderId;
+        if (!backupRootId) {
+          backupRootId = await ensureNoteNotesDriveFolder(token, DEFAULT_DRIVE_BACKUP_FOLDER);
+          const nextCfg: SyncConfig = {
+            ...syncConfigRef.current,
+            driveBackupFolderId: backupRootId,
+          };
+          syncConfigRef.current = nextCfg;
+          setSyncConfig(nextCfg);
+          const activeDb = dbRef.current || db;
+          if (activeDb) {
+            await activeDb.put('config', nextCfg, 'syncConfig');
+          }
+        }
+
+        const res = await backupDatedSnapshotToGoogleDrive(
+          token,
+          notesRef.current,
+          backupRootId,
+          (p) => setSyncProgress(p)
+        );
+
+        showToast(`Created dated snapshot folder "${res.snapshotFolderName}" with ${res.backedUpCount} notes.`);
+        setSyncProgress({
+          active: false,
+          phase: 'done',
+          current: res.backedUpCount,
+          total: res.backedUpCount + res.failedCount,
+          percentage: 100,
+          message: `Snapshot complete: "${res.snapshotFolderName}" (${res.backedUpCount} backed up${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}).`,
+        });
+
+        return res;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Google Drive snapshot backup failed.';
+        setDriveBackupError(msg);
+        setSyncProgress({
+          active: false,
+          phase: 'error',
+          current: 0,
+          total: 0,
+          percentage: 0,
+          message: msg,
+        });
+        throw err;
+      } finally {
+        setIsBackingUpDrive(false);
+        setIsSyncing(false);
+      }
+    },
+    [db, showToast]
+  );
+
+  const scheduleAutoDriveBackup = useCallback(() => {
+    if (!syncConfigRef.current.autoBackupDriveEdits) return;
+    if (autoDriveBackupTimerRef.current) {
+      clearTimeout(autoDriveBackupTimerRef.current);
+    }
+    // Debounce 15 seconds after typing stops so backups run silently in the background
+    autoDriveBackupTimerRef.current = setTimeout(() => {
+      autoDriveBackupTimerRef.current = null;
+      if (!syncConfigRef.current.autoBackupDriveEdits) return;
+      if (isSyncingRef.current || isBackingUpDriveRef.current) {
+        scheduleAutoDriveBackup();
+        return;
+      }
+      void backupNotesToDrive({ silent: true });
+    }, 15_000);
+  }, [backupNotesToDrive]);
+
   const createNote = useCallback(async (title = 'Untitled Note', notebook?: string, content = '', isTodo = false) => {
     const targetNotebook = notebook ?? (selectedNotebook || 'Inbox');
     const now = Date.now();
+    const contentHash = await computeNoteContentHash(content);
     const newNote: Note = {
       id: Math.random().toString(36).substring(2, 11),
       title: isTodo && title === 'Untitled Note' ? 'Untitled To-do' : title,
       content,
+      contentHash,
       notebook: targetNotebook,
       tags: [],
       pinned: false,
@@ -412,8 +1161,11 @@ export function useNotesVault() {
     if (!openTabs.includes(newNote.id)) {
       setOpenTabs(prev => [...prev, newNote.id]);
     }
+    if (syncConfigRef.current.autoBackupDriveEdits) {
+      scheduleAutoDriveBackup();
+    }
     return newNote;
-  }, [openTabs, saveNoteToDb, selectedNotebook]);
+  }, [openTabs, saveNoteToDb, selectedNotebook, scheduleAutoDriveBackup]);
 
   const normalizeNotebookPath = (raw: string) =>
     raw
@@ -603,9 +1355,11 @@ export function useNotesVault() {
     }
 
     const now = Date.now();
+    const contentChanged = typeof updates.content === 'string' && updates.content !== note.content;
     const updated: Note = {
       ...note,
       ...updates,
+      contentHash: contentChanged ? undefined : note.contentHash,
       createdAt: note.createdAt || note.updatedAt,
       updatedAt: now,
       rev: note.rev + 1,
@@ -613,10 +1367,47 @@ export function useNotesVault() {
 
     await saveNoteToDb(updated);
 
+    if (typeof updates.content === 'string') {
+      const targetContent = updates.content;
+      const existingHashTimer = contentHashTimersRef.current.get(id);
+      if (existingHashTimer) clearTimeout(existingHashTimer);
+      contentHashTimersRef.current.set(
+        id,
+        setTimeout(() => {
+          contentHashTimersRef.current.delete(id);
+          void (async () => {
+            const hash = await computeNoteContentHash(targetContent);
+            const current = notesRef.current.find(n => n.id === id);
+            if (!current || current.content !== targetContent) return;
+            const hashedNote: Note = { ...current, contentHash: hash };
+            setNotes(prev => prev.map(n => (n.id === id && n.content === targetContent ? hashedNote : n)));
+            const activeDb = dbRef.current || db;
+            if (activeDb) {
+              await activeDb.put('notes', hashedNote);
+            }
+          })();
+        }, 350)
+      );
+    }
+
     if (typeof updates.content === 'string' || typeof updates.title === 'string') {
       scheduleAutoVersionSnapshot(updated);
     }
-  }, [saveNoteToDb, scheduleAutoVersionSnapshot]);
+
+    if (
+      syncConfigRef.current.autoBackupDriveEdits &&
+      !updated.trash &&
+      (typeof updates.content === 'string' ||
+        typeof updates.title === 'string' ||
+        typeof updates.notebook === 'string' ||
+        Array.isArray(updates.tags) ||
+        typeof updates.pinned === 'boolean' ||
+        typeof updates.isTodo === 'boolean' ||
+        typeof updates.todoCompleted === 'boolean')
+    ) {
+      scheduleAutoDriveBackup();
+    }
+  }, [db, saveNoteToDb, scheduleAutoVersionSnapshot, scheduleAutoDriveBackup]);
 
   const deleteNote = useCallback(async (id: string, permanent = false) => {
     const activeDb = dbRef.current || db;
@@ -648,17 +1439,18 @@ export function useNotesVault() {
 
     const now = Date.now();
     const updatedNotes: Note[] = [];
-    setNotes(prev =>
-      prev.map(n => {
-        if (!idSet.has(n.id) || n.trash) return n;
-        const next: Note = { ...n, trash: true, updatedAt: now, rev: n.rev + 1 };
-        updatedNotes.push(next);
-        return next;
-      })
-    );
+    const nextNotes = notesRef.current.map(n => {
+      if (!idSet.has(n.id) || n.trash) return n;
+      const next: Note = { ...n, trash: true, updatedAt: now, rev: n.rev + 1 };
+      updatedNotes.push(next);
+      return next;
+    });
+
+    if (updatedNotes.length === 0) return;
+    setNotes(nextNotes);
 
     const activeDb = dbRef.current || db;
-    if (activeDb && updatedNotes.length > 0) {
+    if (activeDb) {
       const tx = activeDb.transaction('notes', 'readwrite');
       for (const n of updatedNotes) {
         await tx.store.put(n);
@@ -667,7 +1459,87 @@ export function useNotesVault() {
     }
 
     setOpenTabs(prev => prev.filter(t => !idSet.has(t)));
+    if (idSet.has(activeNoteIdRef.current)) {
+      const nextActive = nextNotes.find(n => !n.trash) || nextNotes[0];
+      setActiveNoteId(nextActive ? nextActive.id : '');
+    }
   }, [db]);
+
+  const emptyInbox = useCallback(async (): Promise<number> => {
+    const inboxNotes = notesRef.current.filter(
+      n => !n.trash && (n.notebook === 'Inbox' || n.notebook.startsWith('Inbox/'))
+    );
+    if (inboxNotes.length === 0) {
+      showToast('Inbox is already empty', 'info');
+      return 0;
+    }
+
+    for (const n of inboxNotes) {
+      flushEditSnapshotIfDirty(n.id);
+    }
+
+    await trashNotesBatch(inboxNotes.map(n => n.id));
+    showToast(
+      `Moved ${inboxNotes.length} note${inboxNotes.length === 1 ? '' : 's'} from Inbox to Trash`
+    );
+    return inboxNotes.length;
+  }, [flushEditSnapshotIfDirty, trashNotesBatch, showToast]);
+
+  const emptyTrash = useCallback(async (): Promise<number> => {
+    const trashedNotes = notesRef.current.filter(n => n.trash);
+    if (trashedNotes.length === 0) {
+      showToast('Trash is already empty', 'info');
+      return 0;
+    }
+
+    const trashedIdSet = new Set(trashedNotes.map(n => n.id));
+    for (const id of trashedIdSet) {
+      const vTimer = versionTimersRef.current.get(id);
+      if (vTimer) {
+        clearTimeout(vTimer);
+        versionTimersRef.current.delete(id);
+      }
+      const hTimer = contentHashTimersRef.current.get(id);
+      if (hTimer) {
+        clearTimeout(hTimer);
+        contentHashTimersRef.current.delete(id);
+      }
+      dirtyVersionNoteIdsRef.current.delete(id);
+      versionBaselineRef.current.delete(id);
+    }
+
+    const activeDb = dbRef.current || db;
+    if (activeDb) {
+      const tx = activeDb.transaction(['notes', 'note_versions'], 'readwrite');
+      const notesStore = tx.objectStore('notes');
+      const versionsStore = tx.objectStore('note_versions');
+      const versionsIndex = versionsStore.index('by_noteId');
+
+      for (const id of trashedIdSet) {
+        await notesStore.delete(id);
+        const versionKeys = await versionsIndex.getAllKeys(id);
+        for (const vKey of versionKeys) {
+          await versionsStore.delete(vKey);
+        }
+      }
+      await tx.done;
+    }
+
+    const remaining = notesRef.current.filter(n => !trashedIdSet.has(n.id));
+    setNotes(remaining);
+    setOpenTabs(prev => prev.filter(t => !trashedIdSet.has(t)));
+    if (trashedIdSet.has(activeNoteIdRef.current)) {
+      const nextActive = remaining.find(n => !n.trash) || remaining[0];
+      setActiveNoteId(nextActive ? nextActive.id : '');
+    }
+
+    showToast(
+      `Emptied Trash (permanently deleted ${trashedNotes.length} note${
+        trashedNotes.length === 1 ? '' : 's'
+      })`
+    );
+    return trashedNotes.length;
+  }, [db, showToast]);
 
   const mergeDuplicateNotes = useCallback(async (keepId: string, trashIds: string[], mergedUpdates: Partial<Note>) => {
     const trashSet = new Set(trashIds.filter(id => id !== keepId));
@@ -813,9 +1685,10 @@ export function useNotesVault() {
       imported.push(parseMarkdownToNote(text, baseTitle, targetNb, 'local', file.lastModified));
     }
     if (imported.length > 0) {
-      await importNotesBatch(imported);
+      const res = await importNotesBatch(imported, { source: 'local', showToastOnClean: true });
+      return res.importedCount + res.updatedCount;
     }
-    return imported.length;
+    return 0;
   }, [selectedNotebook, importNotesBatch]);
 
   const importFromOtherApps = useCallback(
@@ -833,7 +1706,7 @@ export function useNotesVault() {
           await registerFoldersBatch(res.folders);
         }
         if (res.notes.length > 0) {
-          await importNotesBatch(res.notes);
+          await importNotesBatch(res.notes, { source: 'app', showToastOnClean: true });
           setSelectedNotebook(res.folders[0] || null);
           setViewFilter('all');
           setSelectedTag(null);
@@ -920,15 +1793,27 @@ export function useNotesVault() {
   }, []);
 
   const updateSyncConfig = useCallback(async (newConfig: SyncConfig) => {
+    syncConfigRef.current = newConfig;
     setSyncConfig(newConfig);
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', newConfig, 'syncConfig');
     }
-  }, [db]);
+    if (newConfig.autoBackupDriveEdits) {
+      scheduleAutoDriveBackup();
+    } else if (autoDriveBackupTimerRef.current) {
+      clearTimeout(autoDriveBackupTimerRef.current);
+      autoDriveBackupTimerRef.current = null;
+    }
+  }, [db, scheduleAutoDriveBackup]);
 
-  // Sync execution with real-time percentage progress
+  // Sync / Backup execution with real-time percentage progress (Firestore live sync or Upload-Only Drive Backup)
   const triggerSync = useCallback(async () => {
+    if (syncConfig.target === 'gdrive' && !syncConfig.e2eeEnabled) {
+      await backupToGoogleDrive(syncConfig.gdriveAccessToken);
+      return;
+    }
+
     const activeNotes = notesRef.current.filter(n => !n.trash);
     const total = activeNotes.length;
 
@@ -948,7 +1833,10 @@ export function useNotesVault() {
 
       if (syncConfig.target === 'gdrive') {
         adapter = googleDriveAdapter;
-        const token = syncConfig.gdriveAccessToken?.trim() || getGoogleDriveAccessToken() || (await fetchGoogleDriveToken());
+        const token =
+          syncConfig.gdriveAccessToken?.trim() ||
+          getGoogleDriveAccessToken('backup') ||
+          (await fetchGoogleDriveToken(false, 'backup'));
         effectiveConfig = { ...syncConfig, gdriveAccessToken: token };
       } else if (syncConfig.target === 'onedrive') {
         adapter = oneDriveAdapter;
@@ -989,7 +1877,7 @@ export function useNotesVault() {
           }
         }
         if (notesToUpdateLocally.length > 0) {
-          await importNotesBatch(notesToUpdateLocally);
+          await importNotesBatch(notesToUpdateLocally, { source: 'firebase' });
         }
       }
 
@@ -1045,22 +1933,16 @@ export function useNotesVault() {
     } finally {
       setIsSyncing(false);
     }
-  }, [syncConfig, importNotesBatch]);
+  }, [syncConfig, importNotesBatch, backupToGoogleDrive]);
 
-  // Unified Joplin-style Cloud Drive directory importer (folders + .md files)
+  // Unified Joplin-style explicit manual Cloud Drive directory importer (folders + .md files)
   const importCloudDriveDirectory = useCallback(
     async (
       provider: 'gdrive' | 'onedrive' | 'dropbox',
       folderRef?: string,
       folderName?: string,
       tokenOverride?: string
-    ): Promise<{
-      notesCount: number;
-      importedCount: number;
-      updatedCount: number;
-      failedCount: number;
-      foldersCount: number;
-    }> => {
+    ): Promise<CloudDirectoryImportSummary> => {
       setIsSyncing(true);
       setSyncProgress({
         active: true,
@@ -1072,14 +1954,23 @@ export function useNotesVault() {
       });
 
       try {
-        let result: { notes: Note[]; folders: string[]; failedCount?: number };
+        let result: {
+          notes: Note[];
+          folders: string[];
+          failedCount?: number;
+          scannedSubfoldersCount?: number;
+          skippedItems?: ImportSkippedItem[];
+        };
         let targetLabel = folderName || folderRef || 'Cloud Drive';
 
         if (provider === 'gdrive') {
           const currentUser = getCurrentUser();
-          let token = tokenOverride?.trim() || syncConfig.gdriveAccessToken?.trim() || getGoogleDriveAccessToken();
+          let token =
+            tokenOverride?.trim() ||
+            syncConfig.gdriveAccessToken?.trim() ||
+            getGoogleDriveAccessToken('full');
           if (!currentUser || !token) {
-            token = await fetchGoogleDriveToken(!currentUser);
+            token = await fetchGoogleDriveToken(!currentUser, 'full');
           }
 
           const isRoot = folderRef === 'root';
@@ -1121,7 +2012,12 @@ export function useNotesVault() {
 
         let importedCount = 0;
         let updatedCount = 0;
+        let skippedCount = 0;
+        let removedDuplicatesCount = 0;
         const failedCount = result.failedCount ?? 0;
+        const scannedSubfoldersCount =
+          result.scannedSubfoldersCount ?? Math.max(0, result.folders.length - 1);
+        const combinedSkippedItems: ImportSkippedItem[] = [...(result.skippedItems || [])];
 
         if (result.notes.length > 0) {
           setSyncProgress({
@@ -1130,20 +2026,39 @@ export function useNotesVault() {
             current: result.notes.length,
             total: result.notes.length,
             percentage: 98,
-            message: `Saving ${result.notes.length} note(s) and ${result.folders.length} folder(s)...`,
+            message: `Checking SHA-256 hashes & saving ${result.notes.length} note(s)...`,
           });
-          const counts = await importNotesBatch(result.notes);
+          const counts = await importNotesBatch(result.notes, {
+            source: provider === 'gdrive' ? 'gdrive' : 'cloud',
+            runAutoClean: editorPrefsRef.current.autoCleanDuplicates,
+            showToastOnClean: true,
+          });
           importedCount = counts.importedCount;
           updatedCount = counts.updatedCount;
+          skippedCount = counts.skippedCount;
+          removedDuplicatesCount = counts.removedDuplicatesCount;
+          for (const item of counts.skippedItems) {
+            if (combinedSkippedItems.length < 200) {
+              combinedSkippedItems.push(item);
+            }
+          }
           setSelectedNotebook(result.folders[0] || null);
           setViewFilter('all');
           setSelectedTag(null);
+        } else if (editorPrefsRef.current.autoCleanDuplicates) {
+          const cleanRes = await cleanVaultDuplicates({ suppressToast: true });
+          removedDuplicatesCount = cleanRes.removedCount;
+          if (removedDuplicatesCount > 0) {
+            showToast(
+              `Removed ${removedDuplicatesCount} duplicate note${removedDuplicatesCount === 1 ? '' : 's'}`
+            );
+          }
         }
 
         const summaryMsg =
           result.notes.length > 0 || result.folders.length > 0 || failedCount > 0
-            ? `Import from "${targetLabel}": ${importedCount} imported, ${updatedCount} updated, ${failedCount} failed across ${result.folders.length} folder(s).`
-            : `No .md files found in "${targetLabel}".`;
+            ? `Import from "${targetLabel}": ${scannedSubfoldersCount} subfolder(s) scanned, ${importedCount} imported, ${updatedCount} updated, ${combinedSkippedItems.length} skipped, ${removedDuplicatesCount} duplicate(s) cleaned.`
+            : `No .md files found in "${targetLabel}" (${scannedSubfoldersCount} subfolder(s) scanned).`;
 
         setSyncProgress({
           active: false,
@@ -1158,8 +2073,12 @@ export function useNotesVault() {
           notesCount: result.notes.length,
           importedCount,
           updatedCount,
+          skippedCount,
+          removedDuplicatesCount,
           failedCount,
           foldersCount: result.folders.length,
+          scannedSubfoldersCount,
+          skippedItems: combinedSkippedItems,
         };
       } catch (err) {
         console.error('Cloud folder import failed:', err);
@@ -1176,7 +2095,7 @@ export function useNotesVault() {
         setIsSyncing(false);
       }
     },
-    [syncConfig, registerFoldersBatch, importNotesBatch]
+    [syncConfig, registerFoldersBatch, importNotesBatch, cleanVaultDuplicates, showToast]
   );
 
   // Scan the 'NoteNotes' (or selected) Google Drive folder for .md files and import them into the vault
@@ -1329,6 +2248,58 @@ export function useNotesVault() {
     return backlinks;
   }, [activeNote, notes]);
 
+  const driveBackupStatus = useMemo<DriveBackupStatus>(() => {
+    const activeNotes = notes.filter(
+      n => !n.trash && !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim())
+    );
+    const pendingCount = activeNotes.filter(
+      n => !n.driveBackupFileId || !n.lastBackedUpAt || n.updatedAt > n.lastBackedUpAt
+    ).length;
+    const hasAnyBackup = activeNotes.some(n => Boolean(n.driveBackupFileId));
+
+    if (isBackingUpDrive) {
+      const count = pendingCount > 0 ? pendingCount : 1;
+      return {
+        state: 'backing-up',
+        pendingCount,
+        label: `Backing up ${count} note${count === 1 ? '' : 's'}...`,
+        lastRunAt: lastDriveBackupAt ?? undefined,
+      };
+    }
+
+    if (driveBackupError) {
+      return {
+        state: 'error',
+        pendingCount,
+        label: 'Drive Backup: Attention needed',
+        lastRunAt: lastDriveBackupAt ?? undefined,
+      };
+    }
+
+    if (hasAnyBackup || syncConfig.autoBackupDriveEdits || syncConfig.driveBackupFolderId || lastDriveBackupAt) {
+      if (pendingCount === 0) {
+        return {
+          state: 'up-to-date',
+          pendingCount: 0,
+          label: 'Drive Backup: Up to date',
+          lastRunAt: lastDriveBackupAt ?? undefined,
+        };
+      }
+      return {
+        state: 'pending',
+        pendingCount,
+        label: `Drive Backup: ${pendingCount} pending`,
+        lastRunAt: lastDriveBackupAt ?? undefined,
+      };
+    }
+
+    return {
+      state: 'idle',
+      pendingCount,
+      label: 'Drive Backup: Ready',
+    };
+  }, [notes, isBackingUpDrive, driveBackupError, syncConfig.autoBackupDriveEdits, syncConfig.driveBackupFolderId, lastDriveBackupAt]);
+
   return {
     notes,
     activeNote,
@@ -1339,6 +2310,9 @@ export function useNotesVault() {
     syncConfig,
     updateSyncConfig,
     triggerSync,
+    backupToGoogleDrive,
+    createDatedDriveSnapshot,
+    driveBackupStatus,
     scanAndImportGoogleDrive,
     importCloudDriveDirectory,
     importNotesBatch,
@@ -1400,7 +2374,13 @@ export function useNotesVault() {
     deleteNote,
     restoreNote,
     trashNotesBatch,
+    emptyInbox,
+    emptyTrash,
+    cleanVaultDuplicates,
     mergeDuplicateNotes,
+    toastMessage,
+    showToast,
+    dismissToast,
     togglePin,
     toggleTodoType,
     toggleTodoCompleted,

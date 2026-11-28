@@ -1,4 +1,5 @@
-import React, { useEffect, useCallback } from 'react';
+import React, { useEffect, useCallback, useState } from 'react';
+import { CheckCircle2, Download, Info, RefreshCw, X } from 'lucide-react';
 import { useNotesVault } from './hooks/useNotesVault';
 import { Sidebar } from './components/Sidebar';
 import { EditorArea } from './components/EditorArea';
@@ -14,9 +15,28 @@ import { ImportAppsModal } from './components/ImportAppsModal';
 import { NoteHistoryDrawer } from './components/NoteHistoryDrawer';
 import { matchesShortcut } from './services/shortcuts';
 import { ShortcutActionId } from './types/note';
+import { AvailableAppUpdate, checkForUpdatesSilent } from './lib/updater';
 
 export default function App() {
   const vault = useNotesVault();
+  const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
+  const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+  const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void checkForUpdatesSilent().then((update) => {
+      if (!cancelled && update) {
+        setStartupUpdate(update);
+        setShowUpdatePrompt(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const openNoteTab = useCallback((id: string) => {
     vault.setActiveNoteId(id);
@@ -71,6 +91,7 @@ export default function App() {
         viewFilter={vault.viewFilter} setViewFilter={vault.setViewFilter}
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onCreateNotebook={vault.createNotebook} onRenameNotebook={vault.renameNotebook} onDeleteNotebook={vault.deleteNotebook}
+        onEmptyInbox={vault.emptyInbox} onEmptyTrash={vault.emptyTrash}
         onImportMarkdownFiles={vault.importMarkdownFiles}
         onOpenSyncModal={() => vault.setIsSyncModalOpen(true)} onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
         onOpenGraphModal={() => vault.setIsGraphModalOpen(true)} onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
@@ -85,6 +106,7 @@ export default function App() {
         openTabs={vault.openTabs} setOpenTabs={vault.setOpenTabs}
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onUpdateNote={vault.updateNote} onDeleteNote={vault.deleteNote} onRestoreNote={vault.restoreNote}
+        onEmptyInbox={vault.emptyInbox} onEmptyTrash={vault.emptyTrash}
         onTogglePin={vault.togglePin} onToggleTodoType={vault.toggleTodoType} onToggleTodoCompleted={vault.toggleTodoCompleted}
         onToggleLock={vault.toggleLockNote} onDuplicateNote={vault.duplicateNote}
         onExportMarkdown={vault.exportSingleNoteMarkdown} onExportHtml={vault.exportSingleNoteHtml}
@@ -94,9 +116,10 @@ export default function App() {
         onToggleSidebar={() => vault.setIsSidebarOpen(!vault.isSidebarOpen)}
         isInspectorOpen={vault.isInspectorOpen} onToggleInspector={() => vault.setIsInspectorOpen(!vault.isInspectorOpen)}
         onToggleTask={vault.toggleTaskInNote} onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
-        onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)} onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)}
+        onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)} onOpenSyncModal={() => vault.setIsSyncModalOpen(true)} onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)}
         onOpenHistoryDrawer={() => vault.setIsHistoryDrawerOpen(true)}
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty}
+        driveBackupStatus={vault.driveBackupStatus}
         editorMode={vault.editorMode} setEditorMode={vault.setEditorMode}
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs} shortcuts={vault.shortcuts}
@@ -133,12 +156,18 @@ export default function App() {
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs}
         shortcuts={vault.shortcuts} onUpdateShortcuts={vault.updateShortcuts}
         hotstrings={vault.hotstrings} onUpdateHotstrings={vault.updateHotstrings} customHotstrings={vault.customHotstrings} onUpdateCustomHotstrings={vault.updateCustomHotstrings}
+        onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
+        startupUpdate={startupUpdate}
       />
       <NotePropertiesModal isOpen={vault.isNotePropertiesOpen} onClose={() => vault.setIsNotePropertiesOpen(false)} note={vault.activeNote} onUpdateNote={vault.updateNote} onSaveSnapshot={vault.saveRevisionSnapshot} onRestoreRevision={vault.restoreRevision} />
       <SyncSettingsModal
         isOpen={vault.isSyncModalOpen} onClose={() => vault.setIsSyncModalOpen(false)} syncConfig={vault.syncConfig} onUpdateSyncConfig={vault.updateSyncConfig}
-        onTriggerSync={vault.triggerSync} onScanGoogleDrive={vault.scanAndImportGoogleDrive} onImportCloudDirectory={vault.importCloudDriveDirectory}
+        onTriggerSync={vault.triggerSync} onBackupToGoogleDrive={vault.backupToGoogleDrive} driveBackupStatus={vault.driveBackupStatus}
+        onScanGoogleDrive={vault.scanAndImportGoogleDrive} onImportCloudDirectory={vault.importCloudDriveDirectory}
         isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} notes={vault.notes} onImportNotes={vault.importNotesBatch} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
+        editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs}
+        onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
+        onCreateDatedSnapshot={vault.createDatedDriveSnapshot}
       />
       <ImportAppsModal isOpen={vault.isImportAppsModalOpen} onClose={() => vault.setIsImportAppsModalOpen(false)} onImportFiles={vault.importFromOtherApps} isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} />
       <NoteHistoryDrawer
@@ -150,6 +179,98 @@ export default function App() {
         onRestoreVersion={vault.restoreNoteVersion}
         onTogglePinVersion={vault.togglePinVersion}
       />
+
+      {startupUpdate && showUpdatePrompt && (
+        <div
+          role="dialog"
+          aria-label="Desktop update available"
+          className="fixed bottom-4 left-4 z-[60] max-w-sm bg-zinc-900/95 border border-cyan-500/40 text-zinc-100 p-3.5 rounded-xl shadow-2xl space-y-2.5 text-xs backdrop-blur-sm"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <Download size={15} className="text-cyan-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold text-white">
+                  NoteNotes v{startupUpdate.version} Available
+                </div>
+                <div className="text-zinc-400">
+                  Update from v{startupUpdate.currentVersion} and relaunch automatically.
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowUpdatePrompt(false)}
+              className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+              aria-label="Dismiss update notification"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          {updateErrorMsg && <div className="text-red-400 text-[11px]">{updateErrorMsg}</div>}
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowUpdatePrompt(false)}
+              className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 transition"
+            >
+              Later
+            </button>
+            <button
+              type="button"
+              disabled={isInstallingUpdate}
+              onClick={async () => {
+                setIsInstallingUpdate(true);
+                setUpdateErrorMsg(null);
+                try {
+                  await startupUpdate.downloadAndInstall((pct) => setUpdateProgressPct(pct));
+                  await startupUpdate.relaunchApp();
+                } catch (err) {
+                  setUpdateErrorMsg(
+                    err instanceof Error ? err.message : 'Update installation failed.'
+                  );
+                  setIsInstallingUpdate(false);
+                }
+              }}
+              className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              {isInstallingUpdate ? (
+                <RefreshCw size={12} className="animate-spin" />
+              ) : (
+                <Download size={12} />
+              )}
+              {isInstallingUpdate
+                ? updateProgressPct !== null
+                  ? `Installing (${updateProgressPct}%)...`
+                  : 'Installing...'
+                : 'Install & Relaunch'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {vault.toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-[60] max-w-sm bg-zinc-900/95 border border-zinc-700/90 text-zinc-100 px-3.5 py-2.5 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs backdrop-blur-sm"
+        >
+          {vault.toastMessage.tone === 'info' ? (
+            <Info size={15} className="text-cyan-400 shrink-0" />
+          ) : (
+            <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />
+          )}
+          <span className="font-medium leading-snug">{vault.toastMessage.text}</span>
+          <button
+            type="button"
+            onClick={vault.dismissToast}
+            className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+            aria-label="Dismiss notification"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

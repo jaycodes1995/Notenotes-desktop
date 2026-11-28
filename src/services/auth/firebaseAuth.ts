@@ -92,7 +92,10 @@ export function scheduleLazyFirestoreInit(): void {
 
 const DRIVE_TOKEN_STORAGE_KEY = 'notenotes_gdrive_oauth_token';
 const DRIVE_TOKEN_EXPIRY_KEY = 'notenotes_gdrive_oauth_expiry';
-const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const DRIVE_TOKEN_SCOPE_KEY = 'notenotes_gdrive_oauth_scope';
+export type DriveScopeMode = 'backup' | 'full';
+export const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive';
 export const GOOGLE_DRIVE_READONLY_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 
 export enum OperationType {
@@ -163,14 +166,19 @@ export async function testConnection(): Promise<boolean> {
 
 let cachedDriveToken: string | null = null;
 let cachedDriveTokenExpiry = 0;
+let cachedDriveScopeMode: DriveScopeMode | null = null;
 
-function persistDriveToken(token: string | null): void {
+function persistDriveToken(token: string | null, scopeMode: DriveScopeMode | null = null): void {
   cachedDriveToken = token;
+  cachedDriveScopeMode = token ? scopeMode : null;
   if (token) {
     cachedDriveTokenExpiry = Date.now() + 55 * 60 * 1000;
     try {
       sessionStorage.setItem(DRIVE_TOKEN_STORAGE_KEY, token);
       sessionStorage.setItem(DRIVE_TOKEN_EXPIRY_KEY, String(cachedDriveTokenExpiry));
+      if (scopeMode) {
+        sessionStorage.setItem(DRIVE_TOKEN_SCOPE_KEY, scopeMode);
+      }
     } catch {
       // Ignore storage quota or SSR errors
     }
@@ -179,22 +187,31 @@ function persistDriveToken(token: string | null): void {
     try {
       sessionStorage.removeItem(DRIVE_TOKEN_STORAGE_KEY);
       sessionStorage.removeItem(DRIVE_TOKEN_EXPIRY_KEY);
+      sessionStorage.removeItem(DRIVE_TOKEN_SCOPE_KEY);
     } catch {
       // Ignore storage errors
     }
   }
 }
 
-export function getGoogleDriveAccessToken(): string | null {
+export function getGoogleDriveAccessToken(requiredScope: DriveScopeMode = 'backup'): string | null {
   if (cachedDriveToken && Date.now() < cachedDriveTokenExpiry) {
+    if (requiredScope === 'full' && cachedDriveScopeMode === 'backup') {
+      return null;
+    }
     return cachedDriveToken;
   }
   try {
     const storedToken = sessionStorage.getItem(DRIVE_TOKEN_STORAGE_KEY);
     const storedExpiry = Number(sessionStorage.getItem(DRIVE_TOKEN_EXPIRY_KEY) || '0');
+    const storedScope = (sessionStorage.getItem(DRIVE_TOKEN_SCOPE_KEY) as DriveScopeMode | null) || 'backup';
     if (storedToken && Date.now() < storedExpiry) {
       cachedDriveToken = storedToken;
       cachedDriveTokenExpiry = storedExpiry;
+      cachedDriveScopeMode = storedScope;
+      if (requiredScope === 'full' && storedScope === 'backup') {
+        return null;
+      }
       return storedToken;
     }
   } catch {
@@ -204,7 +221,7 @@ export function getGoogleDriveAccessToken(): string | null {
 }
 
 export function clearGoogleDriveAccessToken(): void {
-  persistDriveToken(null);
+  persistDriveToken(null, null);
 }
 
 export interface GoogleAuthSession {
@@ -214,13 +231,16 @@ export interface GoogleAuthSession {
 
 /**
  * Signs in via Firebase Google Auth popup.
- * Requests Google Drive read-only + app file scopes so Drive API v3 calls work cleanly.
+ * Uses least-privilege `drive.file` scope by default for upload-only backups to NoteNotes_Backup,
+ * or full `drive` scope when the user explicitly imports existing Drive folders.
  */
-export async function signInWithGoogle(includeDriveScopes = true): Promise<GoogleAuthSession> {
+export async function signInWithGoogle(
+  includeDriveScopes = true,
+  scopeMode: DriveScopeMode = 'backup'
+): Promise<GoogleAuthSession> {
   const provider = new GoogleAuthProvider();
   if (includeDriveScopes) {
-    provider.addScope(GOOGLE_DRIVE_READONLY_SCOPE);
-    provider.addScope(GOOGLE_DRIVE_FILE_SCOPE);
+    provider.addScope(scopeMode === 'full' ? GOOGLE_DRIVE_SCOPE : GOOGLE_DRIVE_FILE_SCOPE);
   }
   provider.setCustomParameters({
     prompt: 'consent',
@@ -232,7 +252,7 @@ export async function signInWithGoogle(includeDriveScopes = true): Promise<Googl
   const driveAccessToken = credential?.accessToken ?? null;
 
   if (driveAccessToken) {
-    persistDriveToken(driveAccessToken);
+    persistDriveToken(driveAccessToken, scopeMode);
   }
 
   return {
@@ -241,13 +261,16 @@ export async function signInWithGoogle(includeDriveScopes = true): Promise<Googl
   };
 }
 
-export async function fetchGoogleDriveToken(forceRefresh = false): Promise<string> {
+export async function fetchGoogleDriveToken(
+  forceRefresh = false,
+  scopeMode: DriveScopeMode = 'backup'
+): Promise<string> {
   if (!forceRefresh) {
-    const existing = getGoogleDriveAccessToken();
+    const existing = getGoogleDriveAccessToken(scopeMode);
     if (existing) return existing;
   }
 
-  const session = await signInWithGoogle(true);
+  const session = await signInWithGoogle(true, scopeMode);
   if (!session.driveAccessToken) {
     throw new Error('Google Drive access token was not granted. Please allow Drive permissions during sign-in.');
   }
