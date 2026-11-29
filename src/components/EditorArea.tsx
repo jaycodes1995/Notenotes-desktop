@@ -1,8 +1,8 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { EditorView } from '@codemirror/view';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   Search,
@@ -49,6 +49,120 @@ import {
 import { RichMarkdownToolbar } from './RichMarkdownToolbar';
 import { applyRichMarkdownCommand, remarkJoplinExtensions, RichMarkdownCommand } from '../services/markdownTools';
 import { matchesShortcut } from '../services/shortcuts';
+import {
+  buildNoteImageUri,
+  extractImageIdFromUri,
+  getCachedImageObjectUrl,
+  isSupportedImageFile,
+  resolveImageUrl,
+  saveImageBlob,
+} from '../services/storage/imageStore';
+
+const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
+
+function allowLocalImageUrlTransform(url: string): string {
+  const trimmed = (url || '').trim();
+  if (
+    trimmed.startsWith('notenotes-img://') ||
+    trimmed.startsWith('blob:') ||
+    SAFE_IMAGE_DATA_URL_RE.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+}
+
+const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
+  src,
+  alt,
+  title,
+  className,
+  ...props
+}) => {
+  const imageId = extractImageIdFromUri(src);
+  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
+    if (!src) return '';
+    if (imageId) return getCachedImageObjectUrl(imageId) || '';
+    return src;
+  });
+  const [status, setStatus] = useState<'loading' | 'ready' | 'missing'>(() => {
+    if (!src) return 'missing';
+    if (!imageId) return 'ready';
+    return getCachedImageObjectUrl(imageId) ? 'ready' : 'loading';
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!src) {
+      setResolvedSrc('');
+      setStatus('missing');
+      return;
+    }
+    if (!imageId) {
+      setResolvedSrc(src);
+      setStatus('ready');
+      return;
+    }
+
+    const cached = getCachedImageObjectUrl(imageId);
+    if (cached) {
+      setResolvedSrc(cached);
+      setStatus('ready');
+      return;
+    }
+
+    setStatus('loading');
+    void resolveImageUrl(src)
+      .then((url) => {
+        if (cancelled) return;
+        if (url) {
+          setResolvedSrc(url);
+          setStatus('ready');
+        } else {
+          setResolvedSrc('');
+          setStatus('missing');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedSrc('');
+          setStatus('missing');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [src, imageId]);
+
+  if (status === 'loading') {
+    return (
+      <span className="inline-flex items-center gap-2 px-3 py-2 my-2 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs text-zinc-400">
+        Loading image{alt ? `: ${alt}` : ''}...
+      </span>
+    );
+  }
+
+  if (status === 'missing' || !resolvedSrc) {
+    return (
+      <span className="inline-flex items-center gap-2 px-3 py-2 my-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs text-amber-300">
+        Missing local image{alt ? ` (${alt})` : ''}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt || 'image'}
+      title={title}
+      loading="lazy"
+      onError={() => setStatus('missing')}
+      className={className || 'max-w-full rounded-lg border border-zinc-800/80 my-3 shadow-md'}
+      {...props}
+    />
+  );
+};
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -191,6 +305,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   const [findQuery, setFindQuery] = useState<string>('');
   const [replaceQuery, setReplaceQuery] = useState<string>('');
   const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'inbox' | 'trash' | null>(null);
+  const [isDraggingImage, setIsDraggingImage] = useState<boolean>(false);
   const editorViewRef = useRef<EditorView | null>(null);
   const shortcutsRef = useRef<ShortcutMap>(shortcuts);
   shortcutsRef.current = shortcuts;
@@ -200,6 +315,45 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   customHotstringsRef.current = customHotstrings;
   const onTriggerActionRef = useRef(onTriggerActionById);
   onTriggerActionRef.current = onTriggerActionById;
+  const activeNoteLockedRef = useRef<boolean>(Boolean(activeNote?.locked));
+  activeNoteLockedRef.current = Boolean(activeNote?.locked);
+
+  const insertImageFilesAtPosition = async (
+    view: EditorView | null,
+    files: File[],
+    insertPos?: number
+  ) => {
+    if (!view || activeNoteLockedRef.current || files.length === 0) return;
+
+    const sel = view.state.selection.main;
+    const from = insertPos !== undefined ? insertPos : sel.from;
+    const to = insertPos !== undefined ? insertPos : sel.to;
+
+    const snippets: string[] = [];
+    for (const file of files) {
+      const imageId = await saveImageBlob(file, {
+        fileName: file.name || 'image.png',
+        mimeType: file.type,
+      });
+      const baseAlt = file.name ? file.name.replace(/\.[^.]+$/, '').trim() : '';
+      const alt = baseAlt && baseAlt.toLowerCase() !== 'image' ? baseAlt : 'image';
+      snippets.push(`![${alt}](${buildNoteImageUri(imageId)})`);
+    }
+
+    if (snippets.length === 0) return;
+    const insertText = snippets.join('\n');
+    const safeFrom = Math.max(0, Math.min(from, view.state.doc.length));
+    const safeTo = Math.max(safeFrom, Math.min(to, view.state.doc.length));
+
+    view.dispatch({
+      changes: { from: safeFrom, to: safeTo, insert: insertText },
+      selection: { anchor: safeFrom + insertText.length },
+    });
+    view.focus();
+  };
+
+  const insertImageFilesRef = useRef(insertImageFilesAtPosition);
+  insertImageFilesRef.current = insertImageFilesAtPosition;
 
   const activeWordStats = useMemo(() => {
     const text = activeNote?.content || '';
@@ -238,6 +392,52 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             }
           }
           return false;
+        },
+        paste(e, view) {
+          if (activeNoteLockedRef.current) return false;
+          const clipboard = e.clipboardData;
+          if (!clipboard) return false;
+
+          const pastedImages: File[] = [];
+          if (clipboard.items && clipboard.items.length > 0) {
+            for (const item of Array.from(clipboard.items)) {
+              if (item.kind === 'file' && item.type.startsWith('image/')) {
+                const file = item.getAsFile();
+                if (file) pastedImages.push(file);
+              }
+            }
+          }
+          if (pastedImages.length === 0 && clipboard.files && clipboard.files.length > 0) {
+            for (const file of Array.from(clipboard.files)) {
+              if (isSupportedImageFile(file.name, file.type)) {
+                pastedImages.push(file);
+              }
+            }
+          }
+
+          if (pastedImages.length === 0) return false;
+          e.preventDefault();
+          void insertImageFilesRef.current(view, pastedImages);
+          return true;
+        },
+        dragover(e) {
+          if (activeNoteLockedRef.current) return false;
+          const hasFiles = e.dataTransfer?.types?.includes('Files');
+          if (!hasFiles) return false;
+          e.preventDefault();
+          return true;
+        },
+        drop(e, view) {
+          if (activeNoteLockedRef.current) return false;
+          const droppedFiles = Array.from(e.dataTransfer?.files || []).filter(f =>
+            isSupportedImageFile(f.name, f.type)
+          );
+          if (droppedFiles.length === 0) return false;
+          e.preventDefault();
+          setIsDraggingImage(false);
+          const dropPos = view.posAtCoords({ x: e.clientX, y: e.clientY }) ?? view.state.selection.main.from;
+          void insertImageFilesRef.current(view, droppedFiles, dropPos);
+          return true;
         },
       }),
       EditorView.updateListener.of(update => {
@@ -1088,13 +1288,38 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             <>
               {(editorMode === 'edit' || editorMode === 'split') && (
                 <div
-                  className={`overflow-y-auto ${
+                  className={`overflow-y-auto relative transition ${
                     editorMode === 'split'
                       ? 'w-full h-1/2 md:h-full md:w-1/2 border-b md:border-b-0 md:border-r border-zinc-800'
                       : 'w-full h-full'
-                  }`}
+                  } ${isDraggingImage ? 'ring-2 ring-inset ring-cyan-500/70 bg-cyan-500/5' : ''}`}
                   style={{ fontSize: `${editorPrefs.fontSize}px` }}
                   spellCheck={editorPrefs.spellCheck}
+                  onDragOver={e => {
+                    if (activeNote.locked) return;
+                    if (e.dataTransfer?.types?.includes('Files')) {
+                      e.preventDefault();
+                      if (!isDraggingImage) setIsDraggingImage(true);
+                    }
+                  }}
+                  onDragLeave={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setIsDraggingImage(false);
+                    }
+                  }}
+                  onDrop={e => {
+                    setIsDraggingImage(false);
+                    if (e.defaultPrevented || activeNote.locked) return;
+                    const droppedFiles = Array.from(e.dataTransfer?.files || []).filter(f =>
+                      isSupportedImageFile(f.name, f.type)
+                    );
+                    if (droppedFiles.length === 0) return;
+                    e.preventDefault();
+                    const view = editorViewRef.current;
+                    const dropPos =
+                      view?.posAtCoords({ x: e.clientX, y: e.clientY }) ?? view?.state.selection.main.from;
+                    void insertImageFilesAtPosition(view, droppedFiles, dropPos ?? undefined);
+                  }}
                 >
                   <CodeMirror
                     value={activeNote.content}
@@ -1120,7 +1345,9 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 >
                   <ReactMarkdown
                     remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
+                    urlTransform={allowLocalImageUrlTransform}
                     components={{
+                      img: MarkdownImage,
                       a: ({ href, children, ...props }) => {
                         if (href?.startsWith('#wikilink:')) {
                           const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));

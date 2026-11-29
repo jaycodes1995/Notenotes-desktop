@@ -1015,7 +1015,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     {driveFiles.length > 0 && (
                       <div className="px-3 py-1.5 bg-zinc-950/70 flex items-center justify-between text-[11px] text-zinc-400">
                         <span>
-                          {driveFiles.length} Markdown / Doc file{driveFiles.length === 1 ? '' : 's'} in this folder
+                          {driveFiles.length} Markdown, Doc & Image file{driveFiles.length === 1 ? '' : 's'} in this folder
                         </span>
                         <button
                           type="button"

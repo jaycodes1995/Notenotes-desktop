@@ -2,6 +2,13 @@ import { DriveFolder, ImportSkippedItem, Note, SyncConfig, SyncProgress } from '
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { getGoogleDriveAccessToken } from '../../auth/firebaseAuth';
 import { parseMarkdownToNote } from '../markdownParser';
+import {
+  buildNoteImageUri,
+  inferImageMimeType,
+  isSupportedImageFile,
+  saveImageBlob,
+  SUPPORTED_IMAGE_EXT_RE,
+} from '../../storage/imageStore';
 
 interface DriveFileEntry {
   id: string;
@@ -74,6 +81,12 @@ function isSupportedNoteEntry(name: string, mimeType: string): boolean {
   return false;
 }
 
+function isSupportedDriveImageEntry(name: string, mimeType: string): boolean {
+  if (mimeType === FOLDER_MIME || mimeType === SHORTCUT_MIME) return false;
+  if (isHiddenDotName(name)) return false;
+  return isSupportedImageFile(name, mimeType);
+}
+
 async function fetchDriveWithRetry(
   url: string,
   token: string,
@@ -143,6 +156,235 @@ async function downloadDriveNoteText(token: string, fileId: string, mimeType: st
   } catch {
     return null;
   }
+}
+
+async function downloadDriveImageBlob(
+  token: string,
+  fileId: string,
+  fileName: string,
+  mimeType?: string
+): Promise<Blob | null> {
+  try {
+    const res = await fetchDriveWithRetry(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`,
+      token
+    );
+    if (!res.ok) return null;
+    const rawBlob = await res.blob();
+    const resolvedMime = inferImageMimeType(fileName, rawBlob.type || mimeType);
+    return rawBlob.type === resolvedMime ? rawBlob : new Blob([rawBlob], { type: resolvedMime });
+  } catch {
+    return null;
+  }
+}
+
+interface DiscoveredDriveImage {
+  id: string;
+  name: string;
+  mimeType: string;
+  notebook: string;
+  modifiedTime?: string;
+}
+
+function safeDecodeURIComponent(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function stripMarkdownLinkTarget(rawTarget: string): { path: string; titleSuffix: string } {
+  const trimmed = rawTarget.trim();
+  if (trimmed.startsWith('<')) {
+    const closeIdx = trimmed.indexOf('>');
+    if (closeIdx > 1) {
+      return {
+        path: trimmed.slice(1, closeIdx).trim(),
+        titleSuffix: trimmed.slice(closeIdx + 1),
+      };
+    }
+  }
+  const titleMatch = trimmed.match(/^(\S+)(\s+["'(].*)$/);
+  if (titleMatch) {
+    return { path: titleMatch[1], titleSuffix: titleMatch[2] };
+  }
+  return { path: trimmed, titleSuffix: '' };
+}
+
+function isExternalOrEmbeddedImageRef(ref: string): boolean {
+  const lower = ref.trim().toLowerCase();
+  return (
+    !lower ||
+    lower.startsWith('http://') ||
+    lower.startsWith('https://') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('blob:') ||
+    lower.startsWith('notenotes-img://') ||
+    lower.startsWith('#')
+  );
+}
+
+function resolveRelativeDrivePath(baseFolder: string, rawRef: string): string {
+  const withoutHashQuery = rawRef.split(/[?#]/)[0].trim();
+  const decoded = safeDecodeURIComponent(withoutHashQuery).replace(/\\/g, '/');
+  const baseParts = decoded.startsWith('/')
+    ? []
+    : baseFolder
+        .replace(/\\/g, '/')
+        .split('/')
+        .map(s => s.trim())
+        .filter(Boolean);
+
+  const refParts = decoded
+    .replace(/^\/+/, '')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  const stack = [...baseParts];
+  for (const part of refParts) {
+    if (part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0) stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.join('/').toLowerCase();
+}
+
+function createDriveImageResolver(images: DiscoveredDriveImage[], rootNotebookLabel: string) {
+  const byFullPath = new Map<string, DiscoveredDriveImage>();
+  const byFileName = new Map<string, DiscoveredDriveImage[]>();
+
+  for (const img of images) {
+    const fullKey = `${img.notebook}/${img.name}`.replace(/\\/g, '/').toLowerCase();
+    if (!byFullPath.has(fullKey)) {
+      byFullPath.set(fullKey, img);
+    }
+    const lowerName = img.name.trim().toLowerCase();
+    const list = byFileName.get(lowerName);
+    if (list) list.push(img);
+    else byFileName.set(lowerName, [img]);
+  }
+
+  const resolve = (noteNotebook: string, rawRef: string): DiscoveredDriveImage | null => {
+    if (isExternalOrEmbeddedImageRef(rawRef)) return null;
+    const withoutHashQuery = rawRef.split(/[?#]/)[0].trim();
+    const decoded = safeDecodeURIComponent(withoutHashQuery).replace(/\\/g, '/').trim();
+    if (!decoded) return null;
+
+    // 1. Exact path relative to the note's folder
+    const relativeToNote = resolveRelativeDrivePath(noteNotebook, decoded);
+    if (byFullPath.has(relativeToNote)) {
+      return byFullPath.get(relativeToNote)!;
+    }
+
+    // 2. Path relative to root notebook label (for root-anchored /assets/img.png)
+    if (decoded.startsWith('/')) {
+      const relativeToRoot = resolveRelativeDrivePath(rootNotebookLabel, decoded.slice(1));
+      if (byFullPath.has(relativeToRoot)) {
+        return byFullPath.get(relativeToRoot)!;
+      }
+    }
+
+    // 3. Suffix match on normalized relative path (e.g. attachments/foo.png)
+    const cleanSuffix = decoded.replace(/^(?:\.?\/)+/, '').toLowerCase();
+    if (cleanSuffix.includes('/')) {
+      const suffixNeedle = `/${cleanSuffix}`;
+      const notePrefix = `${noteNotebook.toLowerCase()}/`;
+      let bestMatch: DiscoveredDriveImage | null = null;
+      for (const [fullKey, img] of byFullPath.entries()) {
+        if (fullKey.endsWith(suffixNeedle) || fullKey === cleanSuffix) {
+          if (fullKey.startsWith(notePrefix)) return img;
+          if (!bestMatch) bestMatch = img;
+        }
+      }
+      if (bestMatch) return bestMatch;
+    }
+
+    // 4. Filename fallback (preferring same folder, then descendant folder, then tree)
+    const baseName = (decoded.split('/').pop() || '').trim().toLowerCase();
+    if (!baseName) return null;
+    const candidates = byFileName.get(baseName);
+    if (!candidates || candidates.length === 0) return null;
+
+    const noteLower = noteNotebook.toLowerCase();
+    const sameFolder = candidates.find(c => c.notebook.toLowerCase() === noteLower);
+    if (sameFolder) return sameFolder;
+
+    const descendant = candidates.find(c => c.notebook.toLowerCase().startsWith(`${noteLower}/`));
+    if (descendant) return descendant;
+
+    return candidates[0];
+  };
+
+  return { resolve };
+}
+
+const MD_IMAGE_REF_RE = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
+const HTML_IMG_SRC_RE = /(<img\b[^>]*\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))([^>]*>)/gi;
+const WIKI_IMAGE_EMBED_RE = /!\[\[([^\]|\n]+)(?:\|([^\]]*))?\]\]/g;
+
+function collectReferencedDriveImages(
+  content: string,
+  noteNotebook: string,
+  resolveImg: (nb: string, ref: string) => DiscoveredDriveImage | null,
+  referencedIds: Set<string>
+): void {
+  for (const match of content.matchAll(MD_IMAGE_REF_RE)) {
+    const { path } = stripMarkdownLinkTarget(match[2] || '');
+    const resolved = resolveImg(noteNotebook, path);
+    if (resolved) referencedIds.add(resolved.id);
+  }
+  for (const match of content.matchAll(HTML_IMG_SRC_RE)) {
+    const rawUrl = match[2] ?? match[3] ?? match[4] ?? '';
+    const resolved = resolveImg(noteNotebook, rawUrl);
+    if (resolved) referencedIds.add(resolved.id);
+  }
+  for (const match of content.matchAll(WIKI_IMAGE_EMBED_RE)) {
+    const rawPath = (match[1] || '').trim();
+    const resolved = resolveImg(noteNotebook, rawPath);
+    if (resolved) referencedIds.add(resolved.id);
+  }
+}
+
+function rewriteDriveImageLinks(
+  content: string,
+  noteNotebook: string,
+  resolveImg: (nb: string, ref: string) => DiscoveredDriveImage | null,
+  uriByDriveId: Map<string, string>
+): string {
+  let next = content.replace(MD_IMAGE_REF_RE, (full, alt, target) => {
+    const { path, titleSuffix } = stripMarkdownLinkTarget(target);
+    const resolved = resolveImg(noteNotebook, path);
+    const uri = resolved ? uriByDriveId.get(resolved.id) : undefined;
+    if (!uri) return full;
+    return `![${alt}](${uri}${titleSuffix})`;
+  });
+
+  next = next.replace(HTML_IMG_SRC_RE, (full, prefix, dq, sq, bare, suffix) => {
+    const rawUrl = dq ?? sq ?? bare ?? '';
+    const resolved = resolveImg(noteNotebook, rawUrl);
+    const uri = resolved ? uriByDriveId.get(resolved.id) : undefined;
+    if (!uri) return full;
+    const quote = dq !== undefined ? '"' : sq !== undefined ? "'" : '"';
+    return `${prefix}${quote}${uri}${quote}${suffix}`;
+  });
+
+  next = next.replace(WIKI_IMAGE_EMBED_RE, (full, rawTarget, aliasOrWidth) => {
+    const resolved = resolveImg(noteNotebook, (rawTarget || '').trim());
+    const uri = resolved ? uriByDriveId.get(resolved.id) : undefined;
+    if (!uri) return full;
+    const cleanAlt =
+      aliasOrWidth && !/^\d+(?:x\d+)?$/i.test(aliasOrWidth.trim())
+        ? aliasOrWidth.trim()
+        : resolved!.name;
+    return `![${cleanAlt}](${uri})`;
+  });
+
+  return next;
 }
 
 async function fetchDriveFilesPaginated(token: string, q: string): Promise<DriveFileEntry[]> {
@@ -235,7 +477,7 @@ export async function listDriveFolderContents(
         name: entry.name,
         modifiedTime: entry.modifiedTime,
       });
-    } else if (isSupportedNoteEntry(entry.name, effectiveMime)) {
+    } else if (isSupportedNoteEntry(entry.name, effectiveMime) || isSupportedDriveImageEntry(entry.name, effectiveMime)) {
       if (seenFileIds.has(effectiveId)) continue;
       seenFileIds.add(effectiveId);
       files.push({
@@ -510,10 +752,26 @@ export async function scanDriveDirectoryForImport(
   }
 
   const discovered: DiscoveredDriveNote[] = [];
+  const discoveredImages: DiscoveredDriveImage[] = [];
   const seenNoteKeys = new Set<string>();
+  const seenImageKeys = new Set<string>();
 
   if (isSharedRoot && sharedRootContents?.files?.length) {
     for (const f of sharedRootContents.files) {
+      if (isSupportedDriveImageEntry(f.name, f.mimeType)) {
+        const imgKey = `${f.id}:::${rootNotebookLabel}`;
+        if (seenImageKeys.has(imgKey)) continue;
+        seenImageKeys.add(imgKey);
+        discoveredImages.push({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          notebook: rootNotebookLabel,
+          modifiedTime: f.modifiedTime,
+        });
+        continue;
+      }
+
       const dedupeKey = `${f.id}:::${rootNotebookLabel}`;
       if (seenNoteKeys.has(dedupeKey)) continue;
       seenNoteKeys.add(dedupeKey);
@@ -573,25 +831,40 @@ export async function scanDriveDirectoryForImport(
           continue;
         }
 
-        if (!isSupportedNoteEntry(entry.name, effectiveMime)) {
-          pushSkipped({
+        if (isSupportedNoteEntry(entry.name, effectiveMime)) {
+          const dedupeKey = `${effectiveId}:::${notebookPath}`;
+          if (seenNoteKeys.has(dedupeKey)) continue;
+          seenNoteKeys.add(dedupeKey);
+
+          discovered.push({
+            id: effectiveId,
             name: entry.name,
-            folderPath: notebookPath,
-            reason: `Unsupported file format (${effectiveMime || 'non-Markdown'})`,
+            mimeType: effectiveMime,
+            notebook: notebookPath,
+            modifiedTime: entry.modifiedTime,
           });
           continue;
         }
 
-        const dedupeKey = `${effectiveId}:::${notebookPath}`;
-        if (seenNoteKeys.has(dedupeKey)) continue;
-        seenNoteKeys.add(dedupeKey);
+        if (isSupportedDriveImageEntry(entry.name, effectiveMime)) {
+          const imgKey = `${effectiveId}:::${notebookPath}`;
+          if (seenImageKeys.has(imgKey)) continue;
+          seenImageKeys.add(imgKey);
+          discoveredFolders.add(notebookPath);
+          discoveredImages.push({
+            id: effectiveId,
+            name: entry.name,
+            mimeType: effectiveMime,
+            notebook: notebookPath,
+            modifiedTime: entry.modifiedTime,
+          });
+          continue;
+        }
 
-        discovered.push({
-          id: effectiveId,
+        pushSkipped({
           name: entry.name,
-          mimeType: effectiveMime,
-          notebook: notebookPath,
-          modifiedTime: entry.modifiedTime,
+          folderPath: notebookPath,
+          reason: `Unsupported file format (${effectiveMime || 'non-Markdown'})`,
         });
       }
     }
@@ -599,21 +872,21 @@ export async function scanDriveDirectoryForImport(
     onProgress?.({
       active: true,
       phase: 'scanning',
-      current: discovered.length,
-      total: discovered.length,
+      current: discovered.length + discoveredImages.length,
+      total: discovered.length + discoveredImages.length,
       percentage: Math.min(35, 18 + Math.round((chunkIndex / totalChunks) * 17)),
-      message: `Scanned batch ${chunkIndex}/${totalChunks} (${scannedSubfoldersCount} subfolder(s)), found ${discovered.length} note(s)...`,
+      message: `Scanned batch ${chunkIndex}/${totalChunks} (${scannedSubfoldersCount} subfolder(s)), found ${discovered.length} note(s) & ${discoveredImages.length} image(s)...`,
     });
   }
 
-  if (discovered.length === 0) {
+  if (discovered.length === 0 && discoveredImages.length === 0) {
     onProgress?.({
       active: false,
       phase: 'done',
       current: 0,
       total: 0,
       percentage: 100,
-      message: `Scanned "${folderName}": ${scannedSubfoldersCount} subfolder(s), 0 Markdown/Google Doc notes found.`,
+      message: `Scanned "${folderName}": ${scannedSubfoldersCount} subfolder(s), 0 Markdown/Google Doc notes or images found.`,
     });
     return {
       notes: [],
@@ -624,11 +897,12 @@ export async function scanDriveDirectoryForImport(
     };
   }
 
-  const importedNotes: Note[] = [];
+  const parsedMdNotes: Note[] = [];
+  const totalDownloads = discovered.length + discoveredImages.length;
   let completed = 0;
   let failedDownloads = 0;
 
-  // Step 4: Download note contents in throttled batches of 5 files at a time
+  // Step 4a: Download .md note contents in throttled batches of 5 files at a time
   for (let start = 0; start < discovered.length; start += DOWNLOAD_BATCH_SIZE) {
     const batch = discovered.slice(start, start + DOWNLOAD_BATCH_SIZE);
     await Promise.all(
@@ -646,7 +920,7 @@ export async function scanDriveDirectoryForImport(
           parsed.driveFileId = item.id;
           parsed.notebook = item.notebook;
           discoveredFolders.add(parsed.notebook);
-          importedNotes.push(parsed);
+          parsedMdNotes.push(parsed);
         } else {
           failedDownloads++;
           pushSkipped({
@@ -656,22 +930,111 @@ export async function scanDriveDirectoryForImport(
           });
         }
 
-        const pct = Math.round(35 + (completed / discovered.length) * 65);
+        const pct = Math.round(35 + (completed / Math.max(1, totalDownloads)) * 65);
         onProgress?.({
           active: true,
           phase: 'downloading',
           current: completed,
-          total: discovered.length,
+          total: totalDownloads,
           percentage: pct,
-          message: `Downloading (${completed}/${discovered.length}): ${item.notebook}/${item.name}`,
+          message: `Downloading (${completed}/${totalDownloads}): ${item.notebook}/${item.name}`,
         });
       })
     );
   }
 
+  // Step 4b: Identify which Drive images are referenced by .md notes vs standalone photos
+  const imageResolver = createDriveImageResolver(discoveredImages, rootNotebookLabel);
+  const referencedImageIds = new Set<string>();
+  for (const note of parsedMdNotes) {
+    collectReferencedDriveImages(note.content, note.notebook, imageResolver.resolve, referencedImageIds);
+  }
+
+  // Deduplicate unique Drive image downloads by image file.id
+  const uniqueImagesById = new Map<string, DiscoveredDriveImage>();
+  for (const img of discoveredImages) {
+    if (!uniqueImagesById.has(img.id)) {
+      uniqueImagesById.set(img.id, img);
+    }
+  }
+  const uniqueImagesToDownload = Array.from(uniqueImagesById.values());
+  const uriByDriveImageId = new Map<string, string>();
+
+  // Step 4c: Download all Drive images in throttled batches of 5 and persist into IndexedDB imageStore
+  for (let start = 0; start < uniqueImagesToDownload.length; start += DOWNLOAD_BATCH_SIZE) {
+    const batch = uniqueImagesToDownload.slice(start, start + DOWNLOAD_BATCH_SIZE);
+    await Promise.all(
+      batch.map(async (img) => {
+        const blob = await downloadDriveImageBlob(token, img.id, img.name, img.mimeType);
+        completed++;
+
+        if (blob) {
+          const imageId = await saveImageBlob(blob, {
+            fileName: img.name,
+            driveFileId: img.id,
+            mimeType: blob.type || img.mimeType,
+          });
+          uriByDriveImageId.set(img.id, buildNoteImageUri(imageId));
+        } else {
+          failedDownloads++;
+          pushSkipped({
+            name: img.name,
+            folderPath: img.notebook,
+            reason: 'Failed to download image from Google Drive (rate limit or permissions)',
+          });
+        }
+
+        const pct = Math.min(99, Math.round(35 + (completed / Math.max(1, totalDownloads)) * 65));
+        onProgress?.({
+          active: true,
+          phase: 'downloading',
+          current: Math.min(completed, totalDownloads),
+          total: totalDownloads,
+          percentage: pct,
+          message: `Downloading image (${Math.min(completed, totalDownloads)}/${totalDownloads}): ${img.notebook}/${img.name}`,
+        });
+      })
+    );
+  }
+
+  // Step 4d: Rewrite relative image references in .md notes to notenotes-img://<imageId>
+  const importedNotes: Note[] = parsedMdNotes.map((note) => {
+    if (uriByDriveImageId.size === 0) return note;
+    const rewrittenContent = rewriteDriveImageLinks(
+      note.content,
+      note.notebook,
+      imageResolver.resolve,
+      uriByDriveImageId
+    );
+    return rewrittenContent === note.content ? note : { ...note, content: rewrittenContent };
+  });
+
+  // Step 4e: Import standalone photos (not referenced inside any .md file) as photo notes keyed by driveFileId
+  for (const img of discoveredImages) {
+    if (referencedImageIds.has(img.id)) continue;
+    const uri = uriByDriveImageId.get(img.id);
+    if (!uri) continue;
+
+    const baseTitle = img.name.replace(SUPPORTED_IMAGE_EXT_RE, '').trim() || img.name;
+    const modMs = img.modifiedTime ? new Date(img.modifiedTime).getTime() : Date.now();
+    discoveredFolders.add(img.notebook);
+    importedNotes.push({
+      id: `gdrive_${img.id}`,
+      driveFileId: img.id,
+      title: baseTitle,
+      content: `![${img.name}](${uri})\n`,
+      notebook: img.notebook,
+      tags: [],
+      pinned: false,
+      trash: false,
+      updatedAt: Number.isFinite(modMs) ? modMs : Date.now(),
+      rev: 1,
+    });
+  }
+
   if (importedNotes.length === 0 && failedDownloads > 0) {
     throw new Error(
-      `Found ${discovered.length} note file(s) across ${scannedSubfoldersCount} subfolder(s), but Google Drive denied download access or rate-limited all requests. Sign out and sign in with Google again to refresh Drive read permissions.`
+      `Found ${totalDownloads} file(s) across ${scannedSubfoldersCount} subfolder(s), but Google Drive denied download access or rate-limited all requests. Sign out and sign in with Google again to refresh Drive read permissions.`
     );
   }
 
@@ -704,26 +1067,59 @@ export async function importSpecificDriveFiles(
     const batch = files.slice(start, start + DOWNLOAD_BATCH_SIZE);
     await Promise.all(
       batch.map(async (item) => {
-        const text = await downloadDriveNoteText(token, item.id, item.mimeType);
-        completed++;
-
-        if (text !== null) {
-          const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
-          const parsed = parseMarkdownToNote(text, fallbackTitle, targetNotebook, 'gdrive', item.modifiedTime, {
-            preserveNotebook: true,
-            explicitId: `gdrive_${item.id}`,
-            uniqueSeed: `gdrive_${item.id}`,
-          });
-          parsed.driveFileId = item.id;
-          parsed.notebook = targetNotebook;
-          importedNotes.push(parsed);
+        if (isSupportedDriveImageEntry(item.name, item.mimeType)) {
+          const blob = await downloadDriveImageBlob(token, item.id, item.name, item.mimeType);
+          completed++;
+          if (blob) {
+            const imageId = await saveImageBlob(blob, {
+              fileName: item.name,
+              driveFileId: item.id,
+              mimeType: blob.type || item.mimeType,
+            });
+            const baseTitle = item.name.replace(SUPPORTED_IMAGE_EXT_RE, '').trim() || item.name;
+            const modMs = item.modifiedTime ? new Date(item.modifiedTime).getTime() : Date.now();
+            importedNotes.push({
+              id: `gdrive_${item.id}`,
+              driveFileId: item.id,
+              title: baseTitle,
+              content: `![${item.name}](${buildNoteImageUri(imageId)})\n`,
+              notebook: targetNotebook,
+              tags: [],
+              pinned: false,
+              trash: false,
+              updatedAt: Number.isFinite(modMs) ? modMs : Date.now(),
+              rev: 1,
+            });
+          } else {
+            failedCount++;
+            skippedItems.push({
+              name: item.name,
+              folderPath: targetNotebook,
+              reason: 'Failed to download image from Google Drive (rate limit or permissions)',
+            });
+          }
         } else {
-          failedCount++;
-          skippedItems.push({
-            name: item.name,
-            folderPath: targetNotebook,
-            reason: 'Failed to download note content from Google Drive (rate limit or permissions)',
-          });
+          const text = await downloadDriveNoteText(token, item.id, item.mimeType);
+          completed++;
+
+          if (text !== null) {
+            const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
+            const parsed = parseMarkdownToNote(text, fallbackTitle, targetNotebook, 'gdrive', item.modifiedTime, {
+              preserveNotebook: true,
+              explicitId: `gdrive_${item.id}`,
+              uniqueSeed: `gdrive_${item.id}`,
+            });
+            parsed.driveFileId = item.id;
+            parsed.notebook = targetNotebook;
+            importedNotes.push(parsed);
+          } else {
+            failedCount++;
+            skippedItems.push({
+              name: item.name,
+              folderPath: targetNotebook,
+              reason: 'Failed to download note content from Google Drive (rate limit or permissions)',
+            });
+          }
         }
 
         onProgress?.({

@@ -34,6 +34,12 @@ import {
 } from 'lucide-react';
 import { HotstringMap, ShortcutActionId, ShortcutMap } from '../types/note';
 import { RichMarkdownCommand } from '../services/markdownTools';
+import {
+  buildNoteImageUri,
+  isSupportedImageFile,
+  saveImageBlob,
+  SUPPORTED_IMAGE_ACCEPT,
+} from '../services/storage/imageStore';
 
 interface RichMarkdownToolbarProps {
   shortcuts: ShortcutMap;
@@ -72,17 +78,20 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
   const btnCls =
     'p-1.5 rounded hover:bg-zinc-800 text-zinc-400 hover:text-white disabled:opacity-35 disabled:pointer-events-none transition shrink-0';
 
-  const handleImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        onCommand('image', { label: file.name, url: reader.result });
-        setPopover(null);
-      }
-    };
-    reader.readAsDataURL(file);
+  const handleImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).filter(f => isSupportedImageFile(f.name, f.type));
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    for (const file of files) {
+      const imageId = await saveImageBlob(file, {
+        fileName: file.name,
+        mimeType: file.type,
+      });
+      const alt = linkLabel.trim() || file.name.replace(/\.[^.]+$/, '') || 'image';
+      onCommand('image', { label: alt, url: buildNoteImageUri(imageId) });
+    }
+    setPopover(null);
   };
 
   return (
@@ -293,7 +302,13 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           </button>
           <label className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1 rounded cursor-pointer font-medium">
             Attach Local File
-            <input type="file" accept="image/*" onChange={handleImageFile} className="hidden" />
+            <input
+              type="file"
+              multiple
+              accept={SUPPORTED_IMAGE_ACCEPT}
+              onChange={e => void handleImageFile(e)}
+              className="hidden"
+            />
           </label>
           <button onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white">
             <X size={14} />
