@@ -43,7 +43,7 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: Install frontend dependencies
-        run: bun install --frozen-lockfile
+        run: bun install 
 
       - name: Resolve release version
         id: meta
