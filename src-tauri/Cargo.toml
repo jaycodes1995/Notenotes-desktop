@@ -1,6 +1,6 @@
 [package]
 name = "notenotes"
-version = "1.0.0"
+version = "1.0.1"
 description = "A hybrid notes application"
 authors = ["jaycodes1995"]
 edition = "2021"
