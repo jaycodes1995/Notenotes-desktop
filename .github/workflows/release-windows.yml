@@ -6,23 +6,25 @@ on:
       - main
       - master
     tags:
-      - 'v*'
+      - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional SemVer version (e.g. 1.0.5). Leave blank to auto-increment.'
+        description: "Optional SemVer version (for example 1.0.5)"
         required: false
-        default: ''
+        default: ""
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   release:
-    permissions:
-      contents: write
     runs-on: windows-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,63 +32,77 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-         bun-version: latest
+          bun-version: latest
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
         run: bun install --frozen-lockfile
 
-      - name: Resolve version & configure GitHub updater endpoint
+      - name: Resolve release version
         id: meta
         shell: pwsh
         run: |
-          $ref = "${{ github.ref }}"
           $inputVer = "${{ github.event.inputs.version }}"
+
           if ($inputVer -and $inputVer.Trim() -ne "") {
-            $ver = $inputVer.Trim().TrimStart('v')
-          } elseif ($ref.StartsWith("refs/tags/v")) {
-            $ver = $ref.Substring(11)
+            $ver = $inputVer.Trim().TrimStart("v")
+          } elseif ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
+            $ver = $env:GITHUB_REF.Substring(11)
           } else {
             $ver = "1.0.${{ github.run_number }}"
           }
-          $tag = "v$ver"
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
 
-          # Sync package.json version
+          $tag = "v$ver"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $pkg.version = $ver
           $pkg | ConvertTo-Json -Depth 10 | Set-Content package.json -Encoding UTF8
 
-          # Sync tauri.conf.json version + GitHub repo updater endpoint + public key
           $confPath = "src-tauri/tauri.conf.json"
           $conf = Get-Content $confPath -Raw | ConvertFrom-Json
-          $conf | Add-Member -MemberType NoteProperty -Name "version" -Value $ver -Force
-          $repo = "${{ github.repository }}"
-          if (-not $conf.plugins) { $conf | Add-Member -MemberType NoteProperty -Name "plugins" -Value ([PSCustomObject]@{}) -Force }
-          if (-not $conf.plugins.updater) { $conf.plugins | Add-Member -MemberType NoteProperty -Name "updater" -Value ([PSCustomObject]@{}) -Force }
-          $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "endpoints" -Value @("https://github.com/$repo/releases/latest/download/latest.json") -Force
+          $conf.version = $ver
+          $conf.plugins.updater.endpoints = @(
+            "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+          )
+
           $pubKey = "${{ vars.TAURI_SIGNING_PUBLIC_KEY }}"
           if (-not $pubKey) {
-          $pubKey = "${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}"}
-          if ($pubKey) {
-          $conf.plugins.updater | Add-Member -MemberType NoteProperty -Name "pubkey" -Value $pubKey -Force}
-          $conf | ConvertTo-Json -Depth 10 | Set-Content $confPath -Encoding UTF8
+            $pubKey = "${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}"
+          }
 
-      - name: Build and publish signed Windows release + latest.json
-        uses: tauri-apps/tauri-action@v0.5.2
+          if ($pubKey) {
+            $conf.plugins.updater.pubkey = $pubKey
+          }
+
+          $conf |
+            ConvertTo-Json -Depth 20 |
+            Set-Content $confPath -Encoding UTF8
+
+      - name: Install Tauri v2 CLI
+        run: bun add --dev @tauri-apps/cli@^2
+
+      - name: Build and publish Windows NSIS setup
+        uses: tauri-apps/tauri-action@v0.5.21
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VITE_GITHUB_REPO: ${{ github.repository }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tauriscript: bun x run @tauri-apps/cli@^1
+          tauriScript: bun x tauri
+          args: "--target x86_64-pc-windows-msvc --bundles nsis"
           tagName: ${{ steps.meta.outputs.tag }}
-          releaseName: 'NoteNotes Desktop ${{ steps.meta.outputs.tag }}'
-          releaseBody: 'Automated NoteNotes Desktop release (${{ steps.meta.outputs.tag }}) with in-app GitHub auto-updater support.'
+          releaseName: "NoteNotes Desktop ${{ steps.meta.outputs.tag }}"
+          releaseBody: "Automated Windows setup release (${{ steps.meta.outputs.tag }})."
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
