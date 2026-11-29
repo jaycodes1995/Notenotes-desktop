@@ -318,7 +318,6 @@ async function signInWithTauriExternalBrowser(
     });
   });
 }
-}
 
 /**
  * Signs in via system browser OAuth on Tauri desktop, or Firebase Auth popup on web.
