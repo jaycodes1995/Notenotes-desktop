@@ -2,6 +2,7 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
@@ -245,20 +246,100 @@ export interface GoogleAuthSession {
   user: User;
   driveAccessToken: string | null;
 }
+const isTauriDesktop = (): boolean =>
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+async function signInWithTauriExternalBrowser(
+  scopes: string[]
+): Promise<{ idToken: string; accessToken: string | null }> {
+  const { start, cancel, onUrl } = await import('@tauri-apps/plugin-oauth');
+  const { openUrl } = await import('@tauri-apps/plugin-opener');
+
+  const port = await start({
+    response:
+      '<html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;"><div><h2>Signed in to NoteNotes</h2><p>You can close this browser tab and return to the app.</p></div><script>if(window.location.hash){fetch("http://localhost:"+window.location.port+"/callback?"+window.location.hash.slice(1));}</script></body></html>',
+  });
+
+  const redirectUri = `http://localhost:${port}`;
+  const nonce = crypto.randomUUID();
+  const allScopes = ['openid', 'email', 'profile', ...scopes].join(' ');
+
+  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+  authUrl.searchParams.set('client_id', firebaseConfig.oAuthClientId);
+  authUrl.searchParams.set('redirect_uri', redirectUri);
+  authUrl.searchParams.set('response_type', 'id_token token');
+  authUrl.searchParams.set('scope', allScopes);
+  authUrl.searchParams.set('nonce', nonce);
+  authUrl.searchParams.set('prompt', 'consent');
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      void cancel(port).catch(() => {});
+    };
+
+    void onUrl((rawUrl) => {
+      if (settled) return;
+      const parsed = new URL(rawUrl);
+      if (!parsed.pathname.includes('callback')) return;
+
+      const idToken = parsed.searchParams.get('id_token');
+      const accessToken = parsed.searchParams.get('access_token');
+      const error = parsed.searchParams.get('error');
+
+      settled = true;
+      cleanup();
+
+      if (error || !idToken) {
+        reject(new Error(error || 'Missing ID token from Google sign-in.'));
+        return;
+      }
+      resolve({ idToken, accessToken });
+    });
+
+    openUrl(authUrl.toString()).catch((err) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    });
+  });
+}
 
 /**
- * Signs in via Firebase Google Auth popup.
- * Uses least-privilege `drive.file` scope by default for upload-only backups to NoteNotes_Backup,
- * or full `drive` scope when the user explicitly imports existing Drive folders.
+ * Signs in via system browser OAuth on Tauri desktop, or Firebase Auth popup on web.
+ * Uses least-privilege 'drive.file' scope by default for upload-only backups to NoteNotes_Backup,
+ * or full 'drive' scope when the user explicitly imports existing Drive folders.
  */
 export async function signInWithGoogle(
   includeDriveScopes = true,
   scopeMode: DriveScopeMode = 'backup'
 ): Promise<GoogleAuthSession> {
-  const provider = new GoogleAuthProvider();
-  if (includeDriveScopes) {
-    provider.addScope(scopeMode === 'full' ? GOOGLE_DRIVE_SCOPE : GOOGLE_DRIVE_FILE_SCOPE);
+  const scopes = includeDriveScopes
+    ? [scopeMode === 'full' ? GOOGLE_DRIVE_SCOPE : GOOGLE_DRIVE_FILE_SCOPE]
+    : [];
+
+  if (isTauriDesktop()) {
+    const { idToken, accessToken } = await signInWithTauriExternalBrowser(scopes);
+    const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
+    const result = await signInWithCredential(auth, credential);
+
+    if (accessToken) {
+      persistDriveToken(accessToken, scopeMode);
+    }
+
+    return {
+      user: result.user,
+      driveAccessToken: accessToken,
+    };
   }
+
+  const provider = new GoogleAuthProvider();
+  for (const scope of scopes) {
+    provider.addScope(scope);
+  }
+
   provider.setCustomParameters({
     prompt: 'consent',
     access_type: 'online',
@@ -276,6 +357,7 @@ export async function signInWithGoogle(
     user: result.user,
     driveAccessToken,
   };
+}
 }
 
 export async function fetchGoogleDriveToken(
