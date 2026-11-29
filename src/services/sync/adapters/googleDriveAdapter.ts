@@ -46,8 +46,7 @@ export const DEFAULT_DRIVE_BACKUP_FOLDER = 'NoteNotes_Backup';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
 const GDOC_MIME = 'application/vnd.google-apps.document';
-const MARKDOWN_EXT_RE = /\.md$/i;
-const EXTRA_MARKDOWN_EXT_RE = /\.(md|markdown|mdown|mkd)$/i;
+const EXTRA_MARKDOWN_EXT_RE = /\.(markdown|mdown|mkd)$/i;
 const FOLDER_QUERY_BATCH_SIZE = 15;
 const DOWNLOAD_BATCH_SIZE = 5;
 const MAX_SKIPPED_DETAILS = 150;
@@ -66,9 +65,10 @@ function isSupportedNoteEntry(name: string, mimeType: string): boolean {
   const trimmed = (name || '').trim();
   // Skip hidden dot-files (e.g. .DS_Store, .obsidian files)
   if (trimmed.startsWith('.')) return false;
+  const lower = trimmed.toLowerCase();
   // Match all files ending in .md (case-insensitive) regardless of mimeType
   // (covers text/markdown, text/x-markdown, text/plain, application/octet-stream, etc.)
-  if (MARKDOWN_EXT_RE.test(trimmed) || EXTRA_MARKDOWN_EXT_RE.test(trimmed)) return true;
+  if (lower.endsWith('.md') || EXTRA_MARKDOWN_EXT_RE.test(trimmed)) return true;
   // Match native Google Docs
   if (mimeType === GDOC_MIME) return true;
   return false;
@@ -637,7 +637,7 @@ export async function scanDriveDirectoryForImport(
         completed++;
 
         if (text !== null) {
-          const fallbackTitle = item.name.replace(EXTRA_MARKDOWN_EXT_RE, '').trim() || 'Untitled Note';
+          const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
           const parsed = parseMarkdownToNote(text, fallbackTitle, item.notebook, 'gdrive', item.modifiedTime, {
             preserveNotebook: true,
             uniqueSeed: `gdrive_${item.id}:::${item.notebook}/${item.name}`,
@@ -706,7 +706,7 @@ export async function importSpecificDriveFiles(
         completed++;
 
         if (text !== null) {
-          const fallbackTitle = item.name.replace(EXTRA_MARKDOWN_EXT_RE, '').trim() || 'Untitled Note';
+          const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
           const parsed = parseMarkdownToNote(text, fallbackTitle, targetNotebook, 'gdrive', item.modifiedTime, {
             preserveNotebook: true,
             uniqueSeed: `gdrive_${item.id}:::${targetNotebook}/${item.name}`,
@@ -1184,38 +1184,160 @@ export const googleDriveAdapter: SyncTargetAdapter = {
     const token = resolveDriveToken(config);
     if (!token) return [];
     try {
-      const folderFilter = config.gdriveFolderId ? `'${config.gdriveFolderId}' in parents and ` : '';
-      const q = `${folderFilter}(name contains '.md' or name contains '.enc') and trashed = false`;
-      const allEntries: DriveFileEntry[] = [];
-      let pageToken: string | undefined;
+      const candidateEntries: { entry: DriveFileEntry; relativeFolder: string }[] = [];
 
-      do {
-        const params = new URLSearchParams({
-          q,
-          fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents)',
-          pageSize: '1000',
-          supportsAllDrives: 'true',
-          includeItemsFromAllDrives: 'true',
+      if (config.gdriveFolderId) {
+        // Fetch all non-trashed folders with pageSize=1000 & nextPageToken loop to build nested tree
+        const [canonicalRootId, allFolders] = await Promise.all([
+          config.gdriveFolderId === 'root'
+            ? resolveCanonicalDriveRootId(token)
+            : Promise.resolve(config.gdriveFolderId),
+          fetchDriveFilesPaginated(token, `mimeType = '${FOLDER_MIME}' and trashed = false`),
+        ]);
+
+        const childrenByParent = new Map<string, DriveFileEntry[]>();
+        for (const folder of allFolders) {
+          if (isHiddenDotName(folder.name) || !Array.isArray(folder.parents)) continue;
+          for (const parentId of folder.parents) {
+            const list = childrenByParent.get(parentId);
+            if (list) list.push(folder);
+            else childrenByParent.set(parentId, [folder]);
+          }
+        }
+
+        const folderPathById = new Map<string, string>();
+        const visitedFolderIds = new Set<string>();
+        const queue: { id: string; relPath: string }[] = [{ id: canonicalRootId, relPath: '' }];
+        if (config.gdriveFolderId === 'root' && canonicalRootId !== 'root') {
+          queue.push({ id: 'root', relPath: '' });
+        }
+
+        while (queue.length > 0 && visitedFolderIds.size < 10000) {
+          const current = queue.shift()!;
+          if (visitedFolderIds.has(current.id)) continue;
+          visitedFolderIds.add(current.id);
+          folderPathById.set(current.id, current.relPath);
+
+          for (const child of childrenByParent.get(current.id) || []) {
+            if (!visitedFolderIds.has(child.id)) {
+              const cleanName = child.name.replace(/\//g, '-').trim() || 'Folder';
+              const nextPath = current.relPath ? `${current.relPath}/${cleanName}` : cleanName;
+              queue.push({ id: child.id, relPath: nextPath });
+            }
+          }
+        }
+
+        // Batch subfolder IDs into chunks of 15 and paginate each batch with pageSize=1000 & nextPageToken
+        const folderIds = Array.from(visitedFolderIds);
+        for (let start = 0; start < folderIds.length; start += FOLDER_QUERY_BATCH_SIZE) {
+          const chunk = folderIds.slice(start, start + FOLDER_QUERY_BATCH_SIZE);
+          const parentClause = chunk
+            .map(id => `'${id.replace(/'/g, "\\'")}' in parents`)
+            .join(' or ');
+          const q = `( ${parentClause} ) and trashed = false`;
+
+          let pageToken: string | undefined;
+          do {
+            const params = new URLSearchParams({
+              q,
+              fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents,shortcutDetails)',
+              pageSize: '1000',
+              supportsAllDrives: 'true',
+              includeItemsFromAllDrives: 'true',
+            });
+            if (pageToken) params.set('pageToken', pageToken);
+
+            const res = await fetchDriveWithRetry(
+              `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
+              token
+            );
+            if (!res.ok) break;
+            const data = await res.json();
+            if (Array.isArray(data.files)) {
+              for (const entry of data.files as DriveFileEntry[]) {
+                const matchedParent = (entry.parents || []).find(p => folderPathById.has(p));
+                const relativeFolder = matchedParent ? folderPathById.get(matchedParent) || '' : '';
+                candidateEntries.push({ entry, relativeFolder });
+              }
+            }
+            pageToken = data.nextPageToken;
+          } while (pageToken);
+        }
+      } else {
+        const q = `mimeType != '${FOLDER_MIME}' and trashed = false`;
+        let pageToken: string | undefined;
+        do {
+          const params = new URLSearchParams({
+            q,
+            fields: 'nextPageToken,files(id,name,mimeType,modifiedTime,parents,shortcutDetails)',
+            pageSize: '1000',
+            supportsAllDrives: 'true',
+            includeItemsFromAllDrives: 'true',
+          });
+          if (pageToken) params.set('pageToken', pageToken);
+
+          const res = await fetchDriveWithRetry(
+            `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
+            token
+          );
+          if (!res.ok) break;
+          const data = await res.json();
+          if (Array.isArray(data.files)) {
+            for (const entry of data.files as DriveFileEntry[]) {
+              candidateEntries.push({ entry, relativeFolder: '' });
+            }
+          }
+          pageToken = data.nextPageToken;
+        } while (pageToken);
+      }
+
+      // Match .md (and .enc / Google Docs) strictly by extension instead of MIME type
+      const matchedItems: { id: string; path: string; mimeType: string; modifiedTime?: string }[] = [];
+      const seenKeys = new Set<string>();
+
+      for (const { entry, relativeFolder } of candidateEntries) {
+        if (isHiddenDotName(entry.name)) continue;
+
+        const effectiveId =
+          entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetId
+            ? entry.shortcutDetails.targetId
+            : entry.id;
+        const effectiveMime =
+          entry.mimeType === SHORTCUT_MIME && entry.shortcutDetails?.targetMimeType
+            ? entry.shortcutDetails.targetMimeType
+            : entry.mimeType;
+
+        if (effectiveMime === FOLDER_MIME || effectiveMime === SHORTCUT_MIME) continue;
+
+        const lowerName = (entry.name || '').trim().toLowerCase();
+        const isMarkdownOrEncrypted =
+          lowerName.endsWith('.md') ||
+          lowerName.endsWith('.enc') ||
+          EXTRA_MARKDOWN_EXT_RE.test(lowerName) ||
+          effectiveMime === GDOC_MIME;
+        if (!isMarkdownOrEncrypted) continue;
+
+        const fullPath = relativeFolder ? `${relativeFolder}/${entry.name}` : entry.name;
+        const dedupeKey = `${effectiveId}:::${fullPath}`;
+        if (seenKeys.has(dedupeKey)) continue;
+        seenKeys.add(dedupeKey);
+
+        matchedItems.push({
+          id: effectiveId,
+          path: fullPath,
+          mimeType: effectiveMime || 'text/markdown',
+          modifiedTime: entry.modifiedTime,
         });
-        if (pageToken) params.set('pageToken', pageToken);
-        const res = await fetchDriveWithRetry(
-          `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
-          token
-        );
-        if (!res.ok) break;
-        const data = await res.json();
-        if (Array.isArray(data.files)) allEntries.push(...data.files);
-        pageToken = data.nextPageToken;
-      } while (pageToken);
+      }
 
       const files: RemoteFile[] = [];
-      for (let i = 0; i < allEntries.length; i += DOWNLOAD_BATCH_SIZE) {
-        const batch = allEntries.slice(i, i + DOWNLOAD_BATCH_SIZE);
+      for (let i = 0; i < matchedItems.length; i += DOWNLOAD_BATCH_SIZE) {
+        const batch = matchedItems.slice(i, i + DOWNLOAD_BATCH_SIZE);
         const downloaded = await Promise.all(
           batch.map(async (f) => {
-            const content = await downloadDriveNoteText(token, f.id, f.mimeType || 'text/markdown');
+            const content = await downloadDriveNoteText(token, f.id, f.mimeType);
             return {
-              path: f.name,
+              path: f.path,
               content: content ?? '',
               updatedAt: f.modifiedTime ? new Date(f.modifiedTime).getTime() : Date.now(),
               rev: f.id,
