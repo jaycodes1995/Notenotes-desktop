@@ -252,7 +252,7 @@ const isTauriDesktop = (): boolean =>
 async function signInWithTauriExternalBrowser(
   scopes: string[]
 ): Promise<{ idToken: string; accessToken: string | null }> {
-  const { start, cancel, onUrl } = await import('@tauri-apps/plugin-oauth');
+  const { start, cancel, onUrl } = await import('@fabianlars/tauri-plugin-oauth');
   const { openUrl } = await import('@tauri-apps/plugin-opener');
 
   const port = await start({
