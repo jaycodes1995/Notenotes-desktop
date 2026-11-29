@@ -8,7 +8,7 @@ import {
 } from '../types/note';
 
 export const DEFAULT_EDITOR_PREFS: EditorPreferences = {
-  fontSize: 14,
+  fontSize: 15,
   lineNumbers: false,
   wordWrap: true,
   spellCheck: true,
@@ -18,24 +18,27 @@ export const DEFAULT_EDITOR_PREFS: EditorPreferences = {
   pinnedFirst: true,
   autoCleanDuplicates: true,
   autoCleanupDuplicateTrash: false,
+  theme: 'dark',
+  editorFont: 'sans',
+  editorWidth: 'centered',
+  customCss: '',
 };
 
 export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   // App & Workspace Navigation
-  { id: 'app.commandPalette', label: 'Command Palette', category: 'app', defaultKeys: 'Ctrl+K', description: 'Quickly search notes and trigger commands' },
+  { id: 'app.commandPalette', label: 'Command Palette', category: 'app', defaultKeys: 'Ctrl+Shift+P', description: 'Quickly search notes and trigger commands' },
   { id: 'app.globalTasks', label: 'Global Tasks Aggregator', category: 'app', defaultKeys: 'Ctrl+T', description: 'View and toggle all checklist tasks across notes' },
-  { id: 'app.knowledgeGraph', label: 'Knowledge Graph', category: 'app', defaultKeys: 'Ctrl+G', description: 'Visualize WikiLink connections across your vault' },
-  { id: 'app.vaultStats', label: 'Vault Statistics & Info', category: 'app', defaultKeys: 'Alt+S', description: 'Inspect word counts, links, orphans, and vault metrics' },
+  { id: 'app.vaultStats', label: 'Vault Statistics & Info', category: 'app', defaultKeys: 'Alt+S', description: 'Inspect word counts, notebooks, tags, and vault metrics' },
   { id: 'app.syncNow', label: 'Sync Now', category: 'app', defaultKeys: 'Ctrl+S', description: 'Trigger manual cloud/local sync' },
   { id: 'app.toggleSidebar', label: 'Toggle Notebooks Sidebar', category: 'app', defaultKeys: 'Alt+B', description: 'Show or collapse the left notebooks & tags sidebar' },
   { id: 'app.toggleNoteList', label: 'Toggle Note List Pane', category: 'app', defaultKeys: 'Alt+L', description: 'Show or collapse the middle note list column' },
   { id: 'app.toggleInspector', label: 'Toggle Note Inspector', category: 'app', defaultKeys: 'Alt+I', description: 'Show or collapse the right inspector panel' },
-  { id: 'app.cycleLayout', label: 'Cycle Editor Layout', category: 'app', defaultKeys: 'Ctrl+L', description: 'Switch between Split, Edit, and Preview modes' },
-  { id: 'app.openOptions', label: 'Options & Keyboard Shortcuts', category: 'app', defaultKeys: 'Ctrl+,', description: 'Open Joplin note options, hotkeys, and hotstrings' },
+  { id: 'app.cycleLayout', label: 'Toggle Edit / Preview Mode', category: 'app', defaultKeys: 'Ctrl+L', description: 'Switch between Edit and Preview modes' },
+  { id: 'app.openOptions', label: 'Preferences & Keyboard Shortcuts', category: 'app', defaultKeys: 'Ctrl+,', description: 'Open NoteNotes preferences, hotkeys, and snippets' },
 
-  // Joplin Note Options
+  // Note Options
   { id: 'note.newNote', label: 'New Note', category: 'note', defaultKeys: 'Ctrl+N', defaultHotstring: ';new;', description: 'Create a new Markdown note' },
-  { id: 'note.newTodo', label: 'New To-do Note', category: 'note', defaultKeys: 'Ctrl+Shift+N', defaultHotstring: ';newtodo;', description: 'Create a new Joplin-style To-do note' },
+  { id: 'note.newTodo', label: 'New To-do Note', category: 'note', defaultKeys: 'Ctrl+Shift+N', defaultHotstring: ';newtodo;', description: 'Create a new To-do checklist note' },
   { id: 'note.toggleTodoDone', label: 'Toggle To-do Completed', category: 'note', defaultKeys: 'Ctrl+Alt+Enter', defaultHotstring: '', description: 'Mark active To-do as completed or open' },
   { id: 'note.duplicate', label: 'Duplicate Active Note', category: 'note', defaultKeys: 'Ctrl+Shift+D', defaultHotstring: ';dup;', description: 'Create an exact copy of the active note' },
   { id: 'note.togglePin', label: 'Pin / Unpin Note', category: 'note', defaultKeys: 'Alt+P', defaultHotstring: '', description: 'Toggle favorite/pinned status on active note' },
@@ -44,21 +47,21 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: 'note.findInNote', label: 'Find & Replace in Note', category: 'note', defaultKeys: 'Ctrl+F', defaultHotstring: '', description: 'Open in-note search and replace bar' },
   { id: 'note.exportMarkdown', label: 'Export Note as Markdown', category: 'note', defaultKeys: 'Ctrl+Shift+E', defaultHotstring: '', description: 'Download the active note as a .md file' },
 
-  // Joplin Rich Markdown Tools (with Hotkey + Hotstring triggers)
+  // Rich Markdown Tools (with Hotkey + Hotstring triggers)
   { id: 'md.bold', label: 'Bold', category: 'markdown', defaultKeys: 'Ctrl+B', defaultHotstring: ';b;', description: 'Wrap selection with **bold**' },
   { id: 'md.italic', label: 'Italic', category: 'markdown', defaultKeys: 'Ctrl+I', defaultHotstring: ';i;', description: 'Wrap selection with *italic*' },
   { id: 'md.strikethrough', label: 'Strikethrough', category: 'markdown', defaultKeys: 'Alt+Shift+5', defaultHotstring: ';s;', description: 'Wrap selection with ~~strikethrough~~' },
   { id: 'md.highlight', label: 'Highlight (==mark==)', category: 'markdown', defaultKeys: 'Ctrl+Shift+H', defaultHotstring: ';hl;', description: 'Wrap selection with ==highlight==' },
-  { id: 'md.inlineCode', label: 'Inline Code', category: 'markdown', defaultKeys: 'Ctrl+E', defaultHotstring: ';c;', description: 'Wrap selection with `code`' },
-  { id: 'md.codeBlock', label: 'Code Block', category: 'markdown', defaultKeys: 'Ctrl+Shift+C', defaultHotstring: ';cb;', description: 'Insert fenced ``` code block' },
+  { id: 'md.inlineCode', label: 'Inline Code', category: 'markdown', defaultKeys: 'Ctrl+Shift+C', defaultHotstring: ';c;', description: 'Wrap selection with `code`' },
+  { id: 'md.codeBlock', label: 'Code Block', category: 'markdown', defaultKeys: 'Ctrl+Alt+C', defaultHotstring: ';cb;', description: 'Insert fenced ``` code block' },
   { id: 'md.h1', label: 'Heading 1', category: 'markdown', defaultKeys: 'Ctrl+1', defaultHotstring: ';h1;', description: 'Toggle # Heading 1 on current line' },
   { id: 'md.h2', label: 'Heading 2', category: 'markdown', defaultKeys: 'Ctrl+2', defaultHotstring: ';h2;', description: 'Toggle ## Heading 2 on current line' },
   { id: 'md.h3', label: 'Heading 3', category: 'markdown', defaultKeys: 'Ctrl+3', defaultHotstring: ';h3;', description: 'Toggle ### Heading 3 on current line' },
-  { id: 'md.bulletList', label: 'Bulleted List', category: 'markdown', defaultKeys: 'Ctrl+Shift+8', defaultHotstring: ';ul;', description: 'Toggle - bullet list prefix' },
-  { id: 'md.orderedList', label: 'Numbered List', category: 'markdown', defaultKeys: 'Ctrl+Shift+7', defaultHotstring: ';ol;', description: 'Toggle 1. numbered list prefix' },
-  { id: 'md.checkbox', label: 'Checkbox / Task Item', category: 'markdown', defaultKeys: 'Ctrl+Shift+9', defaultHotstring: ';todo;', description: 'Toggle - [ ] task checkbox' },
+  { id: 'md.bulletList', label: 'Bulleted List', category: 'markdown', defaultKeys: 'Ctrl+Shift+L', defaultHotstring: ';ul;', description: 'Toggle - bullet list prefix' },
+  { id: 'md.orderedList', label: 'Numbered List', category: 'markdown', defaultKeys: 'Ctrl+Shift+O', defaultHotstring: ';ol;', description: 'Toggle 1. numbered list prefix' },
+  { id: 'md.checkbox', label: 'Checkbox / Task Item', category: 'markdown', defaultKeys: 'Ctrl+Shift+X', defaultHotstring: ';todo;', description: 'Toggle - [ ] task checkbox' },
   { id: 'md.blockquote', label: 'Blockquote', category: 'markdown', defaultKeys: 'Ctrl+Shift+Q', defaultHotstring: ';q;', description: 'Toggle > blockquote prefix' },
-  { id: 'md.link', label: 'Insert Hyperlink', category: 'markdown', defaultKeys: 'Alt+K', defaultHotstring: ';lnk;', description: 'Insert [label](url) link' },
+  { id: 'md.link', label: 'Insert Hyperlink', category: 'markdown', defaultKeys: 'Ctrl+K', defaultHotstring: ';lnk;', description: 'Insert [label](url) link' },
   { id: 'md.wikilink', label: 'Insert WikiLink', category: 'markdown', defaultKeys: 'Alt+[', defaultHotstring: ';wl;', description: 'Insert [[Internal Note Link]]' },
   { id: 'md.image', label: 'Insert Image', category: 'markdown', defaultKeys: 'Ctrl+Shift+M', defaultHotstring: ';img;', description: 'Insert ![alt](url) or upload local image' },
   { id: 'md.table', label: 'Insert Table', category: 'markdown', defaultKeys: 'Ctrl+Alt+T', defaultHotstring: ';tbl;', description: 'Insert Markdown table grid' },
@@ -66,11 +69,11 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: 'md.mathInline', label: 'Inline Math ($...$)', category: 'markdown', defaultKeys: 'Alt+Shift+M', defaultHotstring: ';mi;', description: 'Wrap selection with inline KaTeX math' },
   { id: 'md.mathBlock', label: 'Math Block ($$...$$)', category: 'markdown', defaultKeys: 'Ctrl+M', defaultHotstring: ';math;', description: 'Insert display KaTeX math block' },
   { id: 'md.mermaid', label: 'Mermaid Diagram', category: 'markdown', defaultKeys: 'Alt+M', defaultHotstring: ';mmd;', description: 'Insert Mermaid diagram block' },
-  { id: 'md.callout', label: 'Callout / Admonition', category: 'markdown', defaultKeys: 'Alt+C', defaultHotstring: ';call;', description: 'Insert Joplin/Obsidian [!NOTE] callout' },
+  { id: 'md.callout', label: 'Callout / Admonition', category: 'markdown', defaultKeys: 'Alt+C', defaultHotstring: ';call;', description: 'Insert [!NOTE] callout block' },
   { id: 'md.footnote', label: 'Insert Footnote', category: 'markdown', defaultKeys: 'Alt+F', defaultHotstring: ';fn;', description: 'Insert [^1] footnote reference and definition' },
   { id: 'md.subscript', label: 'Subscript (~sub~)', category: 'markdown', defaultKeys: 'Alt+_', defaultHotstring: ';sub;', description: 'Wrap selection with ~subscript~' },
   { id: 'md.superscript', label: 'Superscript (^sup^)', category: 'markdown', defaultKeys: 'Alt+^', defaultHotstring: ';sup;', description: 'Wrap selection with ^superscript^' },
-  { id: 'md.toc', label: 'Insert [TOC]', category: 'markdown', defaultKeys: 'Alt+T', defaultHotstring: ';toc;', description: 'Insert Joplin dynamic Table of Contents' },
+  { id: 'md.toc', label: 'Insert [TOC]', category: 'markdown', defaultKeys: 'Alt+T', defaultHotstring: ';toc;', description: 'Insert dynamic Table of Contents' },
   { id: 'md.timestamp', label: 'Insert Date & Time', category: 'markdown', defaultKeys: 'Ctrl+Shift+T', defaultHotstring: ';ts;', description: 'Insert formatted current date and time' },
 ];
 

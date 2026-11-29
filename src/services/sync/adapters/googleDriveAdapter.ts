@@ -621,10 +621,11 @@ export async function scanDriveDirectoryForImport(
   onProgress?.({
     active: true,
     phase: 'scanning',
+    stage: 'Scanning folders…',
     current: 0,
     total: 0,
     percentage: 5,
-    message: `Fetching Google Drive folder tree for "${folderName}"...`,
+    message: `Scanning Google Drive folder tree for "${folderName}"…`,
   });
 
   const skippedItems: ImportSkippedItem[] = [];
@@ -736,10 +737,11 @@ export async function scanDriveDirectoryForImport(
   onProgress?.({
     active: true,
     phase: 'scanning',
+    stage: 'Scanning folders…',
     current: 0,
     total: allTargetFolderIds.length,
     percentage: 18,
-    message: `Tree mapped (${scannedSubfoldersCount} nested subfolder(s)). Querying files across folder batches...`,
+    message: `Tree mapped (${scannedSubfoldersCount} nested subfolder(s)). Scanning files across folder batches…`,
   });
 
   // Step 3: Chunk collected folder IDs into batches of 15 and query files.list with nextPageToken loop
@@ -872,10 +874,11 @@ export async function scanDriveDirectoryForImport(
     onProgress?.({
       active: true,
       phase: 'scanning',
+      stage: 'Scanning folders…',
       current: discovered.length + discoveredImages.length,
       total: discovered.length + discoveredImages.length,
       percentage: Math.min(35, 18 + Math.round((chunkIndex / totalChunks) * 17)),
-      message: `Scanned batch ${chunkIndex}/${totalChunks} (${scannedSubfoldersCount} subfolder(s)), found ${discovered.length} note(s) & ${discoveredImages.length} image(s)...`,
+      message: `Scanning folders (${chunkIndex}/${totalChunks}): ${discovered.length} note(s), ${discoveredImages.length} image(s)…`,
     });
   }
 
@@ -930,24 +933,28 @@ export async function scanDriveDirectoryForImport(
           });
         }
 
-        const pct = Math.round(35 + (completed / Math.max(1, totalDownloads)) * 65);
+        const pct = Math.round(35 + (completed / Math.max(1, totalDownloads)) * 60);
         onProgress?.({
           active: true,
           phase: 'downloading',
+          stage: `Importing notes (${completed} / ${totalDownloads})…`,
           current: completed,
           total: totalDownloads,
           percentage: pct,
-          message: `Downloading (${completed}/${totalDownloads}): ${item.notebook}/${item.name}`,
+          message: `Importing notes (${completed}/${totalDownloads}): ${item.notebook}/${item.name}`,
         });
       })
     );
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
 
   // Step 4b: Identify which Drive images are referenced by .md notes vs standalone photos
   const imageResolver = createDriveImageResolver(discoveredImages, rootNotebookLabel);
   const referencedImageIds = new Set<string>();
-  for (const note of parsedMdNotes) {
+  for (let i = 0; i < parsedMdNotes.length; i++) {
+    const note = parsedMdNotes[i];
     collectReferencedDriveImages(note.content, note.notebook, imageResolver.resolve, referencedImageIds);
+    if ((i + 1) % 20 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
 
   // Deduplicate unique Drive image downloads by image file.id
@@ -984,33 +991,42 @@ export async function scanDriveDirectoryForImport(
           });
         }
 
-        const pct = Math.min(99, Math.round(35 + (completed / Math.max(1, totalDownloads)) * 65));
+        const pct = Math.min(95, Math.round(35 + (completed / Math.max(1, totalDownloads)) * 60));
         onProgress?.({
           active: true,
           phase: 'downloading',
+          stage: `Syncing images (${Math.min(completed, totalDownloads)} / ${totalDownloads})…`,
           current: Math.min(completed, totalDownloads),
           total: totalDownloads,
           percentage: pct,
-          message: `Downloading image (${Math.min(completed, totalDownloads)}/${totalDownloads}): ${img.notebook}/${img.name}`,
+          message: `Syncing images (${Math.min(completed, totalDownloads)}/${totalDownloads}): ${img.notebook}/${img.name}`,
         });
       })
     );
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
 
   // Step 4d: Rewrite relative image references in .md notes to notenotes-img://<imageId>
-  const importedNotes: Note[] = parsedMdNotes.map((note) => {
-    if (uriByDriveImageId.size === 0) return note;
-    const rewrittenContent = rewriteDriveImageLinks(
-      note.content,
-      note.notebook,
-      imageResolver.resolve,
-      uriByDriveImageId
-    );
-    return rewrittenContent === note.content ? note : { ...note, content: rewrittenContent };
-  });
+  const importedNotes: Note[] = [];
+  for (let i = 0; i < parsedMdNotes.length; i++) {
+    const note = parsedMdNotes[i];
+    if (uriByDriveImageId.size === 0) {
+      importedNotes.push(note);
+    } else {
+      const rewrittenContent = rewriteDriveImageLinks(
+        note.content,
+        note.notebook,
+        imageResolver.resolve,
+        uriByDriveImageId
+      );
+      importedNotes.push(rewrittenContent === note.content ? note : { ...note, content: rewrittenContent });
+    }
+    if ((i + 1) % 20 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
 
   // Step 4e: Import standalone photos (not referenced inside any .md file) as photo notes keyed by driveFileId
-  for (const img of discoveredImages) {
+  for (let i = 0; i < discoveredImages.length; i++) {
+    const img = discoveredImages[i];
     if (referencedImageIds.has(img.id)) continue;
     const uri = uriByDriveImageId.get(img.id);
     if (!uri) continue;
@@ -1030,6 +1046,7 @@ export async function scanDriveDirectoryForImport(
       updatedAt: Number.isFinite(modMs) ? modMs : Date.now(),
       rev: 1,
     });
+    if ((i + 1) % 20 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
   }
 
   if (importedNotes.length === 0 && failedDownloads > 0) {
@@ -1125,9 +1142,10 @@ export async function importSpecificDriveFiles(
         onProgress?.({
           active: true,
           phase: 'downloading',
+          stage: `Importing notes (${completed} / ${files.length})…`,
           current: completed,
           total: files.length,
-          percentage: Math.round((completed / files.length) * 100),
+          percentage: Math.round((completed / files.length) * 95),
           message: `Downloading (${completed}/${files.length}): ${item.name}`,
         });
       })
@@ -1400,6 +1418,7 @@ export async function backupNotesToGoogleDrive(
           onProgress?.({
             active: true,
             phase: 'uploading',
+            stage: `Backing up notes (${processed} / ${dirtyNotes.length})…`,
             current: processed,
             total: dirtyNotes.length,
             percentage: pct,
@@ -1551,6 +1570,7 @@ export async function backupDatedSnapshotToGoogleDrive(
           onProgress?.({
             active: true,
             phase: 'uploading',
+            stage: `Uploading snapshot (${processed} / ${activeNotes.length})…`,
             current: processed,
             total: activeNotes.length,
             percentage: pct,

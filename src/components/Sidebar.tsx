@@ -10,7 +10,6 @@ import {
   Settings,
   RefreshCw,
   CheckSquare,
-  Share2,
   Search,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,10 +23,9 @@ import {
   BarChart3,
   ListTodo,
   Sliders,
-  Upload,
   FolderInput,
 } from 'lucide-react';
-import { Note, ShortcutMap, SyncProgress } from '../types/note';
+import { DriveBackupStatus, Note, ShortcutMap, SyncConfig, SyncProgress } from '../types/note';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -44,12 +42,10 @@ interface SidebarProps {
   onCreateNotebook: (path: string) => void;
   onRenameNotebook: (oldPath: string, newPath: string) => void;
   onDeleteNotebook: (path: string) => void;
-  onEmptyInbox: () => Promise<number> | void;
   onEmptyTrash: () => Promise<number> | void;
-  onImportMarkdownFiles: (files: FileList) => void;
+  onImportMarkdownFiles?: (files: FileList) => void;
   onOpenSyncModal: () => void;
   onOpenTaskModal: () => void;
-  onOpenGraphModal: () => void;
   onOpenStatsModal: () => void;
   onOpenOptionsModal: () => void;
   onOpenImportAppsModal: () => void;
@@ -57,6 +53,9 @@ interface SidebarProps {
   onTriggerSync: () => void;
   isSyncing: boolean;
   syncProgress: SyncProgress;
+  onDismissSyncProgress?: () => void;
+  driveBackupStatus?: DriveBackupStatus;
+  syncConfig?: SyncConfig;
   shortcuts: ShortcutMap;
   notes: Note[];
 }
@@ -124,12 +123,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCreateNotebook,
   onRenameNotebook,
   onDeleteNotebook,
-  onEmptyInbox,
   onEmptyTrash,
-  onImportMarkdownFiles,
   onOpenSyncModal,
   onOpenTaskModal,
-  onOpenGraphModal,
   onOpenStatsModal,
   onOpenOptionsModal,
   onOpenImportAppsModal,
@@ -137,6 +133,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onTriggerSync,
   isSyncing,
   syncProgress,
+  onDismissSyncProgress,
+  driveBackupStatus,
+  syncConfig,
   shortcuts,
   notes,
 }) => {
@@ -145,7 +144,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [newFolderName, setNewFolderName] = useState<string>('');
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState<string>('');
-  const [confirmingEmpty, setConfirmingEmpty] = useState<'inbox' | 'trash' | null>(null);
+  const [confirmingEmpty, setConfirmingEmpty] = useState<'trash' | null>(null);
 
   const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
 
@@ -167,19 +166,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button onClick={onOpenTaskModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Tasks (${shortcuts['app.globalTasks']})`}>
           <CheckSquare size={20} />
         </button>
-        <button onClick={onOpenGraphModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Knowledge Graph (${shortcuts['app.knowledgeGraph']})`}>
-          <Share2 size={20} />
-        </button>
         <button onClick={onOpenStatsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Vault Statistics (${shortcuts['app.vaultStats']})`}>
           <BarChart3 size={20} />
         </button>
-        <button onClick={onOpenOptionsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Options & Shortcuts (${shortcuts['app.openOptions']})`}>
-          <Sliders size={20} />
-        </button>
-        <button onClick={onOpenImportAppsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Import from Obsidian, Joplin & Other Apps">
+        <button onClick={onOpenImportAppsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Import Notes & Archives">
           <FolderInput size={20} />
         </button>
-        <button onClick={onOpenSyncModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Sync & Settings">
+        <button onClick={onOpenSyncModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Sync Settings">
+          <RefreshCw size={20} />
+        </button>
+        <button onClick={onOpenOptionsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Preferences & Shortcuts (${shortcuts['app.openOptions']})`}>
           <Settings size={20} />
         </button>
       </div>
@@ -190,7 +186,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const pinnedCount = notes.filter(n => n.pinned && !n.trash).length;
   const openTodosCount = notes.filter(n => n.isTodo && !n.todoCompleted && !n.trash).length;
 
-  const isExpanded = (path: string) => expandedPaths[path] !== false; // default expanded like Joplin
+  const isExpanded = (path: string) => expandedPaths[path] !== false;
 
   const toggleExpand = (path: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -280,93 +276,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {!isRenaming && (
             <div className="flex items-center gap-1 shrink-0">
-              {node.fullPath === 'Inbox' && confirmingEmpty === 'inbox' ? (
-                <div
-                  className="flex items-center gap-1"
-                  onClick={e => e.stopPropagation()}
+              <div className="hidden group-hover:flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setCreatingUnder(node.fullPath);
+                    setNewFolderName('');
+                    setExpandedPaths(prev => ({ ...prev, [node.fullPath]: true }));
+                  }}
+                  className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-cyan-400"
+                  title="New Sub-notebook"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setConfirmingEmpty(null);
-                      void onEmptyInbox();
-                    }}
-                    className="px-1.5 py-0.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 rounded text-[10px] font-medium"
-                    title="Move all Inbox notes to Trash"
-                  >
-                    Empty
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmingEmpty(null)}
-                    className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
-                    title="Cancel"
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div className="hidden group-hover:flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setCreatingUnder(node.fullPath);
-                        setNewFolderName('');
-                        setExpandedPaths(prev => ({ ...prev, [node.fullPath]: true }));
-                      }}
-                      className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-cyan-400"
-                      title="New Sub-notebook"
-                    >
-                      <FolderPlus size={12} />
-                    </button>
-                    {node.fullPath === 'Inbox' && node.noteCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setConfirmingEmpty('inbox');
-                        }}
-                        className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-amber-400"
-                        title="Empty Inbox (move notes to Trash)"
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
-                    {node.fullPath !== 'Inbox' && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setRenamingPath(node.fullPath);
-                            setRenameValue(node.name);
-                          }}
-                          className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
-                          title="Rename Notebook"
-                        >
-                          <Pencil size={11} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteNotebook(node.fullPath);
-                          }}
-                          className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-red-400"
-                          title="Delete Notebook (moves notes to Inbox)"
-                        >
-                          <Trash2 size={11} />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                  <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 group-hover:hidden">
-                    {node.noteCount}
-                  </span>
-                </>
-              )}
+                  <FolderPlus size={12} />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setRenamingPath(node.fullPath);
+                    setRenameValue(node.name);
+                  }}
+                  className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-white"
+                  title="Rename Notebook"
+                >
+                  <Pencil size={11} />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDeleteNotebook(node.fullPath);
+                  }}
+                  className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-red-400"
+                  title="Delete Notebook (moves notes to All Notes)"
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 group-hover:hidden">
+                {node.noteCount}
+              </span>
             </div>
           )}
         </div>
@@ -411,6 +361,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
   };
 
+  // Live sync status indicator dot derived from active sync / backup state
+  const syncDotClass =
+    isSyncing || driveBackupStatus?.state === 'backing-up'
+      ? 'bg-cyan-400 animate-pulse'
+      : driveBackupStatus?.state === 'error' || syncProgress.phase === 'error'
+      ? 'bg-red-400'
+      : driveBackupStatus?.state === 'pending'
+      ? 'bg-amber-400'
+      : driveBackupStatus?.state === 'up-to-date' ||
+        (syncConfig && syncConfig.target !== 'local' && syncConfig.target !== 'none')
+      ? 'bg-emerald-400'
+      : 'bg-zinc-500';
+
+  const syncDotTitle =
+    isSyncing || driveBackupStatus?.state === 'backing-up'
+      ? 'Syncing...'
+      : driveBackupStatus?.label || (syncConfig?.target ? `Sync target: ${syncConfig.target}` : 'Sync settings');
+
   return (
     <>
       <div
@@ -419,41 +387,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
         aria-hidden="true"
       />
       <div className="fixed inset-y-0 left-0 z-40 md:static md:z-auto w-64 max-w-[85vw] bg-zinc-900 border-r border-zinc-800 flex flex-col h-full text-zinc-300 select-none shrink-0 shadow-2xl md:shadow-none">
-      {/* App Header */}
-      <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
-        <div className="flex items-center gap-2 font-bold text-white">
-          <div className="w-7 h-7 bg-cyan-600 rounded-lg flex items-center justify-center text-white font-mono text-sm shadow-md">N</div>
+      {/* App Header — Exact 44px height matching Note List & Editor Tab Bar */}
+      <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2 font-bold text-white text-sm">
+          <div className="w-6 h-6 bg-cyan-600 rounded-md flex items-center justify-center text-white font-mono text-xs shadow-sm">N</div>
           <span>NoteNotes</span>
         </div>
         <div className="flex items-center gap-1">
           <button onClick={onTriggerSync} disabled={isSyncing} className={`p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white ${isSyncing ? 'animate-spin text-cyan-400' : ''}`} title="Sync Now">
-            <RefreshCw size={16} />
+            <RefreshCw size={15} />
           </button>
           <button onClick={onToggleOpen} className="p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white" title="Collapse Sidebar">
-            <PanelLeftClose size={16} />
+            <PanelLeftClose size={15} />
           </button>
         </div>
       </div>
 
       {/* Quick Actions */}
-      <div className="p-3 border-b border-zinc-800 flex gap-1.5">
+      <div className="p-2.5 border-b border-zinc-800 flex gap-1.5 shrink-0">
         <button
           onClick={() => onCreateNote(false)}
-          className="flex-1 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium py-2 px-2.5 rounded-lg flex items-center justify-center gap-1 shadow-sm transition"
+          className="flex-1 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium py-1.5 px-2.5 rounded-lg flex items-center justify-center gap-1 shadow-sm transition"
           title={`New Note (${shortcuts['note.newNote']})`}
         >
           <Plus size={14} /> Note
         </button>
         <button
           onClick={() => onCreateNote(true)}
-          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium py-2 px-2.5 rounded-lg flex items-center justify-center gap-1 transition"
+          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium py-1.5 px-2.5 rounded-lg flex items-center justify-center gap-1 transition"
           title={`New To-do (${shortcuts['note.newTodo']})`}
         >
           <ListTodo size={14} className="text-cyan-400" /> To-do
         </button>
         <button
           onClick={onOpenCommandPalette}
-          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 p-2 rounded-lg text-xs flex items-center justify-center"
+          className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 p-1.5 rounded-lg text-xs flex items-center justify-center"
           title={`Command Palette (${shortcuts['app.commandPalette']})`}
         >
           <Search size={14} />
@@ -461,9 +429,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Navigation Tree */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-6 text-sm">
-        {/* Views */}
-        <div className="space-y-1">
+      <div className="flex-1 overflow-y-auto p-3 space-y-5 text-sm">
+        {/* Views + Trash directly beneath Vault Statistics */}
+        <div className="space-y-0.5">
           <button
             onClick={() => { setViewFilter('all'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'all' && !selectedNotebook && !selectedTagValue ? 'bg-cyan-600/20 text-cyan-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
@@ -504,15 +472,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
 
           <button
-            onClick={onOpenGraphModal}
-            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800/60 text-zinc-400 transition"
-          >
-            <div className="flex items-center gap-2">
-              <Share2 size={15} /> Knowledge Graph
-            </div>
-          </button>
-
-          <button
             onClick={onOpenStatsModal}
             className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800/60 text-zinc-400 transition"
           >
@@ -520,9 +479,56 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <BarChart3 size={15} /> Vault Statistics
             </div>
           </button>
+
+          {/* Trash moved directly beneath Vault Statistics */}
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => { setViewFilter('trash'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
+              className={`flex-1 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'trash' ? 'bg-red-500/20 text-red-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
+            >
+              <div className="flex items-center gap-2">
+                <Trash2 size={15} /> Trash
+              </div>
+              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{trashCount}</span>
+            </button>
+            {trashCount > 0 && (
+              confirmingEmpty === 'trash' ? (
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmingEmpty(null);
+                      void onEmptyTrash();
+                    }}
+                    className="px-2 py-1 bg-red-500/25 hover:bg-red-500/40 border border-red-500/40 text-red-300 rounded-lg text-[10px] font-semibold transition"
+                    title="Permanently delete all trashed notes"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingEmpty(null)}
+                    className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                    title="Cancel"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingEmpty('trash')}
+                  className="px-2 py-1 bg-zinc-800/80 hover:bg-red-500/20 hover:text-red-300 text-zinc-400 rounded-lg text-[10px] font-medium transition shrink-0"
+                  title="Empty Trash (permanently delete all trashed notes)"
+                >
+                  Empty
+                </button>
+              )
+            )}
+          </div>
         </div>
 
-        {/* Nested Notebooks Tree (Joplin-style) */}
+        {/* Nested Notebooks Tree */}
         <div>
           <div className="flex items-center justify-between px-2.5 mb-2">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Notebooks</span>
@@ -592,17 +598,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Footer / Trash */}
-      <div className="p-3 border-t border-zinc-800 space-y-2">
+      {/* Compact 3-Button Horizontal Footer Bar + Live Sync Progress */}
+      <div className="p-2.5 border-t border-zinc-800 space-y-2 shrink-0">
         {(syncProgress.active || syncProgress.phase === 'done' || syncProgress.phase === 'error') && (
-          <div className="bg-zinc-950/80 border border-zinc-800 rounded-lg p-2 space-y-1.5">
-            <div className="flex items-center justify-between text-[10px]">
-              <span className="truncate text-zinc-300 pr-2">{syncProgress.message}</span>
-              <span className="font-mono font-bold text-cyan-400 shrink-0">{syncProgress.percentage}%</span>
+          <div className="bg-zinc-950/90 border border-zinc-800 rounded-lg p-2 space-y-1.5">
+            <div className="flex items-center justify-between gap-1.5 text-[10px]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                {syncProgress.active && (
+                  <RefreshCw size={10} className="animate-spin text-cyan-400 shrink-0" />
+                )}
+                <span className="truncate font-semibold text-zinc-200">
+                  {syncProgress.stage || syncProgress.message}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="font-mono font-bold text-cyan-400">{syncProgress.percentage}%</span>
+                {!syncProgress.active && onDismissSyncProgress && (
+                  <button
+                    type="button"
+                    onClick={onDismissSyncProgress}
+                    className="p-0.5 hover:bg-zinc-800 rounded text-zinc-500 hover:text-zinc-200"
+                    title="Dismiss status"
+                  >
+                    <X size={10} />
+                  </button>
+                )}
+              </div>
             </div>
             <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
               <div
-                className={`h-full transition-all duration-200 rounded-full ${
+                className={`h-full transition-all duration-150 rounded-full ${
                   syncProgress.phase === 'error'
                     ? 'bg-red-500'
                     : syncProgress.phase === 'done'
@@ -612,92 +637,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 style={{ width: `${Math.max(0, Math.min(100, syncProgress.percentage))}%` }}
               />
             </div>
+            <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400">
+              <span className="truncate">{syncProgress.message}</span>
+              {syncProgress.total > 0 && (
+                <span className="font-mono shrink-0">
+                  {syncProgress.current}/{syncProgress.total}
+                </span>
+              )}
+            </div>
           </div>
         )}
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <button
-            onClick={() => { setViewFilter('trash'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
-            className={`flex-1 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'trash' ? 'bg-red-500/20 text-red-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
+            type="button"
+            onClick={onOpenImportAppsModal}
+            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 transition"
+            title="Import Notes, Archives & Vaults"
           >
-            <div className="flex items-center gap-2">
-              <Trash2 size={15} /> Trash
-            </div>
-            <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{trashCount}</span>
+            <FolderInput size={14} className="text-cyan-400 shrink-0" />
+            <span>Import</span>
           </button>
-          {trashCount > 0 && (
-            confirmingEmpty === 'trash' ? (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmingEmpty(null);
-                    void onEmptyTrash();
-                  }}
-                  className="px-2 py-1 bg-red-500/25 hover:bg-red-500/40 border border-red-500/40 text-red-300 rounded-lg text-[10px] font-semibold transition"
-                  title="Permanently delete all trashed notes"
-                >
-                  Confirm
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmingEmpty(null)}
-                  className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
-                  title="Cancel"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmingEmpty('trash')}
-                className="px-2 py-1.5 bg-zinc-800/80 hover:bg-red-500/20 hover:text-red-300 text-zinc-400 rounded-lg text-[11px] font-medium transition shrink-0"
-                title="Empty Trash (permanently delete all trashed notes)"
-              >
-                Empty
-              </button>
-            )
-          )}
+
+          <button
+            type="button"
+            onClick={onOpenSyncModal}
+            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 transition"
+            title={syncDotTitle}
+          >
+            <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
+            <span>Sync</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenOptionsModal}
+            className="p-1.5 px-2 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-300 hover:text-white transition shrink-0"
+            title={`Preferences, Hotkeys & Snippets (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
+            aria-label="Open NoteNotes Preferences"
+          >
+            <Settings size={14} />
+          </button>
         </div>
-
-        <button
-          onClick={onOpenImportAppsModal}
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800 text-zinc-300 transition"
-        >
-          <FolderInput size={15} className="text-cyan-400" /> Import Apps & Vaults
-        </button>
-
-        <label className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800 text-zinc-400 cursor-pointer transition">
-          <Upload size={15} /> Import .md Files
-          <input
-            type="file"
-            multiple
-            accept=".md,.txt"
-            onChange={e => {
-              if (e.target.files?.length) onImportMarkdownFiles(e.target.files);
-              e.target.value = '';
-            }}
-            className="hidden"
-          />
-        </label>
-
-        <button
-          onClick={onOpenOptionsModal}
-          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800 text-zinc-400 transition"
-        >
-          <span className="flex items-center gap-2"><Sliders size={15} /> Options & Shortcuts</span>
-          <span className="text-[10px] text-zinc-500 font-mono">{shortcuts['app.openOptions']}</span>
-        </button>
-
-        <button
-          onClick={onOpenSyncModal}
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium hover:bg-zinc-800 text-zinc-400 transition"
-        >
-          <Settings size={15} /> Sync & Settings
-        </button>
       </div>
     </div>
     </>
   );
 };
+

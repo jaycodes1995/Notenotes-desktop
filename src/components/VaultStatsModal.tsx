@@ -5,15 +5,12 @@ import {
   FileText,
   Folder,
   Hash,
-  Link2,
-  AlertTriangle,
   CheckSquare,
   Clock,
   Copy,
   Check,
   Plus,
   Search,
-  ArrowUpRight,
   CopyCheck,
 } from 'lucide-react';
 import { Note, SyncConfig } from '../types/note';
@@ -34,7 +31,7 @@ interface VaultStatsModalProps {
   onMergeDuplicateNotes: (keepId: string, trashIds: string[], mergedUpdates: Partial<Note>) => Promise<void>;
 }
 
-type StatsTab = 'overview' | 'links' | 'structure' | 'notes' | 'duplicates';
+type StatsTab = 'overview' | 'structure' | 'notes' | 'duplicates';
 
 interface NoteMetrics {
   note: Note;
@@ -44,8 +41,6 @@ interface NoteMetrics {
   headings: number;
   tasksTotal: number;
   tasksDone: number;
-  outgoingLinks: string[];
-  incomingCount: number;
   codeBlocks: number;
   externalUrls: number;
   bytes: number;
@@ -101,32 +96,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
     const trashedNotes = notes.filter(n => n.trash);
     const pinnedNotes = activeNotes.filter(n => n.pinned);
 
-    const titleToNote = new Map<string, Note>();
-    for (const n of activeNotes) {
-      titleToNote.set(n.title.trim().toLowerCase(), n);
-    }
-
-    const incomingCounter = new Map<string, number>();
-    const rawOutgoing = new Map<string, string[]>();
-
-    for (const n of activeNotes) {
-      const links: string[] = [];
-      const seen = new Set<string>();
-      const matches = n.content.matchAll(/\[\[([^\]]+)\]\]/g);
-      for (const m of matches) {
-        const target = m[1].split('|')[0].trim();
-        if (target && !seen.has(target.toLowerCase())) {
-          seen.add(target.toLowerCase());
-          links.push(target);
-          const resolved = titleToNote.get(target.toLowerCase());
-          if (resolved && resolved.id !== n.id) {
-            incomingCounter.set(resolved.id, (incomingCounter.get(resolved.id) || 0) + 1);
-          }
-        }
-      }
-      rawOutgoing.set(n.id, links);
-    }
-
     let totalWords = 0;
     let totalChars = 0;
     let totalCharsNoSpaces = 0;
@@ -142,8 +111,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
     let totalExternalUrls = 0;
     let totalImages = 0;
     let totalBlockquotes = 0;
-    let totalWikiLinks = 0;
-    let resolvedLinksCount = 0;
 
     const STOP_WORDS = new Set([
       'the', 'and', 'for', 'that', 'with', 'this', 'from', 'your', 'have', 'are',
@@ -155,8 +122,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
       'https', 'http', 'www', 'com',
     ]);
     const wordFreq = new Map<string, number>();
-
-    const unresolvedMap = new Map<string, { target: string; sources: Note[] }>();
     const perNoteMetrics: NoteMetrics[] = [];
 
     for (const n of activeNotes) {
@@ -186,20 +151,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
       const externalUrls = (text.match(/https?:\/\/[^\s)>\]]+/g) || []).length;
       const images = (text.match(/!\[[^\]]*\]\([^)]+\)/g) || []).length;
       const blockquotes = (text.match(/^\s*>\s+/gm) || []).length;
-      const outgoingLinks = rawOutgoing.get(n.id) || [];
-      const incomingCount = incomingCounter.get(n.id) || 0;
-
-      for (const target of outgoingLinks) {
-        totalWikiLinks++;
-        const key = target.toLowerCase();
-        if (titleToNote.has(key)) {
-          resolvedLinksCount++;
-        } else {
-          const existing = unresolvedMap.get(key) || { target, sources: [] };
-          existing.sources.push(n);
-          unresolvedMap.set(key, existing);
-        }
-      }
 
       totalWords += words;
       totalChars += chars;
@@ -224,24 +175,11 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
         headings,
         tasksTotal: pendingTasks + doneTasks,
         tasksDone: doneTasks,
-        outgoingLinks,
-        incomingCount,
         codeBlocks,
         externalUrls,
         bytes,
       });
     }
-
-    const orphanNotes = perNoteMetrics.filter(
-      m => m.incomingCount === 0 && m.outgoingLinks.length === 0
-    );
-    const deadEndNotes = perNoteMetrics.filter(
-      m => m.incomingCount > 0 && m.outgoingLinks.length === 0
-    );
-    const hubNotes = [...perNoteMetrics]
-      .filter(m => m.incomingCount + m.outgoingLinks.length > 0)
-      .sort((a, b) => b.incomingCount + b.outgoingLinks.length - (a.incomingCount + a.outgoingLinks.length))
-      .slice(0, 8);
 
     const notebookStats = notebooks.map(nb => {
       const direct = perNoteMetrics.filter(m => m.note.notebook === nb);
@@ -337,12 +275,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
       totalExternalUrls,
       totalImages,
       totalBlockquotes,
-      totalWikiLinks,
-      resolvedLinksCount,
-      unresolvedLinks: Array.from(unresolvedMap.values()),
-      orphanNotes,
-      deadEndNotes,
-      hubNotes,
       notebookStats,
       tagStats,
       largestNotes,
@@ -367,10 +299,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
       `- **Lines / Sentences / Paragraphs**: ${analytics.totalLines.toLocaleString()} / ${analytics.totalSentences.toLocaleString()} / ${analytics.totalParagraphs.toLocaleString()}`,
       `- **Markdown Size**: ${formatBytes(analytics.totalBytes)}`,
       `- **Reading / Speaking Time**: ~${analytics.readTimeMinutes} min read / ~${analytics.speakTimeMinutes} min speak`,
-      ``,
-      `## Knowledge Graph & Links`,
-      `- **Total WikiLinks**: ${analytics.totalWikiLinks} (${analytics.resolvedLinksCount} resolved, ${analytics.unresolvedLinks.length} unresolved)`,
-      `- **Orphan Notes (0 links)**: ${analytics.orphanNotes.length}`,
       ``,
       `## Tasks & Markdown Elements`,
       `- **Tasks**: ${analytics.completedTasks}/${analytics.totalTasks} completed (${analytics.taskCompletionPct}%)`,
@@ -400,7 +328,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
   const handleCreateOverviewNote = async () => {
     const created = await onCreateSummaryNote(
       'Vault Statistics Overview',
-      'Inbox',
+      '',
       buildMarkdownReport()
     );
     onSelectNote(created.id);
@@ -454,7 +382,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
             <button
               onClick={handleCreateOverviewNote}
               className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap shrink-0"
-              title="Save an overview note into Inbox"
+              title="Save an overview note into All Notes"
             >
               <Plus size={13} /> Save Overview Note
             </button>
@@ -473,7 +401,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
           <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
             {([
               { id: 'overview', label: 'Overview' },
-              { id: 'links', label: `Links & Orphans (${analytics.orphanNotes.length + analytics.unresolvedLinks.length})` },
               { id: 'structure', label: `Notebooks & Tags (${analytics.notebookCount + analytics.tagCount})` },
               { id: 'notes', label: 'Largest & Recent' },
               { id: 'duplicates', label: 'Scan for Duplicates' },
@@ -508,8 +435,8 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-6 space-y-6 text-xs text-zinc-300">
           {activeTab === 'overview' && (
             <>
-              {/* 4-column Key Metrics Strip */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {/* 3-column Key Metrics Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
                   <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
                     <FileText size={13} className="text-cyan-400" /> Active Notes
@@ -541,16 +468,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                   </div>
                   <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
                     ~{analytics.readTimeMinutes}m read · {analytics.avgWords} words/note
-                  </div>
-                </div>
-
-                <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
-                  <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                    <Link2 size={13} className="text-cyan-400" /> Graph Connections
-                  </div>
-                  <div className="text-2xl font-bold text-white mt-1 tabular-nums">{analytics.totalWikiLinks}</div>
-                  <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
-                    {analytics.resolvedLinksCount} linked · {analytics.orphanNotes.length} orphans
                   </div>
                 </div>
               </div>
@@ -746,120 +663,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
             </>
           )}
 
-          {activeTab === 'links' && (
-            <div className="space-y-6">
-              {/* Top Connected Hub Notes */}
-              <div className="space-y-2">
-                <div className="font-semibold text-white flex items-center justify-between">
-                  <span>Most Connected Hub Notes</span>
-                  <span className="text-[11px] text-zinc-500 font-normal">Incoming + Outgoing WikiLinks</span>
-                </div>
-                {analytics.hubNotes.length === 0 ? (
-                  <div className="text-zinc-500 italic py-4 border border-zinc-800 rounded-lg text-center">
-                    No WikiLinks found yet. Connect notes using [[Note Title]].
-                  </div>
-                ) : (
-                  <div className="border border-zinc-800 rounded-lg divide-y divide-zinc-800/80 bg-zinc-950/60">
-                    {analytics.hubNotes
-                      .filter(h => !q || h.note.title.toLowerCase().includes(q))
-                      .map(h => (
-                        <button
-                          key={h.note.id}
-                          onClick={() => {
-                            onSelectNote(h.note.id);
-                            onClose();
-                          }}
-                          className="w-full flex items-center justify-between px-3.5 py-2.5 hover:bg-zinc-800/60 transition text-left"
-                        >
-                          <div className="min-w-0 pr-3">
-                            <div className="font-medium text-white truncate flex items-center gap-1.5">
-                              {h.note.title}
-                              <ArrowUpRight size={12} className="text-zinc-500" />
-                            </div>
-                            <div className="text-[11px] text-zinc-500">{h.note.notebook}</div>
-                          </div>
-                          <div className="flex items-center gap-4 text-[11px] font-mono tabular-nums shrink-0">
-                            <span className="text-emerald-400">{h.incomingCount} in</span>
-                            <span className="text-cyan-400">{h.outgoingLinks.length} out</span>
-                          </div>
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Unresolved WikiLinks */}
-              <div className="space-y-2">
-                <div className="font-semibold text-white flex items-center gap-1.5">
-                  <AlertTriangle size={14} className="text-amber-400" />
-                  Unresolved Links ({analytics.unresolvedLinks.length})
-                </div>
-                {analytics.unresolvedLinks.length === 0 ? (
-                  <div className="text-zinc-500 py-4 border border-zinc-800 rounded-lg text-center">
-                    All WikiLinks point to existing notes.
-                  </div>
-                ) : (
-                  <div className="border border-zinc-800 rounded-lg divide-y divide-zinc-800/80 bg-zinc-950/60">
-                    {analytics.unresolvedLinks
-                      .filter(u => !q || u.target.toLowerCase().includes(q))
-                      .map((u, idx) => (
-                        <div key={idx} className="flex items-center justify-between px-3.5 py-2.5 gap-3">
-                          <div className="min-w-0">
-                            <div className="font-mono text-amber-400 truncate">[[{u.target}]]</div>
-                            <div className="text-[11px] text-zinc-500 truncate">
-                              Referenced in: {u.sources.map(s => s.title).join(', ')}
-                            </div>
-                          </div>
-                          <button
-                            onClick={async () => {
-                              const created = await onCreateSummaryNote(u.target, 'Inbox', `# ${u.target}\n\n`);
-                              onSelectNote(created.id);
-                              onClose();
-                            }}
-                            className="px-2.5 py-1 bg-zinc-800 hover:bg-cyan-600 text-zinc-200 hover:text-white rounded text-[11px] font-medium transition shrink-0"
-                          >
-                            Create Note
-                          </button>
-                        </div>
-                      ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Orphan Notes */}
-              <div className="space-y-2">
-                <div className="font-semibold text-white">
-                  Orphan Notes — 0 Incoming & 0 Outgoing Links ({analytics.orphanNotes.length})
-                </div>
-                {analytics.orphanNotes.length === 0 ? (
-                  <div className="text-zinc-500 py-4 border border-zinc-800 rounded-lg text-center">
-                    No orphan notes — every note is connected to your graph.
-                  </div>
-                ) : (
-                  <div className="border border-zinc-800 rounded-lg divide-y divide-zinc-800/80 bg-zinc-950/60 max-h-56 overflow-y-auto">
-                    {analytics.orphanNotes
-                      .filter(m => !q || m.note.title.toLowerCase().includes(q))
-                      .map(m => (
-                        <button
-                          key={m.note.id}
-                          onClick={() => {
-                            onSelectNote(m.note.id);
-                            onClose();
-                          }}
-                          className="w-full flex items-center justify-between px-3.5 py-2 hover:bg-zinc-800/60 transition text-left"
-                        >
-                          <span className="text-zinc-200 truncate">{m.note.title}</span>
-                          <span className="text-[11px] text-zinc-500 font-mono tabular-nums shrink-0">
-                            {m.note.notebook} · {m.words}w
-                          </span>
-                        </button>
-                      ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
           {activeTab === 'structure' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {/* Notebooks Table */}
@@ -946,7 +749,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                       >
                         <div className="min-w-0 pr-3">
                           <div className="text-white font-medium truncate">{m.note.title}</div>
-                          <div className="text-[11px] text-zinc-500 truncate">{m.note.notebook}</div>
+                          <div className="text-[11px] text-zinc-500 truncate">{m.note.notebook || 'All Notes'}</div>
                         </div>
                         <div className="text-right font-mono tabular-nums shrink-0">
                           <div className="text-cyan-400">{m.words.toLocaleString()}w</div>
@@ -975,7 +778,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                         <div className="min-w-0 pr-3">
                           <div className="text-white font-medium truncate">{m.note.title}</div>
                           <div className="text-[11px] text-zinc-500 truncate">
-                            {m.note.notebook} · rev {m.note.rev}
+                            {m.note.notebook || 'All Notes'} · rev {m.note.rev}
                           </div>
                         </div>
                         <span className="text-[11px] text-zinc-400 font-mono tabular-nums shrink-0">

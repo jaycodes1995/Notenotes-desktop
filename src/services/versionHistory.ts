@@ -183,7 +183,7 @@ async function syncVersionToFirestore(note: Note, version: NoteVersion): Promise
         id: noteDocId,
         title: (note.title || 'Untitled Note').slice(0, 256),
         content: (note.content || '').slice(0, 1048576),
-        notebook: (note.notebook || 'Inbox').slice(0, 128),
+        notebook: (note.notebook || '').slice(0, 128),
         tags: (note.tags || []).slice(0, 50),
         pinned: Boolean(note.pinned),
         trash: Boolean(note.trash),

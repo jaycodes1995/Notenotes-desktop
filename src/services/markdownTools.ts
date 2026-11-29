@@ -104,11 +104,77 @@ function insertBlock(view: EditorView, blockText: string, cursorOffsetFromStart?
   view.focus();
 }
 
+function toggleListType(view: EditorView, kind: 'bullet' | 'ordered' | 'checkbox') {
+  const { from, to } = view.state.selection.main;
+  const startLine = view.state.doc.lineAt(from).number;
+  const endLine = view.state.doc.lineAt(to).number;
+
+  const changes: { from: number; to: number; insert: string }[] = [];
+  let orderNum = 1;
+  let cursorDelta = 0;
+
+  for (let lineNum = startLine; lineNum <= endLine; lineNum++) {
+    const line = view.state.doc.line(lineNum);
+    const text = line.text;
+    const taskMatch = text.match(/^(\s*)([-*+]\s+\[[ xX]\]\s+)(.*)$/);
+    const bulletMatch = !taskMatch ? text.match(/^(\s*)([-*+]\s+)(.*)$/) : null;
+    const orderedMatch = !taskMatch && !bulletMatch ? text.match(/^(\s*)(\d+[.)]\s+)(.*)$/) : null;
+    const indentOnly = text.match(/^(\s*)/)?.[1] ?? '';
+
+    const currentPrefixLen = taskMatch
+      ? taskMatch[1].length + taskMatch[2].length
+      : bulletMatch
+      ? bulletMatch[1].length + bulletMatch[2].length
+      : orderedMatch
+      ? orderedMatch[1].length + orderedMatch[2].length
+      : indentOnly.length;
+
+    let replacement = '';
+    if (kind === 'bullet') {
+      if (bulletMatch) {
+        replacement = bulletMatch[1];
+      } else {
+        replacement = `${indentOnly}- `;
+      }
+    } else if (kind === 'ordered') {
+      if (orderedMatch) {
+        replacement = orderedMatch[1];
+      } else {
+        replacement = `${indentOnly}${orderNum}. `;
+        orderNum++;
+      }
+    } else {
+      if (taskMatch) {
+        replacement = taskMatch[1];
+      } else {
+        replacement = `${indentOnly}- [ ] `;
+      }
+    }
+
+    changes.push({
+      from: line.from,
+      to: line.from + currentPrefixLen,
+      insert: replacement,
+    });
+
+    if (lineNum === endLine) {
+      cursorDelta = replacement.length - currentPrefixLen;
+    }
+  }
+
+  const nextPos = Math.max(0, Math.min(view.state.doc.length + cursorDelta, to + cursorDelta));
+  view.dispatch({
+    changes,
+    ...(from === to ? { selection: { anchor: nextPos } } : {}),
+  });
+  view.focus();
+}
+
 export function buildMarkdownTable(rows = 3, cols = 3): string {
   const header = `| ${Array.from({ length: cols }, (_, i) => `Header ${i + 1}`).join(' | ')} |`;
-  const divider = `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`;
-  const bodyRows = Array.from({ length: Math.max(1, rows - 1) }, (_, r) =>
-    `| ${Array.from({ length: cols }, (_, c) => `Cell ${r + 1}.${c + 1}`).join(' | ')} |`
+  const divider = `| ${Array.from({ length: cols }, () => ':---').join(' | ')} |`;
+  const bodyRows = Array.from({ length: Math.max(1, rows - 1) }, () =>
+    `| ${Array.from({ length: cols }, () => '').join(' | ')} |`
   );
   return `${header}\n${divider}\n${bodyRows.join('\n')}\n`;
 }
@@ -155,13 +221,13 @@ export function applyRichMarkdownCommand(
       toggleLinePrefix(view, '### ');
       break;
     case 'bulletList':
-      toggleLinePrefix(view, '- ');
+      toggleListType(view, 'bullet');
       break;
     case 'orderedList':
-      toggleLinePrefix(view, '1. ');
+      toggleListType(view, 'ordered');
       break;
     case 'checkbox':
-      toggleLinePrefix(view, '- [ ] ');
+      toggleListType(view, 'checkbox');
       break;
     case 'blockquote':
       toggleLinePrefix(view, '> ');

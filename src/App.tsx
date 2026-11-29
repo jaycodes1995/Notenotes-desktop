@@ -6,7 +6,6 @@ import { EditorArea } from './components/EditorArea';
 import { Inspector } from './components/Inspector';
 import { CommandPalette } from './components/CommandPalette';
 import { TaskAggregatorModal } from './components/TaskAggregatorModal';
-import { KnowledgeGraphModal } from './components/KnowledgeGraphModal';
 import { SyncSettingsModal } from './components/SyncSettingsModal';
 import { VaultStatsModal } from './components/VaultStatsModal';
 import { JoplinOptionsModal } from './components/JoplinOptionsModal';
@@ -21,6 +20,26 @@ export default function App() {
   const vault = useNotesVault();
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
+  const [jumpToHeadingRequest, setJumpToHeadingRequest] = useState<{
+    text: string;
+    lineIndex: number;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const activeTheme = vault.editorPrefs.theme || 'dark';
+    document.documentElement.setAttribute('data-theme', activeTheme);
+  }, [vault.editorPrefs.theme]);
+
+  useEffect(() => {
+    let styleEl = document.getElementById('notenotes-custom-css') as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'notenotes-custom-css';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = vault.editorPrefs.customCss || '';
+  }, [vault.editorPrefs.customCss]);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,7 +63,7 @@ export default function App() {
     const active = vault.activeNote;
     const map: Partial<Record<ShortcutActionId, () => void>> = {
       'app.commandPalette': () => vault.setIsCommandPaletteOpen(p => !p), 'app.globalTasks': () => vault.setIsTaskModalOpen(p => !p),
-      'app.knowledgeGraph': () => vault.setIsGraphModalOpen(p => !p), 'app.vaultStats': () => vault.setIsStatsModalOpen(p => !p),
+      'app.vaultStats': () => vault.setIsStatsModalOpen(p => !p),
       'app.syncNow': () => vault.triggerSync(), 'app.toggleSidebar': () => vault.setIsSidebarOpen(p => !p),
       'app.toggleNoteList': () => vault.setIsNoteListOpen(p => !p), 'app.toggleInspector': () => vault.setIsInspectorOpen(p => !p),
       'app.cycleLayout': () => vault.cycleEditorMode(), 'app.openOptions': () => vault.setIsOptionsModalOpen(p => !p),
@@ -88,13 +107,15 @@ export default function App() {
         viewFilter={vault.viewFilter} setViewFilter={vault.setViewFilter}
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onCreateNotebook={vault.createNotebook} onRenameNotebook={vault.renameNotebook} onDeleteNotebook={vault.deleteNotebook}
-        onEmptyInbox={vault.emptyInbox} onEmptyTrash={vault.emptyTrash}
+        onEmptyTrash={vault.emptyTrash}
         onImportMarkdownFiles={vault.importMarkdownFiles}
         onOpenSyncModal={() => vault.setIsSyncModalOpen(true)} onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
-        onOpenGraphModal={() => vault.setIsGraphModalOpen(true)} onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
+        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
         onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
         onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)} onTriggerSync={vault.triggerSync}
-        isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} shortcuts={vault.shortcuts} notes={vault.notes}
+        isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} onDismissSyncProgress={vault.dismissSyncProgress}
+        driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
+        shortcuts={vault.shortcuts} notes={vault.notes}
       />
       <EditorArea
         notes={vault.notes} filteredNotes={vault.filteredNotes} notebooks={vault.notebooks}
@@ -103,7 +124,7 @@ export default function App() {
         openTabs={vault.openTabs} setOpenTabs={vault.setOpenTabs}
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onUpdateNote={vault.updateNote} onDeleteNote={vault.deleteNote} onRestoreNote={vault.restoreNote}
-        onEmptyInbox={vault.emptyInbox} onEmptyTrash={vault.emptyTrash}
+        onEmptyTrash={vault.emptyTrash}
         onTogglePin={vault.togglePin} onToggleTodoType={vault.toggleTodoType} onToggleTodoCompleted={vault.toggleTodoCompleted}
         onToggleLock={vault.toggleLockNote} onDuplicateNote={vault.duplicateNote}
         onExportMarkdown={vault.exportSingleNoteMarkdown} onExportHtml={vault.exportSingleNoteHtml}
@@ -118,6 +139,7 @@ export default function App() {
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty}
         driveBackupStatus={vault.driveBackupStatus}
         editorMode={vault.editorMode} setEditorMode={vault.setEditorMode}
+        jumpToHeadingRequest={jumpToHeadingRequest}
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs} shortcuts={vault.shortcuts}
         hotstrings={vault.hotstrings} customHotstrings={vault.customHotstrings} onTriggerActionById={runActionById}
@@ -126,6 +148,7 @@ export default function App() {
         isOpen={vault.isInspectorOpen} onToggleOpen={() => vault.setIsInspectorOpen(false)}
         activeNote={vault.activeNote} outgoingWikilinks={vault.outgoingWikilinks}
         incomingBacklinks={vault.incomingBacklinks} onSelectNoteByTitle={handleSelectNoteByTitle}
+        onJumpToHeading={(text, lineIndex) => setJumpToHeadingRequest({ text, lineIndex, nonce: Date.now() })}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
       />
       <CommandPalette
@@ -134,12 +157,11 @@ export default function App() {
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onDuplicateActiveNote={() => vault.activeNote && vault.duplicateNote(vault.activeNote.id)}
         onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)}
-        onOpenTaskModal={() => vault.setIsTaskModalOpen(true)} onOpenGraphModal={() => vault.setIsGraphModalOpen(true)}
+        onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)} onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)}
         onOpenSyncModal={() => vault.setIsSyncModalOpen(true)}
       />
       <TaskAggregatorModal isOpen={vault.isTaskModalOpen} onClose={() => vault.setIsTaskModalOpen(false)} tasks={vault.allTasks} onToggleTask={vault.toggleTaskInNote} />
-      <KnowledgeGraphModal isOpen={vault.isGraphModalOpen} onClose={() => vault.setIsGraphModalOpen(false)} notes={vault.notes} onSelectNote={openNoteTab} />
       <VaultStatsModal
         isOpen={vault.isStatsModalOpen} onClose={() => vault.setIsStatsModalOpen(false)}
         notes={vault.notes} notebooks={vault.notebooks} tags={vault.tags} syncConfig={vault.syncConfig}
@@ -162,7 +184,7 @@ export default function App() {
         onTriggerSync={vault.triggerSync} onBackupToGoogleDrive={vault.backupToGoogleDrive} driveBackupStatus={vault.driveBackupStatus}
         onScanGoogleDrive={vault.scanAndImportGoogleDrive} onImportCloudDirectory={vault.importCloudDriveDirectory}
         onImportSpecificDriveFiles={vault.importSpecificGoogleDriveFiles} notebooks={vault.notebooks}
-        isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} notes={vault.notes} onImportNotes={vault.importNotesBatch} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
+        isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} onUpdateSyncProgress={vault.setSyncProgress} notes={vault.notes} onImportNotes={vault.importNotesBatch} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
         onCreateDatedSnapshot={vault.createDatedDriveSnapshot}

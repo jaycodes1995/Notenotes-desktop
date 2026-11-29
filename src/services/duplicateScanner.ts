@@ -30,7 +30,7 @@ export function normalizeDuplicateTitle(title: string): string {
 }
 
 export function normalizeNotebookPathKey(notebook?: string): string {
-  return (notebook || 'Inbox')
+  return (notebook || '')
     .replace(/\\/g, '/')
     .split('/')
     .map(s => s.trim())

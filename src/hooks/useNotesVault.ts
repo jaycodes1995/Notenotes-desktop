@@ -24,6 +24,7 @@ import {
 import { parseMarkdownToNote } from '../services/sync/markdownParser';
 import {
   importNotesFromOtherApps,
+  ImportAppsOptions,
   ImportSourceApp,
   MultiAppImportResult,
 } from '../services/import/multiAppImporter';
@@ -90,7 +91,7 @@ const INITIAL_NOTES: Note[] = [
   {
     id: 'welcome',
     title: 'Welcome to NoteNotes Desktop',
-    content: `# Welcome to NoteNotes Desktop 🚀\n\nNoteNotes is an ultra-fast, local-first Markdown knowledge base designed for Windows and web.\n\n## Key Features\n- **3-Pane Workspace**: Folders, tags, open tabs, live preview, and backlinks inspector.\n- **WikiLinks**: Connect notes instantly using \[[Getting Started]] or \[[Markdown Guide]].\n- **Global Tasks**: Track todo items across all notes with Ctrl+T.\n- **Knowledge Graph**: Visualize your vault connections with Ctrl+G.\n- **Multi-Cloud & E2EE**: Sync securely with local folders, Google Drive, OneDrive, Dropbox, WebDAV, and S3 with zero-knowledge encryption.\n\n- [x] Explore the sidebar notebooks\n- [ ] Try creating a new note with Ctrl+N\n- [ ] Open the Command Palette with Ctrl+K`,
+    content: `# Welcome to NoteNotes Desktop 🚀\n\nNoteNotes is an ultra-fast, local-first Markdown knowledge base designed for Windows and web.\n\n## Key Features\n- **3-Pane Workspace**: Folders, tags, open tabs, live preview, and backlinks inspector.\n- **WikiLinks**: Connect notes instantly using \[[Getting Started]] or \[[Markdown Guide]].\n- **Global Tasks**: Track todo items across all notes with Ctrl+T.\n- **Multi-Cloud & E2EE**: Sync securely with local folders, Google Drive, OneDrive, Dropbox, WebDAV, and S3 with zero-knowledge encryption.\n\n- [x] Explore the sidebar notebooks\n- [ ] Try creating a new note with Ctrl+N\n- [ ] Open the Command Palette with Ctrl+K`,
     notebook: 'Getting Started',
     tags: ['welcome', 'docs'],
     pinned: true,
@@ -159,6 +160,13 @@ function writeQuickCache(snapshot: QuickCacheSnapshot): void {
   }
 }
 
+function migrateInboxNotebookPath(nb?: string): string {
+  const trimmed = (nb || '').trim();
+  if (!trimmed || trimmed === 'Inbox') return '';
+  if (trimmed.startsWith('Inbox/')) return trimmed.slice('Inbox/'.length);
+  return trimmed;
+}
+
 export function useNotesVault() {
   const initialCache = useMemo(() => readQuickCache(), []);
   const isMobileInitial = typeof window !== 'undefined' && window.innerWidth < 768;
@@ -167,7 +175,9 @@ export function useNotesVault() {
   const dbRef = useRef<IDBPDatabase<NoteNotesDB> | null>(null);
 
   const [notes, setNotes] = useState<Note[]>(() =>
-    initialCache?.notes && initialCache.notes.length > 0 ? initialCache.notes : INITIAL_NOTES
+    initialCache?.notes && initialCache.notes.length > 0
+      ? initialCache.notes.map(n => ({ ...n, notebook: migrateInboxNotebookPath(n.notebook) }))
+      : INITIAL_NOTES
   );
   const notesRef = useRef<Note[]>(notes);
   notesRef.current = notes;
@@ -193,15 +203,12 @@ export function useNotesVault() {
   const [isHistoryDrawerOpen, setIsHistoryDrawerOpen] = useState<boolean>(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
   const [isTaskModalOpen, setIsTaskModalOpen] = useState<boolean>(false);
-  const [isGraphModalOpen, setIsGraphModalOpen] = useState<boolean>(false);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState<boolean>(false);
   const [isStatsModalOpen, setIsStatsModalOpen] = useState<boolean>(false);
   const [isOptionsModalOpen, setIsOptionsModalOpen] = useState<boolean>(false);
   const [isNotePropertiesOpen, setIsNotePropertiesOpen] = useState<boolean>(false);
   const [isImportAppsModalOpen, setIsImportAppsModalOpen] = useState<boolean>(false);
-  const [editorMode, setEditorMode] = useState<'edit' | 'preview' | 'split'>(() =>
-    isMobileInitial ? 'edit' : 'split'
-  );
+  const [editorMode, setEditorMode] = useState<'edit' | 'preview'>('edit');
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const isSyncingRef = useRef<boolean>(isSyncing);
@@ -253,6 +260,10 @@ export function useNotesVault() {
       toastTimerRef.current = null;
     }
     setToastMessage(null);
+  }, []);
+
+  const dismissSyncProgress = useCallback(() => {
+    setSyncProgress(IDLE_SYNC_PROGRESS);
   }, []);
 
   // Per-note version baseline, dirty flags, and 5-minute idle timers
@@ -321,19 +332,39 @@ export function useNotesVault() {
 
       // Load notes (only notes store — note_versions stays lazy for instant startup)
       const tx = database.transaction('notes', 'readonly');
-      const allNotes = await tx.store.getAll();
-      if (allNotes.length === 0) {
+      const rawNotes = await tx.store.getAll();
+      let loadedAllNotes: Note[];
+      if (rawNotes.length === 0) {
         const writeTx = database.transaction('notes', 'readwrite');
         for (const note of INITIAL_NOTES) {
           await writeTx.store.put(note);
           versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
         }
+        await writeTx.done;
+        loadedAllNotes = INITIAL_NOTES;
         setNotes(INITIAL_NOTES);
       } else {
-        for (const note of allNotes) {
+        const notesToMigrate: Note[] = [];
+        loadedAllNotes = rawNotes.map(note => {
+          const nextNotebook = migrateInboxNotebookPath(note.notebook);
+          if (nextNotebook !== note.notebook) {
+            const migrated = { ...note, notebook: nextNotebook };
+            notesToMigrate.push(migrated);
+            return migrated;
+          }
+          return note;
+        });
+        if (notesToMigrate.length > 0) {
+          const migrateTx = database.transaction('notes', 'readwrite');
+          for (const migrated of notesToMigrate) {
+            await migrateTx.store.put(migrated);
+          }
+          await migrateTx.done;
+        }
+        for (const note of loadedAllNotes) {
           versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
         }
-        setNotes(allNotes);
+        setNotes(loadedAllNotes);
       }
 
       // Load config
@@ -342,10 +373,16 @@ export function useNotesVault() {
         setSyncConfig(cfg);
       }
 
-      // Load custom notebooks
+      // Load custom notebooks (migrate/strip legacy 'Inbox' entry)
       const savedNbs = await database.get('config', 'customNotebooks');
       if (Array.isArray(savedNbs) && savedNbs.every((x): x is string => typeof x === 'string')) {
-        setCustomNotebooks(savedNbs);
+        const cleanedNbs = Array.from(
+          new Set(savedNbs.map(migrateInboxNotebookPath).filter(Boolean))
+        ).sort();
+        if (cleanedNbs.length !== savedNbs.length || cleanedNbs.some((nb, i) => nb !== savedNbs[i])) {
+          await database.put('config', cleanedNbs, 'customNotebooks');
+        }
+        setCustomNotebooks(cleanedNbs);
       }
 
       // Load editor preferences
@@ -354,10 +391,37 @@ export function useNotesVault() {
         setEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...savedPrefs });
       }
 
-      // Load customizable keyboard shortcuts
+      // Load customizable keyboard shortcuts (migrate untouched legacy defaults to Joplin bindings)
       const savedShortcuts = await database.get('config', 'shortcuts');
       if (savedShortcuts && !Array.isArray(savedShortcuts) && 'md.bold' in savedShortcuts) {
-        setShortcuts({ ...getDefaultShortcutMap(), ...(savedShortcuts as ShortcutMap) });
+        const merged = { ...getDefaultShortcutMap(), ...(savedShortcuts as ShortcutMap) };
+        let migrated = false;
+        if (merged['app.commandPalette'] === 'Ctrl+K' && merged['md.link'] === 'Alt+K') {
+          merged['app.commandPalette'] = 'Ctrl+Shift+P';
+          merged['md.link'] = 'Ctrl+K';
+          migrated = true;
+        }
+        if (merged['md.inlineCode'] === 'Ctrl+E' && merged['md.codeBlock'] === 'Ctrl+Shift+C') {
+          merged['md.inlineCode'] = 'Ctrl+Shift+C';
+          merged['md.codeBlock'] = 'Ctrl+Alt+C';
+          migrated = true;
+        }
+        if (merged['md.bulletList'] === 'Ctrl+Shift+8') {
+          merged['md.bulletList'] = 'Ctrl+Shift+L';
+          migrated = true;
+        }
+        if (merged['md.orderedList'] === 'Ctrl+Shift+7') {
+          merged['md.orderedList'] = 'Ctrl+Shift+O';
+          migrated = true;
+        }
+        if (merged['md.checkbox'] === 'Ctrl+Shift+9') {
+          merged['md.checkbox'] = 'Ctrl+Shift+X';
+          migrated = true;
+        }
+        if (migrated) {
+          await database.put('config', merged, 'shortcuts');
+        }
+        setShortcuts(merged);
       }
 
       // Load customizable hotstrings
@@ -380,8 +444,7 @@ export function useNotesVault() {
       scheduleLazyFirestoreInit();
 
       // Lazily backfill missing contentHash metadata after startup render so 1,000+ note boots stay <400ms
-      const loadedNotes = allNotes.length > 0 ? allNotes : INITIAL_NOTES;
-      const missingHashes = loadedNotes.filter(n => typeof n.contentHash !== 'string');
+      const missingHashes = loadedAllNotes.filter(n => typeof n.contentHash !== 'string');
       if (missingHashes.length > 0) {
         setTimeout(() => {
           void (async () => {
@@ -551,6 +614,7 @@ export function useNotesVault() {
         runAutoClean?: boolean;
         showToastOnClean?: boolean;
         skipAutoSwitchTab?: boolean;
+        onProgress?: (current: number, total: number, message: string) => void;
       }
     ): Promise<{
       importedCount: number;
@@ -591,26 +655,45 @@ export function useNotesVault() {
         };
       }
 
-      // Compute normalized SHA-256 content hashes for incoming notes and any unhashed active notes
-      const workingNotes = [...notesRef.current];
-      const hashedExisting = await Promise.all(
-        workingNotes.map(async n => {
-          if (n.trash || isIgnoredDuplicateFolder(n.notebook) || typeof n.contentHash === 'string') {
-            return n;
-          }
-          return { ...n, contentHash: await computeNoteContentHash(n.content) };
-        })
-      );
+      const yieldBatch = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
-      const incomingWithHashes = await Promise.all(
-        importedNotes.map(async n => ({
-          ...n,
-          contentHash:
-            typeof n.contentHash === 'string'
-              ? n.contentHash
-              : await computeNoteContentHash(n.content),
-        }))
-      );
+      // Compute normalized SHA-256 content hashes in yielding batches of 20 so 1,000+ notes never freeze the UI
+      const workingNotes = [...notesRef.current];
+      const hashedExisting: Note[] = [];
+      for (let i = 0; i < workingNotes.length; i += 20) {
+        const chunk = workingNotes.slice(i, i + 20);
+        const hashedChunk = await Promise.all(
+          chunk.map(async n => {
+            if (n.trash || isIgnoredDuplicateFolder(n.notebook) || typeof n.contentHash === 'string') {
+              return n;
+            }
+            return { ...n, contentHash: await computeNoteContentHash(n.content) };
+          })
+        );
+        hashedExisting.push(...hashedChunk);
+        if (i + 20 < workingNotes.length) await yieldBatch();
+      }
+
+      const incomingWithHashes: Note[] = [];
+      for (let i = 0; i < importedNotes.length; i += 20) {
+        const chunk = importedNotes.slice(i, i + 20);
+        const hashedChunk = await Promise.all(
+          chunk.map(async n => ({
+            ...n,
+            contentHash:
+              typeof n.contentHash === 'string'
+                ? n.contentHash
+                : await computeNoteContentHash(n.content),
+          }))
+        );
+        incomingWithHashes.push(...hashedChunk);
+        options?.onProgress?.(
+          Math.min(i + chunk.length, importedNotes.length),
+          importedNotes.length,
+          `Verifying SHA-256 hashes (${Math.min(i + chunk.length, importedNotes.length)}/${importedNotes.length})…`
+        );
+        if (i + 20 < importedNotes.length) await yieldBatch();
+      }
 
       const noteStateMap = new Map<string, Note>(hashedExisting.map(n => [n.id, n]));
       const activeHashMap = new Map<string, Note>();
@@ -675,7 +758,16 @@ export function useNotesVault() {
       const skippedItems: ImportSkippedItem[] = [];
       const now = Date.now();
 
-      for (const incoming of incomingWithHashes) {
+      for (let idx = 0; idx < incomingWithHashes.length; idx++) {
+        const incoming = incomingWithHashes[idx];
+        if (idx > 0 && idx % 20 === 0) {
+          options?.onProgress?.(
+            idx,
+            incomingWithHashes.length,
+            `Saving notes (${idx}/${incomingWithHashes.length})…`
+          );
+          await yieldBatch();
+        }
         if (incoming.trash) {
           noteStateMap.set(incoming.id, incoming);
           changedNoteIds.add(incoming.id);
@@ -1174,7 +1266,7 @@ export function useNotesVault() {
   }, [backupNotesToDrive]);
 
   const createNote = useCallback(async (title = 'Untitled Note', notebook?: string, content = '', isTodo = false) => {
-    const targetNotebook = notebook ?? (selectedNotebook || 'Inbox');
+    const targetNotebook = notebook ?? (selectedNotebook || '');
     const now = Date.now();
     const contentHash = await computeNoteContentHash(content);
     const newNote: Note = {
@@ -1304,7 +1396,7 @@ export function useNotesVault() {
       const tx = activeDb.transaction('notes', 'readwrite');
       const updatedMap = new Map<string, Note>();
       for (const n of affected) {
-        const updated = { ...n, notebook: 'Inbox', updatedAt: Date.now(), rev: n.rev + 1 };
+        const updated = { ...n, notebook: '', updatedAt: Date.now(), rev: n.rev + 1 };
         await tx.store.put(updated);
         updatedMap.set(updated.id, updated);
       }
@@ -1505,26 +1597,6 @@ export function useNotesVault() {
     }
   }, [db]);
 
-  const emptyInbox = useCallback(async (): Promise<number> => {
-    const inboxNotes = notesRef.current.filter(
-      n => !n.trash && (n.notebook === 'Inbox' || n.notebook.startsWith('Inbox/'))
-    );
-    if (inboxNotes.length === 0) {
-      showToast('Inbox is already empty', 'info');
-      return 0;
-    }
-
-    for (const n of inboxNotes) {
-      flushEditSnapshotIfDirty(n.id);
-    }
-
-    await trashNotesBatch(inboxNotes.map(n => n.id));
-    showToast(
-      `Moved ${inboxNotes.length} note${inboxNotes.length === 1 ? '' : 's'} from Inbox to Trash`
-    );
-    return inboxNotes.length;
-  }, [flushEditSnapshotIfDirty, trashNotesBatch, showToast]);
-
   const emptyTrash = useCallback(async (): Promise<number> => {
     const trashedNotes = notesRef.current.filter(n => n.trash);
     if (trashedNotes.length === 0) {
@@ -1715,43 +1787,173 @@ export function useNotesVault() {
   }, [db, updateNote]);
 
   const importMarkdownFiles = useCallback(async (fileList: FileList) => {
-    const imported: Note[] = [];
-    const targetNb = selectedNotebook || 'Inbox';
-    for (let i = 0; i < fileList.length; i++) {
-      const file = fileList[i];
-      if (!file.name.toLowerCase().endsWith('.md') && !file.name.toLowerCase().endsWith('.txt')) continue;
-      const text = await file.text();
-      const baseTitle = file.name.replace(/\.(md|txt)$/i, '');
-      imported.push(parseMarkdownToNote(text, baseTitle, targetNb, 'local', file.lastModified));
+    const files = Array.from(fileList);
+    if (files.length === 0) return 0;
+    const targetNb = selectedNotebook || '';
+    setIsSyncing(true);
+    setSyncProgress({
+      active: true,
+      phase: 'importing',
+      stage: `Importing notes (0 / ${files.length})…`,
+      current: 0,
+      total: files.length,
+      percentage: 5,
+      message: `Reading ${files.length} local file(s)…`,
+    });
+
+    try {
+      const imported: Note[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
+          const text = await file.text();
+          const baseTitle = file.name.replace(/\.(md|markdown|txt)$/i, '');
+          imported.push(
+            parseMarkdownToNote(text, baseTitle, targetNb, 'local', file.lastModified, {
+              preserveNotebook: true,
+            })
+          );
+        }
+        if (i % 18 === 0 || i === files.length - 1) {
+          setSyncProgress({
+            active: true,
+            phase: 'importing',
+            stage: `Importing notes (${i + 1} / ${files.length})…`,
+            current: i + 1,
+            total: files.length,
+            percentage: Math.round(((i + 1) / files.length) * 85),
+            message: `Importing (${i + 1}/${files.length}): ${file.name}`,
+          });
+          if (i > 0 && i % 18 === 0) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
+        }
+      }
+
+      if (imported.length === 0) {
+        throw new Error('No .md or .txt files found in selection.');
+      }
+
+      const res = await importNotesBatch(imported, {
+        source: 'local',
+        showToastOnClean: true,
+        onProgress: (cur, tot, message) => {
+          setSyncProgress({
+            active: true,
+            phase: 'importing',
+            stage: 'Saving to vault…',
+            current: cur,
+            total: tot,
+            percentage: Math.min(99, 85 + Math.round((cur / Math.max(1, tot)) * 14)),
+            message,
+          });
+        },
+      });
+      const totalSaved = res.importedCount + res.updatedCount;
+      setSyncProgress({
+        active: false,
+        phase: 'done',
+        stage: 'Import complete',
+        current: imported.length,
+        total: imported.length,
+        percentage: 100,
+        message: `Imported ${res.importedCount} new, ${res.updatedCount} updated note(s) into "${targetNb}".`,
+      });
+      showToast(`Imported ${totalSaved} note${totalSaved === 1 ? '' : 's'} into ${targetNb}`);
+      return totalSaved;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to import local Markdown files.';
+      setSyncProgress({
+        active: false,
+        phase: 'error',
+        stage: 'Import failed',
+        current: 0,
+        total: files.length,
+        percentage: 0,
+        message: msg,
+      });
+      showToast(msg, 'info');
+      return 0;
+    } finally {
+      setIsSyncing(false);
     }
-    if (imported.length > 0) {
-      const res = await importNotesBatch(imported, { source: 'local', showToastOnClean: true });
-      return res.importedCount + res.updatedCount;
-    }
-    return 0;
-  }, [selectedNotebook, importNotesBatch]);
+  }, [selectedNotebook, importNotesBatch, showToast]);
 
   const importFromOtherApps = useCallback(
     async (
       files: FileList | File[],
       sourceApp: ImportSourceApp,
-      rootNotebook?: string
+      rootNotebook?: string,
+      options?: ImportAppsOptions
     ): Promise<MultiAppImportResult> => {
       setIsSyncing(true);
       try {
-        const res = await importNotesFromOtherApps(files, sourceApp, rootNotebook, progress => {
-          setSyncProgress(progress);
-        });
+        const res = await importNotesFromOtherApps(
+          files,
+          sourceApp,
+          rootNotebook,
+          progress => {
+            setSyncProgress(progress);
+          },
+          options
+        );
         if (res.folders.length > 0) {
           await registerFoldersBatch(res.folders);
         }
+        let importedCount = 0;
+        let updatedCount = 0;
+        let skippedCount = res.skippedCount;
         if (res.notes.length > 0) {
-          await importNotesBatch(res.notes, { source: 'app', showToastOnClean: true });
+          const batchCounts = await importNotesBatch(res.notes, {
+            source: 'app',
+            showToastOnClean: true,
+            onProgress: (cur, tot, message) => {
+              setSyncProgress({
+                active: true,
+                phase: 'importing',
+                stage: 'Saving to vault…',
+                current: cur,
+                total: tot,
+                percentage: Math.min(99, 85 + Math.round((cur / Math.max(1, tot)) * 14)),
+                message,
+              });
+            },
+          });
+          importedCount = batchCounts.importedCount;
+          updatedCount = batchCounts.updatedCount;
+          skippedCount += batchCounts.skippedCount;
           setSelectedNotebook(res.folders[0] || null);
           setViewFilter('all');
           setSelectedTag(null);
         }
-        return res;
+        setSyncProgress({
+          active: false,
+          phase: 'done',
+          stage: 'Import complete',
+          current: res.notes.length,
+          total: res.notes.length,
+          percentage: 100,
+          message: `Completed: ${importedCount} new, ${updatedCount} updated across ${res.folders.length} folder(s)${
+            res.imagesImported > 0 ? `, ${res.imagesImported} image(s) synced` : ''
+          }${skippedCount > 0 ? `, ${skippedCount} skipped` : ''}.`,
+        });
+        return {
+          ...res,
+          skippedCount,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to import notes from selected archive or folder.';
+        setSyncProgress({
+          active: false,
+          phase: 'error',
+          stage: 'Import failed',
+          current: 0,
+          total: 0,
+          percentage: 0,
+          message: msg,
+        });
+        throw err;
       } finally {
         setIsSyncing(false);
       }
@@ -1829,7 +2031,7 @@ export function useNotesVault() {
   }, [db]);
 
   const cycleEditorMode = useCallback(() => {
-    setEditorMode(prev => (prev === 'split' ? 'edit' : prev === 'edit' ? 'preview' : 'split'));
+    setEditorMode(prev => (prev === 'edit' ? 'preview' : 'edit'));
   }, []);
 
   const updateSyncConfig = useCallback(async (newConfig: SyncConfig) => {
@@ -1899,7 +2101,7 @@ export function useNotesVault() {
           if (!rf.content || rf.path.endsWith('.enc')) continue;
           const parts = rf.path.split('/');
           const rawTitle = (parts.pop() || rf.path).replace(/\.md$/i, '');
-          const rawNotebook = parts.join('/') || 'Inbox';
+          const rawNotebook = parts.join('/') || '';
           const parsed = parseMarkdownToNote(rf.content, rawTitle, rawNotebook, 'firebase', rf.updatedAt);
           const localMatch = activeNotes.find(
             n =>
@@ -1928,6 +2130,7 @@ export function useNotesVault() {
         setSyncProgress({
           active: true,
           phase: 'uploading',
+          stage: `Syncing notes (${i + 1} / ${total})…`,
           current: i + 1,
           total,
           percentage: pct,
@@ -1950,11 +2153,16 @@ export function useNotesVault() {
           updatedAt: note.updatedAt,
           rev: note.rev.toString(),
         });
+
+        if (i > 0 && i % 15 === 0) {
+          await new Promise<void>(resolve => setTimeout(resolve, 0));
+        }
       }
 
       setSyncProgress({
         active: false,
         phase: 'done',
+        stage: 'Sync complete',
         current: total,
         total,
         percentage: 100,
@@ -1965,6 +2173,7 @@ export function useNotesVault() {
       setSyncProgress({
         active: false,
         phase: 'error',
+        stage: 'Sync failed',
         current: 0,
         total,
         percentage: 0,
@@ -2073,15 +2282,27 @@ export function useNotesVault() {
           setSyncProgress({
             active: true,
             phase: 'importing',
-            current: result.notes.length,
+            stage: 'Saving to vault…',
+            current: 0,
             total: result.notes.length,
-            percentage: 98,
-            message: `Checking SHA-256 hashes & saving ${result.notes.length} note(s)...`,
+            percentage: 95,
+            message: `Checking SHA-256 hashes & saving ${result.notes.length} note(s)…`,
           });
           const counts = await importNotesBatch(result.notes, {
             source: provider === 'gdrive' ? 'gdrive' : 'cloud',
             runAutoClean: editorPrefsRef.current.autoCleanDuplicates,
             showToastOnClean: true,
+            onProgress: (cur, tot, message) => {
+              setSyncProgress({
+                active: true,
+                phase: 'importing',
+                stage: 'Saving to vault…',
+                current: cur,
+                total: tot,
+                percentage: Math.min(99, 95 + Math.round((cur / Math.max(1, tot)) * 4)),
+                message,
+              });
+            },
           });
           importedCount = counts.importedCount;
           updatedCount = counts.updatedCount;
@@ -2113,6 +2334,7 @@ export function useNotesVault() {
         setSyncProgress({
           active: false,
           phase: 'done',
+          stage: 'Import complete',
           current: result.notes.length,
           total: result.notes.length + failedCount,
           percentage: 100,
@@ -2256,7 +2478,7 @@ export function useNotesVault() {
 
   // Notebooks tree list (expands nested paths like Work/Projects -> Work, Work/Projects)
   const notebooks = useMemo(() => {
-    const set = new Set<string>(['Inbox']);
+    const set = new Set<string>();
     const addWithAncestors = (path: string) => {
       const parts = path.split('/').map(s => s.trim()).filter(Boolean);
       let acc = '';
@@ -2461,6 +2683,8 @@ export function useNotesVault() {
     importNotesBatch,
     isSyncing,
     syncProgress,
+    setSyncProgress,
+    dismissSyncProgress,
     notebooks,
     tags,
     filteredNotes,
@@ -2484,8 +2708,6 @@ export function useNotesVault() {
     setIsCommandPaletteOpen,
     isTaskModalOpen,
     setIsTaskModalOpen,
-    isGraphModalOpen,
-    setIsGraphModalOpen,
     isSyncModalOpen,
     setIsSyncModalOpen,
     isStatsModalOpen,
@@ -2517,7 +2739,6 @@ export function useNotesVault() {
     deleteNote,
     restoreNote,
     trashNotesBatch,
-    emptyInbox,
     emptyTrash,
     cleanVaultDuplicates,
     mergeDuplicateNotes,

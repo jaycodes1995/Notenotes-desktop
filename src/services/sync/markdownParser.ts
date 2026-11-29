@@ -24,7 +24,7 @@ export function parseMarkdownToNote(
   options?: ParseMarkdownOptions
 ): Note {
   let title = fallbackTitle;
-  let notebook = fallbackNotebook || 'Inbox';
+  let notebook = fallbackNotebook || '';
   let tags: string[] = [];
   let pinned = false;
   let isTodo = false;

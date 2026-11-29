@@ -9,6 +9,7 @@ interface InspectorProps {
   outgoingWikilinks: string[];
   incomingBacklinks: BacklinkInfo[];
   onSelectNoteByTitle: (title: string) => void;
+  onJumpToHeading: (headingText: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
 }
 
@@ -19,6 +20,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   outgoingWikilinks,
   incomingBacklinks,
   onSelectNoteByTitle,
+  onJumpToHeading,
   onOpenStatsModal,
 }) => {
   // Word count, characters, lines, sentences, paragraphs & reading time
@@ -35,15 +37,26 @@ export const Inspector: React.FC<InspectorProps> = ({
     return { words, chars, charsNoSpaces, lines, paragraphs, sentences, readTime };
   }, [activeNote]);
 
-  // Table of Contents
+  // Table of Contents with lineIndex tracking (skipping fenced code blocks)
   const toc = useMemo(() => {
     const text = activeNote?.content || '';
     const lines = text.split('\n');
-    const headings: { level: number; text: string }[] = [];
-    lines.forEach(line => {
+    const headings: { level: number; text: string; lineIndex: number }[] = [];
+    let inFence = false;
+    lines.forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+        inFence = !inFence;
+        return;
+      }
+      if (inFence) return;
       const match = line.match(/^(#{1,3})\s+(.+)$/);
       if (match) {
-        headings.push({ level: match[1].length, text: match[2] });
+        headings.push({
+          level: match[1].length,
+          text: match[2].replace(/[*_`~]/g, '').trim(),
+          lineIndex: idx,
+        });
       }
     });
     return headings;
@@ -59,8 +72,8 @@ export const Inspector: React.FC<InspectorProps> = ({
         aria-hidden="true"
       />
       <div className="fixed inset-y-0 right-0 z-40 md:static md:z-auto w-72 max-w-[85vw] bg-zinc-900 border-l border-zinc-800 flex flex-col h-full text-zinc-300 text-xs select-none shadow-2xl md:shadow-none">
-        {/* Inspector Header */}
-        <div className="p-3 border-b border-zinc-800 flex items-center justify-between font-semibold text-white">
+        {/* Inspector Header — 44px continuous border */}
+        <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between font-semibold text-white shrink-0">
           <span className="flex items-center gap-1.5"><FileText size={14} className="text-cyan-400" /> Note Inspector</span>
           <button onClick={onToggleOpen} className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white" title="Close Inspector">
             <PanelRightClose size={15} />
@@ -111,7 +124,7 @@ export const Inspector: React.FC<InspectorProps> = ({
           </div>
         </div>
 
-        {/* Table of Contents */}
+        {/* Table of Contents (Clickable Jump) */}
         <div>
           <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1">
             <BookOpen size={13} /> Table of Contents
@@ -119,15 +132,18 @@ export const Inspector: React.FC<InspectorProps> = ({
           {toc.length === 0 ? (
             <div className="text-zinc-500 text-[11px] italic">No headings found</div>
           ) : (
-            <div className="space-y-1 pl-1">
+            <div className="space-y-0.5 pl-0.5">
               {toc.map((h, i) => (
-                <div
-                  key={i}
-                  style={{ paddingLeft: `${(h.level - 1) * 12}px` }}
-                  className="text-zinc-400 hover:text-cyan-400 cursor-pointer truncate py-0.5"
+                <button
+                  key={`${h.lineIndex}_${i}`}
+                  type="button"
+                  onClick={() => onJumpToHeading(h.text, h.lineIndex)}
+                  style={{ paddingLeft: `${6 + (h.level - 1) * 12}px` }}
+                  className="w-full text-left text-zinc-400 hover:text-cyan-400 hover:bg-zinc-800/50 rounded px-1.5 py-1 truncate transition block"
+                  title={`Jump to "${h.text}"`}
                 >
                   • {h.text}
-                </div>
+                </button>
               ))}
             </div>
           )}

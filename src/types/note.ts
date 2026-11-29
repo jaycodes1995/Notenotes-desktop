@@ -29,7 +29,7 @@ export interface Note {
   updatedAt: number;
   createdAt?: number;
   rev: number;
-  // Joplin note options
+  // Note options
   isTodo?: boolean;
   todoCompleted?: boolean;
   todoDue?: number | null;
@@ -45,6 +45,9 @@ export interface Note {
 
 export type NoteSortBy = 'updatedAt' | 'createdAt' | 'title' | 'words';
 export type NoteSortOrder = 'desc' | 'asc';
+export type AppThemePreset = 'dark' | 'oled' | 'light';
+export type EditorFontFamily = 'sans' | 'mono';
+export type EditorWidthMode = 'centered' | 'full';
 
 export interface EditorPreferences {
   fontSize: number;
@@ -57,6 +60,10 @@ export interface EditorPreferences {
   pinnedFirst: boolean;
   autoCleanDuplicates: boolean;
   autoCleanupDuplicateTrash: boolean;
+  theme?: AppThemePreset;
+  editorFont?: EditorFontFamily;
+  editorWidth?: EditorWidthMode;
+  customCss?: string;
 }
 
 export type ShortcutCategory = 'app' | 'note' | 'markdown';
@@ -64,7 +71,6 @@ export type ShortcutCategory = 'app' | 'note' | 'markdown';
 export type ShortcutActionId =
   | 'app.commandPalette'
   | 'app.globalTasks'
-  | 'app.knowledgeGraph'
   | 'app.vaultStats'
   | 'app.syncNow'
   | 'app.toggleSidebar'
@@ -158,6 +164,7 @@ export interface SyncConfig {
 export interface SyncProgress {
   active: boolean;
   phase: 'idle' | 'scanning' | 'downloading' | 'uploading' | 'importing' | 'done' | 'error';
+  stage?: string;
   current: number;
   total: number;
   percentage: number;

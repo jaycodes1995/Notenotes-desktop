@@ -40,7 +40,7 @@ export const firebaseAdapter: SyncTargetAdapter = {
     const parts = file.path.split('/');
     const titleWithExt = parts.pop() || file.path;
     const title = titleWithExt.replace('.md', '').replace('.enc', '');
-    const notebook = parts.join('/') || 'Inbox';
+    const notebook = parts.join('/') || '';
     const id = `${auth.currentUser.uid}_${title.toLowerCase().replace(/[^a-z0-9]/g, '_')}`.slice(0, 128);
     const docPath = `notes/${id}`;
 

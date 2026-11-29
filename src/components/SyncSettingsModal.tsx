@@ -43,10 +43,6 @@ import {
   listAllDriveFolders,
   listDriveFolderContents,
 } from '../services/sync/adapters/googleDriveAdapter';
-import { oneDriveAdapter } from '../services/sync/adapters/oneDriveAdapter';
-import { dropboxAdapter } from '../services/sync/adapters/dropboxAdapter';
-import { webdavAdapter } from '../services/sync/adapters/webdavAdapter';
-import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
 import {
   signInWithGoogle,
   signOutFirebase,
@@ -56,6 +52,7 @@ import {
   getGoogleDriveTokenScope,
   fetchGoogleDriveToken,
 } from '../services/auth/firebaseAuth';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface SyncSettingsModalProps {
   isOpen: boolean;
@@ -86,6 +83,7 @@ interface SyncSettingsModalProps {
   notebooks?: string[];
   isSyncing: boolean;
   syncProgress: SyncProgress;
+  onUpdateSyncProgress?: (progress: SyncProgress) => void;
   notes: Note[];
   onImportNotes: (importedNotes: Note[]) => Promise<{ importedCount: number; updatedCount: number } | void> | void;
   onOpenImportAppsModal?: () => void;
@@ -109,9 +107,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   notebooks = [],
   isSyncing,
   syncProgress,
+  onUpdateSyncProgress,
   notes,
   onImportNotes,
-  onOpenImportAppsModal,
   editorPrefs,
   onUpdateEditorPrefs,
   onCleanDuplicatesNow,
@@ -133,17 +131,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     path: 'My Drive',
   });
   const [folderSearchQuery, setFolderSearchQuery] = useState<string>('');
+  const [allDriveFoldersCache, setAllDriveFoldersCache] = useState<DriveFolderSearchResult[] | null>(null);
   const [folderSearchResults, setFolderSearchResults] = useState<DriveFolderSearchResult[] | null>(null);
   const [searchingAllFolders, setSearchingAllFolders] = useState<boolean>(false);
   const [destinationMode, setDestinationMode] = useState<'preserve' | 'custom'>('preserve');
-  const [customDestNotebook, setCustomDestNotebook] = useState<string>('Inbox');
+  const [customDestNotebook, setCustomDestNotebook] = useState<string>('');
   const [loadingFolders, setLoadingFolders] = useState<boolean>(false);
   const [driveError, setDriveError] = useState<string | null>(null);
-  const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
-  const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
   const [importSummary, setImportSummary] = useState<string | null>(null);
   const [importDetails, setImportDetails] = useState<CloudDirectoryImportSummary | null>(null);
   const [isCleaningDups, setIsCleaningDups] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<'cloud' | 'import' | 'security'>('cloud');
 
   useEffect(() => {
     setConfig(syncConfig);
@@ -165,12 +163,70 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'import') return;
+    const q = folderSearchQuery.trim().toLowerCase();
+    if (!q) {
+      setFolderSearchResults(null);
+      return;
+    }
+
+    if (allDriveFoldersCache !== null) {
+      setFolderSearchResults(
+        allDriveFoldersCache.filter(
+          (f) => f.name.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)
+        )
+      );
+      return;
+    }
+
+    const token = manualTokenInput.trim() || getGoogleDriveAccessToken('full');
+    if (!token) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearchingAllFolders(true);
+      try {
+        const all = await listAllDriveFolders(token, '');
+        if (cancelled) return;
+        setAllDriveFoldersCache(all);
+        const latestQ = folderSearchQuery.trim().toLowerCase();
+        if (latestQ) {
+          setFolderSearchResults(
+            all.filter(
+              (f) => f.name.toLowerCase().includes(latestQ) || f.path.toLowerCase().includes(latestQ)
+            )
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDriveError(err instanceof Error ? err.message : 'Could not search Google Drive folders.');
+        }
+      } finally {
+        if (!cancelled) {
+          setSearchingAllFolders(false);
+        }
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [folderSearchQuery, allDriveFoldersCache, isOpen, activeTab, manualTokenInput, hasFullDriveToken]);
+
   if (!isOpen) return null;
 
+  const isLocalBackupTarget = config.target === 'local';
   const currentFolder = folderStack[folderStack.length - 1];
+  const folderFilterQ = folderSearchQuery.trim().toLowerCase();
+  const visibleDriveFolders = folderFilterQ
+    ? driveFolders.filter((f) => f.name.toLowerCase().includes(folderFilterQ))
+    : driveFolders;
   const availableNotebooks = Array.from(
     new Set([
-      'Inbox',
       ...notebooks,
       ...notes.filter((n) => !n.trash).map((n) => n.notebook).filter(Boolean),
     ])
@@ -184,20 +240,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const handleTestConnection = async () => {
     setTestStatus('testing');
     try {
-      let ok = false;
-      if (config.target === 'gdrive') {
-        ok = await googleDriveAdapter.testConnection(config);
-      } else if (config.target === 'onedrive') {
-        ok = await oneDriveAdapter.testConnection(config);
-      } else if (config.target === 'dropbox') {
-        ok = await dropboxAdapter.testConnection(config);
-      } else if (config.target === 'webdav') {
-        ok = await webdavAdapter.testConnection(config);
-      } else if (config.target === 'firebase') {
-        ok = await firebaseAdapter.testConnection(config);
-      } else {
-        ok = true;
-      }
+      const ok = isLocalBackupTarget ? true : await googleDriveAdapter.testConnection(config);
       setTestStatus(ok ? 'success' : 'failed');
     } catch {
       setTestStatus('failed');
@@ -273,6 +316,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setDriveFolders([]);
     setDriveFiles([]);
     setSelectedDriveFileIds(new Set());
+    setAllDriveFoldersCache(null);
     setFolderSearchResults(null);
     setFolderStack([{ id: 'root', name: 'My Drive' }]);
     setSelectedImportFolder({ id: 'root', name: 'My Drive', path: 'My Drive' });
@@ -289,6 +333,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setDriveError(null);
     setLoadingFolders(true);
     setFolderSearchResults(null);
+    if (targetFolderId === 'root' || forceConsent) {
+      setAllDriveFoldersCache(null);
+    }
     try {
       const token = explicitToken || (await getFullDriveImportToken(forceConsent));
       const contents = await listDriveFolderContents(token, targetFolderId);
@@ -345,20 +392,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     handleJumpBreadcrumb(folderStack.length - 2);
   };
 
-  const handleSearchAllDriveFolders = async () => {
-    setDriveError(null);
-    setSearchingAllFolders(true);
-    try {
-      const token = await getFullDriveImportToken(false);
-      const results = await listAllDriveFolders(token, folderSearchQuery);
-      setFolderSearchResults(results);
-    } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Could not search Google Drive folders.');
-    } finally {
-      setSearchingAllFolders(false);
-    }
-  };
-
   const handleOpenSearchResult = (res: DriveFolderSearchResult) => {
     const isShared = res.path.startsWith('Shared');
     const rootEntry = isShared ? { id: '__shared__', name: 'Shared with me' } : { id: 'root', name: 'My Drive' };
@@ -388,7 +421,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  const handleScanAndImport = async (importEntireDrive = false) => {
+  const handleScanAndImport = async () => {
     setDriveError(null);
     setImportSummary(null);
     setImportDetails(null);
@@ -399,25 +432,15 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
         destinationMode === 'custom' && customDestNotebook.trim()
           ? customDestNotebook.trim()
           : undefined;
-      if (importEntireDrive) {
-        const res = await onImportCloudDirectory('gdrive', 'root', 'My Drive', token, destNotebook);
-        setImportDetails(res);
-        setImportSummary(
-          `Google Drive import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
-            res.removedDuplicatesCount > 0 ? `, ${res.removedDuplicatesCount} duplicate(s) cleaned` : ''
-          }${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}.`
-        );
-      } else {
-        const scanId = selectedImportFolder.id || 'root';
-        const scanName = selectedImportFolder.name || 'My Drive';
-        const res = await onImportCloudDirectory('gdrive', scanId, scanName, token, destNotebook);
-        setImportDetails(res);
-        setImportSummary(
-          `Google Drive "${scanName}" import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
-            res.removedDuplicatesCount > 0 ? `, ${res.removedDuplicatesCount} duplicate(s) cleaned` : ''
-          }${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}.`
-        );
-      }
+      const scanId = selectedImportFolder.id || 'root';
+      const scanName = selectedImportFolder.name || 'My Drive';
+      const res = await onImportCloudDirectory('gdrive', scanId, scanName, token, destNotebook);
+      setImportDetails(res);
+      setImportSummary(
+        `Google Drive "${scanName}" import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
+          res.removedDuplicatesCount > 0 ? `, ${res.removedDuplicatesCount} duplicate(s) cleaned` : ''
+        }${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}.`
+      );
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Failed to scan Google Drive folder.');
     }
@@ -432,15 +455,16 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       const token = await getFullDriveImportToken(false);
       const checkedFiles = driveFiles.filter((f) => selectedDriveFileIds.has(f.id));
       const destNotebook =
-        destinationMode === 'custom' && customDestNotebook.trim()
+        destinationMode === 'custom'
           ? customDestNotebook.trim()
           : currentFolder.id === 'root' || currentFolder.id === '__shared__'
-          ? 'Inbox'
+          ? ''
           : currentFolder.name;
+      const destLabel = destNotebook || 'All Notes';
       const res = await onImportSpecificDriveFiles(checkedFiles, destNotebook, token);
       setImportDetails(res);
       setImportSummary(
-        `Imported ${checkedFiles.length} selected file(s) into "${destNotebook}": ${res.importedCount} new, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
+        `Imported ${checkedFiles.length} selected file(s) into "${destLabel}": ${res.importedCount} new, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
           res.failedCount > 0 ? `, ${res.failedCount} failed` : ''
         }.`
       );
@@ -486,48 +510,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  const handleImportOneDriveFolder = async () => {
-    setDriveError(null);
-    setImportSummary(null);
-    setImportDetails(null);
-    try {
-      onUpdateSyncConfig(config);
-      const res = await onImportCloudDirectory(
-        'onedrive',
-        oneDriveImportPath,
-        oneDriveImportPath || 'OneDrive',
-        config.oneDriveAccessToken
-      );
-      setImportDetails(res);
-      setImportSummary(
-        `OneDrive import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped, ${res.failedCount} failed.`
-      );
-    } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Failed to import folder from OneDrive.');
-    }
-  };
-
-  const handleImportDropboxFolder = async () => {
-    setDriveError(null);
-    setImportSummary(null);
-    setImportDetails(null);
-    try {
-      onUpdateSyncConfig(config);
-      const res = await onImportCloudDirectory(
-        'dropbox',
-        dropboxImportPath,
-        dropboxImportPath || 'Dropbox',
-        config.dropboxAccessToken
-      );
-      setImportDetails(res);
-      setImportSummary(
-        `Dropbox import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped, ${res.failedCount} failed.`
-      );
-    } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Failed to import folder from Dropbox.');
-    }
-  };
-
   const handleCleanDuplicatesNow = async () => {
     setIsCleaningDups(true);
     setDriveError(null);
@@ -557,12 +539,39 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleImportZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    setDriveError(null);
+    setImportSummary(null);
+    setImportDetails(null);
     try {
-      const imported = await importVaultZip(file);
-      await onImportNotes(imported);
+      const imported = await importVaultZip(file, p => onUpdateSyncProgress?.(p));
+      const counts = await onImportNotes(imported);
+      const summary = counts
+        ? `ZIP import complete: ${counts.importedCount} new, ${counts.updatedCount} updated note(s) from "${file.name}".`
+        : `Imported ${imported.length} note(s) from "${file.name}".`;
+      setImportSummary(summary);
+      onUpdateSyncProgress?.({
+        active: false,
+        phase: 'done',
+        stage: 'Import complete',
+        current: imported.length,
+        total: imported.length,
+        percentage: 100,
+        message: summary,
+      });
     } catch (err) {
-      setDriveError('Failed to import ZIP backup.');
+      const msg = err instanceof Error ? err.message : `Failed to import ZIP archive "${file.name}".`;
+      setDriveError(msg);
+      onUpdateSyncProgress?.({
+        active: false,
+        phase: 'error',
+        stage: 'Import failed',
+        current: 0,
+        total: 0,
+        percentage: 0,
+        message: msg,
+      });
       console.error(err);
     }
   };
@@ -580,16 +589,49 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           </button>
         </div>
 
+        {/* 3 Horizontal Modal Tabs */}
+        <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-950/40">
+          <div className="inline-flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setActiveTab('cloud')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                activeTab === 'cloud' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Cloud size={13} /> Cloud & Backup
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('import')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                activeTab === 'import' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <FolderSearch size={13} /> Drive Import
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('security')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
+                activeTab === 'security' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Lock size={13} /> Security & Duplicates
+            </button>
+          </div>
+        </div>
+
         <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs text-zinc-300">
           {/* Sync / Import Percentage Progress Bar */}
           {(syncProgress.active || syncProgress.phase !== 'idle') && (
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-white flex items-center gap-2">
-                  {syncProgress.active && <RefreshCw size={13} className="animate-spin text-cyan-400" />}
-                  {syncProgress.message || 'Syncing...'}
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="font-semibold text-white flex items-center gap-2 min-w-0">
+                  {syncProgress.active && <RefreshCw size={13} className="animate-spin text-cyan-400 shrink-0" />}
+                  <span className="truncate">{syncProgress.stage || syncProgress.message || 'Syncing…'}</span>
                 </span>
-                <span className="font-mono font-bold text-cyan-400">{syncProgress.percentage}%</span>
+                <span className="font-mono font-bold text-cyan-400 shrink-0">{syncProgress.percentage}%</span>
               </div>
               <div className="w-full h-2.5 bg-zinc-800 rounded-full overflow-hidden">
                 <div
@@ -603,22 +645,23 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   style={{ width: `${Math.max(0, Math.min(100, syncProgress.percentage))}%` }}
                 />
               </div>
-              {syncProgress.total > 0 && (
-                <div className="text-[11px] text-zinc-500 flex justify-between">
-                  <span>Phase: {syncProgress.phase}</span>
-                  <span>{syncProgress.current} / {syncProgress.total} files</span>
-                </div>
-              )}
+              <div className="text-[11px] text-zinc-400 flex justify-between gap-2">
+                <span className="truncate">{syncProgress.message}</span>
+                {syncProgress.total > 0 && (
+                  <span className="font-mono shrink-0">{syncProgress.current} / {syncProgress.total}</span>
+                )}
+              </div>
             </div>
           )}
 
-          {/* Target Selector */}
+          {/* Target Selector (Cloud & Backup tab) */}
+          {activeTab === 'cloud' && (
           <div className="space-y-2">
             <label className="font-semibold text-white flex items-center gap-1.5">
               <Cloud size={14} className="text-cyan-400" /> Sync Provider Target
             </label>
             <select
-              value={config.target}
+              value={isLocalBackupTarget ? 'local' : 'gdrive'}
               onChange={e => {
                 setConfig({ ...config, target: e.target.value as SyncTargetType });
                 setTestStatus('idle');
@@ -626,18 +669,41 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }}
               className="w-full bg-zinc-950 border border-zinc-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-cyan-500"
             >
-              <option value="gdrive">Google Drive (.md Backup to NoteNotes_Backup & Manual Import)</option>
-              <option value="firebase">Firebase Cloud Firestore Sync (Live Multi-Device Sync)</option>
-              <option value="local">Local Folder / FS Access Cache</option>
-              <option value="onedrive">OneDrive / Microsoft Graph</option>
-              <option value="dropbox">Dropbox API v2</option>
-              <option value="webdav">WebDAV / Nextcloud / ownCloud</option>
-              <option value="s3">S3-Compatible / Cloudflare R2 / Backblaze B2</option>
+              <option value="gdrive">Google Drive (NoteNotes_Backup)</option>
+              <option value="local">Local Folder Backup</option>
             </select>
           </div>
+          )}
+
+          {/* Local Folder / Archive Backup Card (when Local Folder Backup selected) */}
+          {activeTab === 'cloud' && isLocalBackupTarget && (
+            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-white mb-1 flex items-center gap-1.5">
+                  <HardDrive size={15} className="text-cyan-400" /> Local Folder & ZIP Backup
+                </div>
+                <p className="text-zinc-400">
+                  Export your entire vault as a local `.zip` archive or restore notes from a saved backup.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportZip}
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                >
+                  <Download size={14} /> Export Backup ZIP
+                </button>
+                <label className="bg-zinc-800 hover:bg-zinc-700 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 cursor-pointer transition">
+                  <Upload size={14} /> Restore ZIP
+                  <input type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
+                </label>
+              </div>
+            </div>
+          )}
 
           {/* Firebase / Google Account Auth Card */}
-          {(config.target === 'firebase' || config.target === 'gdrive') && (
+          {activeTab === 'cloud' && !isLocalBackupTarget && (
             <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-white flex items-center gap-1.5">
@@ -645,7 +711,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 </span>
                 {currentUser ? (
                   <div className="flex items-center gap-2">
-                    {config.target === 'gdrive' && !hasDriveToken && (
+                    {!hasDriveToken && (
                       <button
                         onClick={() => handleGoogleSignIn('backup')}
                         className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium transition"
@@ -675,15 +741,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   <span className="flex items-center gap-2">
                     <CheckCircle2 size={15} /> Signed in as <strong>{currentUser.email}</strong>
                   </span>
-                  {config.target === 'gdrive' && (
-                    <span className="text-[11px] text-cyan-300">
-                      {hasFullDriveToken
-                        ? 'Full Drive + Backup Ready'
-                        : hasDriveToken
-                        ? 'Backup Ready (Authorize Full Drive below to browse all folders)'
-                        : 'Token needed'}
-                    </span>
-                  )}
+                  <span className="text-[11px] text-cyan-300">
+                    {hasFullDriveToken
+                      ? 'Full Drive + Backup Ready'
+                      : hasDriveToken
+                      ? 'Backup Ready'
+                      : 'Token needed'}
+                  </span>
                 </div>
               ) : (
                 <p className="text-zinc-400">
@@ -693,8 +757,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             </div>
           )}
 
-          {/* Google Drive Safe Upload-Only Backup + Manual Folder Import */}
-          {config.target === 'gdrive' && (
+          {/* Google Drive Safe Upload-Only Backup */}
+          {activeTab === 'cloud' && !isLocalBackupTarget && (
             <div className="space-y-4">
               {/* Upload-Only Backup Panel */}
               <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
@@ -753,27 +817,45 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   </div>
                 </div>
 
-                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/80">
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/80">
                   <div>
                     <div className="font-medium text-zinc-200">Auto-Backup Edits to Drive</div>
                     <div className="text-zinc-400">
                       Silently back up new and edited .md notes to NoteNotes_Backup 15s after typing stops
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={Boolean(config.autoBackupDriveEdits)}
-                    onChange={e => {
-                      const updated = { ...config, autoBackupDriveEdits: e.target.checked };
+                    onChange={next => {
+                      const updated = { ...config, autoBackupDriveEdits: next };
                       setConfig(updated);
                       onUpdateSyncConfig(updated);
                     }}
-                    className="w-4 h-4 accent-cyan-500 cursor-pointer shrink-0 ml-3"
+                    ariaLabel="Auto-Backup Edits to Drive"
                   />
-                </label>
+                </div>
               </div>
+            </div>
+          )}
 
-              {/* Manual Import Folder Panel (Any My Drive / Shared Folder or Specific .md Files) */}
+          {/* Manual Import Folder Panel (Any My Drive / Shared Folder or Specific .md Files) */}
+          {activeTab === 'import' && (
+            <div className="space-y-4">
+              {!currentUser && (
+                <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-zinc-300 flex items-center gap-2">
+                    <UserCheck size={15} className="text-cyan-400" />
+                    Sign in with Google to browse and import folders from your Drive.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleGoogleSignIn('full')}
+                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-medium transition"
+                  >
+                    Sign in with Google
+                  </button>
+                </div>
+              )}
               <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -781,11 +863,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       <FolderSearch size={15} className="text-cyan-400" /> Import Any Google Drive Folder or .md Files
                     </span>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Browse <strong className="text-zinc-200">My Drive</strong> or <strong className="text-zinc-200">Shared with me</strong>, search any folder by name, or select specific <code className="text-cyan-300">.md</code> files to import.
+                      Browse <strong className="text-zinc-200">My Drive</strong> or <strong className="text-zinc-200">Shared with me</strong>, filter folders as you type, or select specific <code className="text-cyan-300">.md</code> files to import.
                     </p>
                   </div>
                   <div className="flex items-center gap-2">
-                    {!hasFullDriveToken && (
+                    {currentUser && !hasDriveToken && !hasFullDriveToken && (
                       <button
                         type="button"
                         onClick={() => handleGoogleSignIn('full')}
@@ -807,7 +889,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   </div>
                 </div>
 
-                {/* Location Switcher & Global Folder Search */}
+                {/* Location Switcher & Live Folder Filter */}
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
@@ -839,31 +921,30 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   >
                     <Users size={12} /> Shared with me
                   </button>
-                  <div className="flex-1 min-w-[190px] flex items-center gap-1.5">
-                    <div className="relative flex-1">
-                      <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
-                      <input
-                        type="text"
-                        placeholder="Search any folder in Drive..."
-                        value={folderSearchQuery}
-                        onChange={(e) => setFolderSearchQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void handleSearchAllDriveFolders();
-                          }
+                  <div className="relative flex-1 min-w-[190px]">
+                    <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
+                    <input
+                      type="text"
+                      placeholder="Filter Drive folders as you type..."
+                      value={folderSearchQuery}
+                      onChange={(e) => setFolderSearchQuery(e.target.value)}
+                      className="w-full bg-zinc-900 border border-zinc-800 rounded-lg pl-7 pr-7 py-1.5 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    {searchingAllFolders ? (
+                      <RefreshCw size={11} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-cyan-400 animate-spin" />
+                    ) : folderSearchQuery ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFolderSearchQuery('');
+                          setFolderSearchResults(null);
                         }}
-                        className="w-full bg-zinc-900 border border-zinc-800 rounded-lg pl-7 pr-2.5 py-1.5 text-[11px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleSearchAllDriveFolders()}
-                      disabled={searchingAllFolders}
-                      className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition"
-                    >
-                      {searchingAllFolders ? 'Searching...' : 'Find Folders'}
-                    </button>
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
+                        aria-label="Clear folder filter"
+                      >
+                        <X size={11} />
+                      </button>
+                    ) : null}
                   </div>
                 </div>
 
@@ -967,9 +1048,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                 </div>
 
                 {/* Folder & .md File Browser */}
-                {(driveFolders.length > 0 || driveFiles.length > 0) && (
+                {(visibleDriveFolders.length > 0 || driveFiles.length > 0) && (
                   <div className="max-h-56 overflow-y-auto divide-y divide-zinc-800/60 border border-zinc-800 rounded-lg bg-zinc-900/60">
-                    {driveFolders.map((folder) => {
+                    {visibleDriveFolders.map((folder) => {
                       const isSelected = selectedImportFolder.id === folder.id;
                       return (
                         <div
@@ -1083,12 +1164,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     {destinationMode === 'custom' && (
                       <div className="flex items-center gap-1.5">
                         <select
-                          value={availableNotebooks.includes(customDestNotebook) ? customDestNotebook : '__new__'}
+                          value={
+                            customDestNotebook === '' || availableNotebooks.includes(customDestNotebook)
+                              ? customDestNotebook
+                              : '__new__'
+                          }
                           onChange={(e) => {
                             if (e.target.value !== '__new__') setCustomDestNotebook(e.target.value);
                           }}
                           className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-[11px] text-white"
                         >
+                          <option value="">All Notes (Uncategorized)</option>
                           {availableNotebooks.map((nb) => (
                             <option key={nb} value={nb}>
                               {nb}
@@ -1126,16 +1212,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => handleScanAndImport(true)}
-                      disabled={isSyncing}
-                      className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                      title="Scan all My Drive folders and subfolders for .md notes"
-                    >
-                      <FolderSearch size={13} /> Import Entire My Drive
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleScanAndImport(false)}
+                      onClick={handleScanAndImport}
                       disabled={isSyncing}
                       className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
                     >
@@ -1158,109 +1235,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     />
                   </div>
                 </details>
-              </div>
-            </div>
-          )}
-
-          {config.target === 'onedrive' && (
-            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-              <div className="space-y-1.5">
-                <label className="font-medium text-zinc-400">OneDrive Access Token</label>
-                <input
-                  type="password"
-                  placeholder="EwD..."
-                  value={config.oneDriveAccessToken || ''}
-                  onChange={e => setConfig({ ...config, oneDriveAccessToken: e.target.value })}
-                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                />
-              </div>
-              <div className="pt-2 border-t border-zinc-800/80 space-y-2">
-                <div className="font-semibold text-white flex items-center gap-1.5">
-                  <FolderSearch size={14} className="text-cyan-400" /> Import Folder & Nested .md Notes (Joplin-style)
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="Folder path (e.g. NoteNotes or empty for root)"
-                    value={oneDriveImportPath}
-                    onChange={e => setOneDriveImportPath(e.target.value)}
-                    className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                  />
-                  <button
-                    onClick={handleImportOneDriveFolder}
-                    disabled={isSyncing}
-                    className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition shrink-0"
-                  >
-                    <Download size={14} /> Import Folder (.md)
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {config.target === 'dropbox' && (
-            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-              <div className="space-y-1.5">
-                <label className="font-medium text-zinc-400">Dropbox Access Token</label>
-                <input
-                  type="password"
-                  placeholder="sl..."
-                  value={config.dropboxAccessToken || ''}
-                  onChange={e => setConfig({ ...config, dropboxAccessToken: e.target.value })}
-                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                />
-              </div>
-              <div className="pt-2 border-t border-zinc-800/80 space-y-2">
-                <div className="font-semibold text-white flex items-center gap-1.5">
-                  <FolderSearch size={14} className="text-cyan-400" /> Import Folder & Nested .md Notes (Joplin-style)
-                </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    placeholder="Folder path (e.g. /NoteNotes or empty for root)"
-                    value={dropboxImportPath}
-                    onChange={e => setDropboxImportPath(e.target.value)}
-                    className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                  />
-                  <button
-                    onClick={handleImportDropboxFolder}
-                    disabled={isSyncing}
-                    className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition shrink-0"
-                  >
-                    <Download size={14} /> Import Folder (.md)
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {config.target === 'webdav' && (
-            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-              <div className="space-y-1">
-                <label className="font-medium text-zinc-400">WebDAV URL</label>
-                <input
-                  type="text"
-                  placeholder="https://cloud.example.com/remote.php/dav/files/user/NoteNotes"
-                  value={config.webdavUrl || ''}
-                  onChange={e => setConfig({ ...config, webdavUrl: e.target.value })}
-                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  placeholder="Username"
-                  value={config.webdavUser || ''}
-                  onChange={e => setConfig({ ...config, webdavUser: e.target.value })}
-                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                />
-                <input
-                  type="password"
-                  placeholder="Password"
-                  value={config.webdavPass || ''}
-                  onChange={e => setConfig({ ...config, webdavPass: e.target.value })}
-                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                />
               </div>
             </div>
           )}
@@ -1324,7 +1298,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           )}
 
           {/* Test Connection Button & Status */}
-          {config.target !== 'local' && (
+          {activeTab === 'cloud' && !isLocalBackupTarget && (
             <div className="flex items-center gap-3">
               <button
                 onClick={handleTestConnection}
@@ -1348,16 +1322,16 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           )}
 
           {/* E2EE Section */}
+          {activeTab === 'security' && (
           <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-semibold text-white">
                 <Lock size={15} className="text-cyan-400" /> End-to-End Encryption (E2EE)
               </div>
-              <input
-                type="checkbox"
+              <ToggleSwitch
                 checked={config.e2eeEnabled}
-                onChange={e => setConfig({ ...config, e2eeEnabled: e.target.checked })}
-                className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                onChange={next => setConfig({ ...config, e2eeEnabled: next })}
+                ariaLabel="Enable End-to-End Encryption"
               />
             </div>
             <p className="text-zinc-400">
@@ -1376,8 +1350,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               </div>
             )}
           </div>
+          )}
 
           {/* Automatic Duplicate Prevention & Auto-Clean */}
+          {activeTab === 'security' && (
           <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 font-semibold text-white">
@@ -1394,69 +1370,37 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               </button>
             </div>
 
-            <label className="flex items-center justify-between cursor-pointer pt-1">
+            <div className="flex items-center justify-between gap-3 pt-1">
               <div>
                 <div className="font-medium text-zinc-200">Auto-Clean Duplicates</div>
                 <div className="text-zinc-400">
                   Skip identical SHA-256 notes and automatically keep newest copy during imports & cloud sync
                 </div>
               </div>
-              <input
-                type="checkbox"
+              <ToggleSwitch
                 checked={editorPrefs.autoCleanDuplicates}
-                onChange={e => onUpdateEditorPrefs({ ...editorPrefs, autoCleanDuplicates: e.target.checked })}
-                className="w-4 h-4 accent-cyan-500 cursor-pointer shrink-0 ml-3"
+                onChange={next => onUpdateEditorPrefs({ ...editorPrefs, autoCleanDuplicates: next })}
+                ariaLabel="Auto-Clean Duplicates"
               />
-            </label>
+            </div>
 
-            <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/80">
+            <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/80">
               <div>
                 <div className="font-medium text-zinc-200">Auto-Cleanup Duplicate Trash</div>
                 <div className="text-zinc-400">
                   Save snapshot to Version History and permanently delete older duplicate copies instead of keeping in Trash
                 </div>
               </div>
-              <input
-                type="checkbox"
+              <ToggleSwitch
                 checked={editorPrefs.autoCleanupDuplicateTrash}
-                onChange={e =>
-                  onUpdateEditorPrefs({ ...editorPrefs, autoCleanupDuplicateTrash: e.target.checked })
+                onChange={next =>
+                  onUpdateEditorPrefs({ ...editorPrefs, autoCleanupDuplicateTrash: next })
                 }
-                className="w-4 h-4 accent-cyan-500 cursor-pointer shrink-0 ml-3"
+                ariaLabel="Auto-Cleanup Duplicate Trash"
               />
-            </label>
-          </div>
-
-          {/* ZIP Backup / Restore */}
-          <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="font-semibold text-white mb-1">Local Vault Backup & App Importers</div>
-              <p className="text-zinc-400">Export your vault as .zip or import from Obsidian, Joplin (.jex), Notion, Evernote (.enex), Keep & more.</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {onOpenImportAppsModal && (
-                <button
-                  onClick={() => {
-                    onClose();
-                    onOpenImportAppsModal();
-                  }}
-                  className="bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-cyan-300 px-3 py-2 rounded-lg flex items-center gap-1.5 transition"
-                >
-                  <Upload size={14} /> Import Other Apps
-                </button>
-              )}
-              <button
-                onClick={handleExportZip}
-                className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-2 rounded-lg flex items-center gap-1.5 transition"
-              >
-                <Download size={14} /> Export ZIP
-              </button>
-              <label className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer transition">
-                <Upload size={14} /> Import ZIP
-                <input type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
-              </label>
             </div>
           </div>
+          )}
         </div>
 
         <div className="p-4 border-t border-zinc-800 flex items-center justify-between bg-zinc-900/80">

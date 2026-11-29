@@ -1,6 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import CodeMirror from '@uiw/react-codemirror';
-import { markdown } from '@codemirror/lang-markdown';
 import { EditorView } from '@codemirror/view';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -11,7 +9,6 @@ import {
   Clock,
   Edit3,
   Eye,
-  Columns,
   X,
   Plus,
   PanelRightOpen,
@@ -47,16 +44,35 @@ import {
   ShortcutMap,
 } from '../types/note';
 import { RichMarkdownToolbar } from './RichMarkdownToolbar';
-import { applyRichMarkdownCommand, remarkJoplinExtensions, RichMarkdownCommand } from '../services/markdownTools';
-import { matchesShortcut } from '../services/shortcuts';
+import { MarkdownEditor } from './MarkdownEditor';
+import { applyRichMarkdownCommand, remarkJoplinExtensions } from '../services/markdownTools';
 import {
-  buildNoteImageUri,
   extractImageIdFromUri,
   getCachedImageObjectUrl,
-  isSupportedImageFile,
   resolveImageUrl,
-  saveImageBlob,
 } from '../services/storage/imageStore';
+
+function stripMarkdownPreview(raw: string): string {
+  if (!raw) return '';
+  return raw
+    // Remove code fence delimiters while keeping concise inner text
+    .replace(/```[a-zA-Z0-9_-]*\n?/g, '')
+    .replace(/~~~[a-zA-Z0-9_-]*\n?/g, '')
+    // Replace images with alt text or omit
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, (_, alt: string) => (alt && alt !== 'image' ? alt : ''))
+    // Replace Markdown links [label](url) -> label
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    // Replace WikiLinks [[Page|Alias]] -> Alias or Page
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    // Strip line-leading Markdown tokens (headings, blockquotes, checkboxes, lists, horizontal rules)
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+\[[ xX]\]\s*|[-*+]\s+|\d+\.\s+|(?:---|\*\*\*|___)\s*$)/gm, '')
+    // Strip inline formatting markers
+    .replace(/(\*\*|__|~~|==|`)/g, '')
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -164,36 +180,6 @@ const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
   );
 };
 
-const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
-  ['md.bold', 'bold'],
-  ['md.italic', 'italic'],
-  ['md.strikethrough', 'strikethrough'],
-  ['md.highlight', 'highlight'],
-  ['md.inlineCode', 'inlineCode'],
-  ['md.codeBlock', 'codeBlock'],
-  ['md.h1', 'h1'],
-  ['md.h2', 'h2'],
-  ['md.h3', 'h3'],
-  ['md.bulletList', 'bulletList'],
-  ['md.orderedList', 'orderedList'],
-  ['md.checkbox', 'checkbox'],
-  ['md.blockquote', 'blockquote'],
-  ['md.link', 'link'],
-  ['md.wikilink', 'wikilink'],
-  ['md.image', 'image'],
-  ['md.table', 'table'],
-  ['md.hr', 'hr'],
-  ['md.mathInline', 'mathInline'],
-  ['md.mathBlock', 'mathBlock'],
-  ['md.mermaid', 'mermaid'],
-  ['md.callout', 'callout'],
-  ['md.footnote', 'footnote'],
-  ['md.subscript', 'subscript'],
-  ['md.superscript', 'superscript'],
-  ['md.toc', 'toc'],
-  ['md.timestamp', 'timestamp'],
-];
-
 interface EditorAreaProps {
   notes: Note[];
   filteredNotes: Note[];
@@ -210,7 +196,6 @@ interface EditorAreaProps {
   onUpdateNote: (id: string, updates: Partial<Note>) => void;
   onDeleteNote: (id: string, permanent?: boolean) => void;
   onRestoreNote: (id: string) => void;
-  onEmptyInbox: () => Promise<number> | void;
   onEmptyTrash: () => Promise<number> | void;
   onTogglePin: (id: string) => void;
   onToggleTodoType: (id: string) => void;
@@ -235,8 +220,9 @@ interface EditorAreaProps {
   onOpenHistoryDrawer: () => void;
   onFlushVersionSnapshot: (noteId: string) => void;
   driveBackupStatus?: DriveBackupStatus;
-  editorMode: 'edit' | 'preview' | 'split';
-  setEditorMode: (m: 'edit' | 'preview' | 'split') => void;
+  editorMode: 'edit' | 'preview';
+  setEditorMode: (m: 'edit' | 'preview') => void;
+  jumpToHeadingRequest?: { text: string; lineIndex: number; nonce: number } | null;
   isFindReplaceOpen: boolean;
   setIsFindReplaceOpen: React.Dispatch<React.SetStateAction<boolean>>;
   editorPrefs: EditorPreferences;
@@ -263,7 +249,6 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onUpdateNote,
   onDeleteNote,
   onRestoreNote,
-  onEmptyInbox,
   onEmptyTrash,
   onTogglePin,
   onToggleTodoType,
@@ -290,6 +275,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   driveBackupStatus,
   editorMode,
   setEditorMode,
+  jumpToHeadingRequest,
   isFindReplaceOpen,
   setIsFindReplaceOpen,
   editorPrefs,
@@ -304,56 +290,19 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   const [showNoteMenu, setShowNoteMenu] = useState<boolean>(false);
   const [findQuery, setFindQuery] = useState<string>('');
   const [replaceQuery, setReplaceQuery] = useState<string>('');
-  const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'inbox' | 'trash' | null>(null);
-  const [isDraggingImage, setIsDraggingImage] = useState<boolean>(false);
+  const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'trash' | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
-  const shortcutsRef = useRef<ShortcutMap>(shortcuts);
-  shortcutsRef.current = shortcuts;
-  const hotstringsRef = useRef<HotstringMap>(hotstrings);
-  hotstringsRef.current = hotstrings;
-  const customHotstringsRef = useRef<CustomHotstring[]>(customHotstrings);
-  customHotstringsRef.current = customHotstrings;
-  const onTriggerActionRef = useRef(onTriggerActionById);
-  onTriggerActionRef.current = onTriggerActionById;
-  const activeNoteLockedRef = useRef<boolean>(Boolean(activeNote?.locked));
-  activeNoteLockedRef.current = Boolean(activeNote?.locked);
+  const previewContainerRef = useRef<HTMLDivElement | null>(null);
 
-  const insertImageFilesAtPosition = async (
-    view: EditorView | null,
-    files: File[],
-    insertPos?: number
-  ) => {
-    if (!view || activeNoteLockedRef.current || files.length === 0) return;
-
-    const sel = view.state.selection.main;
-    const from = insertPos !== undefined ? insertPos : sel.from;
-    const to = insertPos !== undefined ? insertPos : sel.to;
-
-    const snippets: string[] = [];
-    for (const file of files) {
-      const imageId = await saveImageBlob(file, {
-        fileName: file.name || 'image.png',
-        mimeType: file.type,
-      });
-      const baseAlt = file.name ? file.name.replace(/\.[^.]+$/, '').trim() : '';
-      const alt = baseAlt && baseAlt.toLowerCase() !== 'image' ? baseAlt : 'image';
-      snippets.push(`![${alt}](${buildNoteImageUri(imageId)})`);
+  useEffect(() => {
+    if (!jumpToHeadingRequest || editorMode !== 'preview' || !previewContainerRef.current) return;
+    const targetNorm = jumpToHeadingRequest.text.trim().toLowerCase();
+    const headings = Array.from(previewContainerRef.current.querySelectorAll('h1, h2, h3'));
+    const matched = headings.find(el => (el.textContent || '').trim().toLowerCase() === targetNorm);
+    if (matched) {
+      matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-
-    if (snippets.length === 0) return;
-    const insertText = snippets.join('\n');
-    const safeFrom = Math.max(0, Math.min(from, view.state.doc.length));
-    const safeTo = Math.max(safeFrom, Math.min(to, view.state.doc.length));
-
-    view.dispatch({
-      changes: { from: safeFrom, to: safeTo, insert: insertText },
-      selection: { anchor: safeFrom + insertText.length },
-    });
-    view.focus();
-  };
-
-  const insertImageFilesRef = useRef(insertImageFilesAtPosition);
-  insertImageFilesRef.current = insertImageFilesAtPosition;
+  }, [jumpToHeadingRequest, editorMode]);
 
   const activeWordStats = useMemo(() => {
     const text = activeNote?.content || '';
@@ -375,143 +324,6 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     }
     return { notesCount: active.length, words };
   }, [notes]);
-
-  const cmExtensions = useMemo(() => {
-    const cmdLookup = new Map<ShortcutActionId, RichMarkdownCommand>(MD_SHORTCUT_TO_CMD);
-
-    const exts = [
-      markdown(),
-      EditorView.domEventHandlers({
-        keydown(e, view) {
-          const map = shortcutsRef.current;
-          for (const [actionId, cmd] of MD_SHORTCUT_TO_CMD) {
-            if (matchesShortcut(e, map[actionId])) {
-              e.preventDefault();
-              applyRichMarkdownCommand(view, cmd);
-              return true;
-            }
-          }
-          return false;
-        },
-        paste(e, view) {
-          if (activeNoteLockedRef.current) return false;
-          const clipboard = e.clipboardData;
-          if (!clipboard) return false;
-
-          const pastedImages: File[] = [];
-          if (clipboard.items && clipboard.items.length > 0) {
-            for (const item of Array.from(clipboard.items)) {
-              if (item.kind === 'file' && item.type.startsWith('image/')) {
-                const file = item.getAsFile();
-                if (file) pastedImages.push(file);
-              }
-            }
-          }
-          if (pastedImages.length === 0 && clipboard.files && clipboard.files.length > 0) {
-            for (const file of Array.from(clipboard.files)) {
-              if (isSupportedImageFile(file.name, file.type)) {
-                pastedImages.push(file);
-              }
-            }
-          }
-
-          if (pastedImages.length === 0) return false;
-          e.preventDefault();
-          void insertImageFilesRef.current(view, pastedImages);
-          return true;
-        },
-        dragover(e) {
-          if (activeNoteLockedRef.current) return false;
-          const hasFiles = e.dataTransfer?.types?.includes('Files');
-          if (!hasFiles) return false;
-          e.preventDefault();
-          return true;
-        },
-        drop(e, view) {
-          if (activeNoteLockedRef.current) return false;
-          const droppedFiles = Array.from(e.dataTransfer?.files || []).filter(f =>
-            isSupportedImageFile(f.name, f.type)
-          );
-          if (droppedFiles.length === 0) return false;
-          e.preventDefault();
-          setIsDraggingImage(false);
-          const dropPos = view.posAtCoords({ x: e.clientX, y: e.clientY }) ?? view.state.selection.main.from;
-          void insertImageFilesRef.current(view, droppedFiles, dropPos);
-          return true;
-        },
-      }),
-      EditorView.updateListener.of(update => {
-        if (!update.docChanged) return;
-        const isTyping = update.transactions.some(tr => tr.isUserEvent('input.type'));
-        if (!isTyping) return;
-
-        const sel = update.state.selection.main;
-        if (!sel.empty) return;
-
-        const head = sel.head;
-        const line = update.state.doc.lineAt(head);
-        const before = line.text.slice(0, head - line.from);
-        if (before.length < 2) return;
-
-        // 1. Check built-in command hotstrings (Rich Markdown Tools, Note Options, Workspace)
-        const actionCandidates = (Object.entries(hotstringsRef.current) as [ShortcutActionId, string][])
-          .map(([id, raw]) => ({ id, trigger: (raw || '').trim() }))
-          .filter(item => item.trigger.length >= 2 && before.endsWith(item.trigger))
-          .sort((a, b) => b.trigger.length - a.trigger.length);
-
-        if (actionCandidates.length > 0) {
-          const { id, trigger } = actionCandidates[0];
-          queueMicrotask(() => {
-            const view = editorViewRef.current;
-            if (!view) return;
-            const curHead = view.state.selection.main.head;
-            if (curHead < trigger.length) return;
-            if (view.state.sliceDoc(curHead - trigger.length, curHead) !== trigger) return;
-
-            view.dispatch({
-              changes: { from: curHead - trigger.length, to: curHead, insert: '' },
-              selection: { anchor: curHead - trigger.length },
-            });
-
-            const mdCmd = cmdLookup.get(id);
-            if (mdCmd) {
-              applyRichMarkdownCommand(view, mdCmd);
-            } else {
-              onTriggerActionRef.current(id);
-            }
-          });
-          return;
-        }
-
-        // 2. Check custom text-expansion hotstrings (snippets)
-        const snippetCandidates = customHotstringsRef.current
-          .map(item => ({ ...item, trigger: item.trigger.trim() }))
-          .filter(item => item.trigger.length >= 2 && before.endsWith(item.trigger))
-          .sort((a, b) => b.trigger.length - a.trigger.length);
-
-        if (snippetCandidates.length > 0) {
-          const { trigger, replacement } = snippetCandidates[0];
-          queueMicrotask(() => {
-            const view = editorViewRef.current;
-            if (!view) return;
-            const curHead = view.state.selection.main.head;
-            if (curHead < trigger.length) return;
-            if (view.state.sliceDoc(curHead - trigger.length, curHead) !== trigger) return;
-
-            view.dispatch({
-              changes: { from: curHead - trigger.length, to: curHead, insert: replacement },
-              selection: { anchor: curHead - trigger.length + replacement.length },
-            });
-            view.focus();
-          });
-        }
-      }),
-    ];
-    if (editorPrefs.wordWrap) {
-      exts.push(EditorView.lineWrapping);
-    }
-    return exts;
-  }, [editorPrefs.wordWrap]);
 
   const openNoteTab = (id: string) => {
     setActiveNoteId(id);
@@ -600,7 +412,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             aria-hidden="true"
           />
           <div className="fixed inset-y-0 left-0 z-30 md:static md:z-auto w-80 max-w-[85vw] border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none">
-            <div className="px-3 pt-3 pb-2 border-b border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-1.5 min-w-0">
                 <Folder size={14} className="text-cyan-400 shrink-0" />
                 <span className="text-xs font-semibold text-white truncate" title={listHeaderTitle}>
@@ -645,40 +457,6 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     </button>
                   )
                 )}
-                {selectedNotebook === 'Inbox' && viewFilter !== 'trash' && filteredNotes.length > 0 && (
-                  confirmEmptyTarget === 'inbox' ? (
-                    <div className="flex items-center gap-1 mr-1">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConfirmEmptyTarget(null);
-                          void onEmptyInbox();
-                        }}
-                        className="px-2 py-0.5 bg-amber-500/25 hover:bg-amber-500/40 border border-amber-500/40 text-amber-200 rounded text-[11px] font-medium transition"
-                        title="Move all Inbox notes to Trash"
-                      >
-                        Confirm Empty
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmEmptyTarget(null)}
-                        className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
-                        title="Cancel"
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmEmptyTarget('inbox')}
-                      className="px-2 py-1 mr-1 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 rounded text-[11px] font-medium flex items-center gap-1 transition"
-                      title="Empty Inbox (move all Inbox notes to Trash)"
-                    >
-                      <Trash2 size={11} /> Empty Inbox
-                    </button>
-                  )
-                )}
                 <button
                   onClick={() => onCreateNote(false)}
                   className="p-1 hover:bg-zinc-800 rounded text-cyan-400 hover:text-cyan-300"
@@ -715,7 +493,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               />
             </div>
 
-            {/* Joplin Sort Controls */}
+            {/* Sort Controls */}
             <div className="flex items-center justify-between text-[11px] text-zinc-400 gap-2">
               <div className="flex items-center gap-1 flex-1">
                 <ArrowUpDown size={11} className="text-zinc-500 shrink-0" />
@@ -748,7 +526,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <button
                 onClick={onOpenOptionsModal}
                 className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400"
-                title={`Joplin Options & Shortcuts (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
+                title={`NoteNotes Preferences & Shortcuts (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
               >
                 <Sliders size={12} />
               </button>
@@ -857,11 +635,11 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                       </div>
                     </div>
                     <p className="text-[11px] text-zinc-400 line-clamp-2 mb-2">
-                      {note.content || 'No additional text'}
+                      {stripMarkdownPreview(note.content) || 'No additional text'}
                     </p>
                     <div className="flex items-center justify-between text-[10px] text-zinc-500 gap-2">
                       <span className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]">
-                        {note.notebook}
+                        {note.notebook || 'All Notes'}
                       </span>
                       <span className="flex items-center gap-2 shrink-0 tabular-nums">
                         <span>{note.content.trim() ? note.content.trim().split(/\s+/).length : 0}w</span>
@@ -881,8 +659,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
       {/* Editor & Preview Pane */}
       <div className="flex-1 min-w-0 flex flex-col h-full bg-zinc-950 overflow-hidden">
-        {/* Tabs Bar */}
-        <div className="h-10 bg-zinc-900 border-b border-zinc-800 flex items-center overflow-x-auto px-2 gap-1 shrink-0">
+        {/* Tabs Bar — Exact 44px height with continuous 1px bottom border */}
+        <div className="h-[44px] bg-zinc-900 border-b border-zinc-800 flex items-center overflow-x-auto px-2 gap-1 shrink-0">
           <button
             onClick={onToggleSidebar}
             className="md:hidden p-1.5 rounded-lg shrink-0 text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
@@ -908,6 +686,13 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <div
                 key={tabId}
                 onClick={() => setActiveNoteId(tabId)}
+                onMouseDown={e => {
+                  if (e.button === 1) e.preventDefault();
+                }}
+                onAuxClick={e => {
+                  if (e.button === 1) closeTab(tabId, e);
+                }}
+                title={`${n.title || 'Untitled'} (middle-click to close)`}
                 className={`flex items-center gap-2 px-3 py-1.5 rounded-t-lg text-xs cursor-pointer border-t-2 transition shrink-0 ${
                   isActive
                     ? 'bg-zinc-950 border-cyan-500 text-white font-medium'
@@ -923,6 +708,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <button
                   onClick={e => closeTab(tabId, e)}
                   className="p-0.5 hover:bg-zinc-800 rounded-full text-zinc-500 hover:text-zinc-200"
+                  title="Close tab"
                 >
                   <X size={12} />
                 </button>
@@ -932,7 +718,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           {openTabs.length === 0 && <div className="text-xs text-zinc-500 px-2">No open tabs</div>}
         </div>
 
-        {/* Toolbar & Joplin Metadata Bar */}
+        {/* Toolbar & Note Metadata Bar */}
         {activeNote && (
           <div className="px-3 sm:px-4 py-2.5 bg-zinc-900/40 border-b border-zinc-800 space-y-2 shrink-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1000,38 +786,29 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <div className="flex bg-zinc-900 border border-zinc-700/60 rounded-lg p-0.5 text-xs">
                   <button
                     onClick={() => setEditorMode('edit')}
-                    className={`px-2 py-1 rounded-md flex items-center gap-1 transition ${
+                    className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
                       editorMode === 'edit' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
                     }`}
-                    title="Editor Only"
+                    title={`Live Markdown Edit Mode (${shortcuts['app.cycleLayout'] || 'Ctrl+L'})`}
                   >
                     <Edit3 size={13} /> Edit
                   </button>
                   <button
-                    onClick={() => setEditorMode('split')}
-                    className={`px-2 py-1 rounded-md flex items-center gap-1 transition ${
-                      editorMode === 'split' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
-                    }`}
-                    title={`Split View (${shortcuts['app.cycleLayout'] || 'Ctrl+L'})`}
-                  >
-                    <Columns size={13} /> Split
-                  </button>
-                  <button
                     onClick={() => setEditorMode('preview')}
-                    className={`px-2 py-1 rounded-md flex items-center gap-1 transition ${
+                    className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
                       editorMode === 'preview' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
                     }`}
-                    title="Preview Only"
+                    title={`Preview Read Mode (${shortcuts['app.cycleLayout'] || 'Ctrl+L'})`}
                   >
                     <Eye size={13} /> Preview
                   </button>
                 </div>
 
-                {/* Joplin Note Options Dropdown */}
+                {/* Note Options Dropdown */}
                 <button
                   onClick={() => setShowNoteMenu(prev => !prev)}
                   className="p-1.5 rounded-lg border border-zinc-700/60 bg-zinc-900 text-zinc-400 hover:text-white transition"
-                  title="More Joplin Note Options"
+                  title="More Note Options"
                 >
                   <MoreHorizontal size={15} />
                 </button>
@@ -1151,11 +928,14 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <div className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1">
                 <Folder size={12} className="text-cyan-400" />
                 <select
-                  value={activeNote.notebook}
+                  value={activeNote.notebook || ''}
                   onChange={e => onUpdateNote(activeNote.id, { notebook: e.target.value })}
                   className="bg-transparent text-zinc-300 focus:outline-none cursor-pointer"
                   title="Move note to notebook"
                 >
+                  <option value="" className="bg-zinc-900 text-zinc-400">
+                    All Notes (Uncategorized)
+                  </option>
                   {notebooks.map(nb => (
                     <option key={nb} value={nb} className="bg-zinc-900 text-zinc-200">
                       {nb}
@@ -1224,8 +1004,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           </div>
         )}
 
-        {/* Joplin Rich Markdown Toolbar */}
-        {activeNote && editorPrefs.showRichToolbar && (editorMode === 'edit' || editorMode === 'split') && (
+        {/* Rich Markdown Toolbar */}
+        {activeNote && editorPrefs.showRichToolbar && editorMode === 'edit' && (
           <RichMarkdownToolbar
             shortcuts={shortcuts}
             hotstrings={hotstrings}
@@ -1282,122 +1062,95 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           </div>
         )}
 
-        {/* Editor Content Area */}
-        <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+        {/* Single-Pane Live Editor / Preview Area */}
+        <div className="flex-1 flex flex-col overflow-hidden relative">
           {activeNote ? (
             <>
-              {(editorMode === 'edit' || editorMode === 'split') && (
+              {editorMode === 'edit' ? (
+                <MarkdownEditor
+                  noteId={activeNote.id}
+                  value={activeNote.content}
+                  locked={Boolean(activeNote.locked)}
+                  editorPrefs={editorPrefs}
+                  shortcuts={shortcuts}
+                  hotstrings={hotstrings}
+                  customHotstrings={customHotstrings}
+                  jumpToHeadingRequest={jumpToHeadingRequest}
+                  editorViewRef={editorViewRef}
+                  onChange={val => onUpdateNote(activeNote.id, { content: val })}
+                  onTriggerActionById={onTriggerActionById}
+                />
+              ) : (
                 <div
-                  className={`overflow-y-auto relative transition ${
-                    editorMode === 'split'
-                      ? 'w-full h-1/2 md:h-full md:w-1/2 border-b md:border-b-0 md:border-r border-zinc-800'
-                      : 'w-full h-full'
-                  } ${isDraggingImage ? 'ring-2 ring-inset ring-cyan-500/70 bg-cyan-500/5' : ''}`}
-                  style={{ fontSize: `${editorPrefs.fontSize}px` }}
-                  spellCheck={editorPrefs.spellCheck}
-                  onDragOver={e => {
-                    if (activeNote.locked) return;
-                    if (e.dataTransfer?.types?.includes('Files')) {
-                      e.preventDefault();
-                      if (!isDraggingImage) setIsDraggingImage(true);
-                    }
-                  }}
-                  onDragLeave={e => {
-                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                      setIsDraggingImage(false);
-                    }
-                  }}
-                  onDrop={e => {
-                    setIsDraggingImage(false);
-                    if (e.defaultPrevented || activeNote.locked) return;
-                    const droppedFiles = Array.from(e.dataTransfer?.files || []).filter(f =>
-                      isSupportedImageFile(f.name, f.type)
-                    );
-                    if (droppedFiles.length === 0) return;
-                    e.preventDefault();
-                    const view = editorViewRef.current;
-                    const dropPos =
-                      view?.posAtCoords({ x: e.clientX, y: e.clientY }) ?? view?.state.selection.main.from;
-                    void insertImageFilesAtPosition(view, droppedFiles, dropPos ?? undefined);
-                  }}
+                  ref={previewContainerRef}
+                  className="w-full h-full overflow-y-auto p-4 sm:p-8 bg-zinc-950"
                 >
-                  <CodeMirror
-                    value={activeNote.content}
-                    height="100%"
-                    theme="dark"
-                    editable={!activeNote.locked}
-                    basicSetup={{ lineNumbers: editorPrefs.lineNumbers }}
-                    extensions={cmExtensions}
-                    onCreateEditor={view => {
-                      editorViewRef.current = view;
-                    }}
-                    onChange={val => onUpdateNote(activeNote.id, { content: val })}
-                    className="h-full font-mono"
-                  />
-                </div>
-              )}
-
-              {(editorMode === 'preview' || editorMode === 'split') && (
-                <div
-                  className={`overflow-y-auto p-4 sm:p-6 prose prose-invert max-w-none bg-zinc-950 ${
-                    editorMode === 'split' ? 'w-full h-1/2 md:h-full md:w-1/2' : 'w-full h-full'
-                  }`}
-                >
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
-                    urlTransform={allowLocalImageUrlTransform}
-                    components={{
-                      img: MarkdownImage,
-                      a: ({ href, children, ...props }) => {
-                        if (href?.startsWith('#wikilink:')) {
-                          const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => onSelectNoteByTitle(targetTitle)}
-                              className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300 font-medium"
-                            >
-                              {children}
-                            </button>
-                          );
-                        }
-                        return (
-                          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                            {children}
-                          </a>
-                        );
-                      },
-                      input: ({ node, ...props }) => {
-                        if (props.type === 'checkbox') {
-                          const currentTaskIdx = checkboxRenderIdx++;
-                          return (
-                            <input
-                              type="checkbox"
-                              checked={Boolean(props.checked)}
-                              onChange={() => {
-                                const lines = activeNote.content.split('\n');
-                                let seen = 0;
-                                for (let i = 0; i < lines.length; i++) {
-                                  const t = lines[i].trim();
-                                  if (t.startsWith('- [ ]') || t.startsWith('- [x]')) {
-                                    if (seen === currentTaskIdx) {
-                                      onToggleTask(activeNote.id, i);
-                                      break;
-                                    }
-                                    seen++;
-                                  }
-                                }
-                              }}
-                              className="cursor-pointer accent-cyan-500 mr-2"
-                            />
-                          );
-                        }
-                        return <input {...props} />;
-                      },
-                    }}
+                  <div
+                    className={`${
+                      editorPrefs.theme === 'light' ? 'prose' : 'prose prose-invert'
+                    } ${
+                      editorPrefs.editorFont === 'mono' ? 'font-mono' : 'font-sans'
+                    } ${
+                      editorPrefs.editorWidth === 'full' ? 'max-w-none' : 'max-w-[720px] mx-auto'
+                    }`}
+                    style={{ fontSize: `${editorPrefs.fontSize}px` }}
                   >
-                    {activeNote.content}
-                  </ReactMarkdown>
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
+                      urlTransform={allowLocalImageUrlTransform}
+                      components={{
+                        img: MarkdownImage,
+                        a: ({ href, children, ...props }) => {
+                          if (href?.startsWith('#wikilink:')) {
+                            const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => onSelectNoteByTitle(targetTitle)}
+                                className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300 font-medium"
+                              >
+                                {children}
+                              </button>
+                            );
+                          }
+                          return (
+                            <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                              {children}
+                            </a>
+                          );
+                        },
+                        input: ({ node, ...props }) => {
+                          if (props.type === 'checkbox') {
+                            const currentTaskIdx = checkboxRenderIdx++;
+                            return (
+                              <input
+                                type="checkbox"
+                                checked={Boolean(props.checked)}
+                                onChange={() => {
+                                  const lines = activeNote.content.split('\n');
+                                  let seen = 0;
+                                  for (let i = 0; i < lines.length; i++) {
+                                    const t = lines[i].trim();
+                                    if (t.startsWith('- [ ]') || t.startsWith('- [x]')) {
+                                      if (seen === currentTaskIdx) {
+                                        onToggleTask(activeNote.id, i);
+                                        break;
+                                      }
+                                      seen++;
+                                    }
+                                  }
+                                }}
+                                className="cursor-pointer accent-cyan-500 mr-2"
+                              />
+                            );
+                          }
+                          return <input {...props} />;
+                        },
+                      }}
+                    >
+                      {activeNote.content}
+                    </ReactMarkdown>
+                  </div>
                 </div>
               )}
             </>
@@ -1411,7 +1164,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           )}
         </div>
 
-        {/* Bottom Obsidian/Joplin Word & Vault Status Bar */}
+        {/* Bottom Word & Vault Status Bar */}
         <div className="h-7 px-3 bg-zinc-900/90 border-t border-zinc-800 flex items-center justify-between text-[11px] text-zinc-400 shrink-0 select-none tabular-nums">
           <div className="flex items-center gap-3 truncate">
             {activeNote ? (

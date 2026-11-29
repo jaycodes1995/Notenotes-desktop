@@ -3,7 +3,6 @@ import {
   Search,
   Plus,
   CheckSquare,
-  Share2,
   Settings,
   FileText,
   BarChart3,
@@ -24,7 +23,6 @@ interface CommandPaletteProps {
   onDuplicateActiveNote: () => void;
   onOpenNoteProperties: () => void;
   onOpenTaskModal: () => void;
-  onOpenGraphModal: () => void;
   onOpenStatsModal: () => void;
   onOpenOptionsModal: () => void;
   onOpenSyncModal: () => void;
@@ -40,7 +38,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onDuplicateActiveNote,
   onOpenNoteProperties,
   onOpenTaskModal,
-  onOpenGraphModal,
   onOpenStatsModal,
   onOpenOptionsModal,
   onOpenSyncModal,
@@ -67,9 +64,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { icon: Copy, label: 'Duplicate Active Note', shortcut: shortcuts['note.duplicate'], onClick: onDuplicateActiveNote },
     { icon: Info, label: 'Note Properties & Revision History', shortcut: shortcuts['note.properties'], onClick: onOpenNoteProperties },
     { icon: CheckSquare, label: 'Open Global Tasks Aggregator', shortcut: shortcuts['app.globalTasks'], onClick: onOpenTaskModal },
-    { icon: Share2, label: 'Open Knowledge Graph', shortcut: shortcuts['app.knowledgeGraph'], onClick: onOpenGraphModal },
     { icon: BarChart3, label: 'Open Vault Statistics & Info', shortcut: shortcuts['app.vaultStats'], onClick: onOpenStatsModal },
-    { icon: Sliders, label: 'Joplin Options & Keyboard Shortcuts', shortcut: shortcuts['app.openOptions'], onClick: onOpenOptionsModal },
+    { icon: Sliders, label: 'NoteNotes Preferences, Hotkeys & Snippets', shortcut: shortcuts['app.openOptions'], onClick: onOpenOptionsModal },
     { icon: Settings, label: 'Sync & Cloud Settings', shortcut: '', onClick: onOpenSyncModal },
   ].filter(a => !query.trim() || a.label.toLowerCase().includes(query.toLowerCase()));
 
@@ -126,7 +122,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 <FileText size={15} className="text-cyan-500 shrink-0" />
                 <span className="truncate">{note.title}</span>
               </div>
-              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-500 shrink-0">{note.notebook}</span>
+              {note.notebook && (
+                <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-500 shrink-0">{note.notebook}</span>
+              )}
             </button>
           ))}
         </div>

@@ -1,6 +1,19 @@
 import JSZip from 'jszip';
 import { Note, SyncProgress } from '../../types/note';
 import { parseMarkdownToNote } from '../sync/markdownParser';
+import {
+  buildNoteImageUri,
+  inferImageMimeType,
+  isSupportedImageFile,
+  saveImageBlob,
+  SUPPORTED_IMAGE_EXT_RE,
+} from '../storage/imageStore';
+import {
+  collectReferencedLocalImages,
+  createLocalImageResolver,
+  LocalImageCandidate,
+  rewriteLocalImageLinks,
+} from '../storage/imageLinkRewriter';
 
 export type ImportSourceApp =
   | 'auto'
@@ -21,6 +34,12 @@ export interface MultiAppImportResult {
   folders: string[];
   detectedApp: string;
   warnings: string[];
+  imagesImported: number;
+  skippedCount: number;
+}
+
+export interface ImportAppsOptions {
+  includeTxt?: boolean;
 }
 
 export interface RawImportEntry {
@@ -29,6 +48,43 @@ export interface RawImportEntry {
   lastModified?: number;
   readText: () => Promise<string>;
   readBuffer: () => Promise<ArrayBuffer>;
+}
+
+const YIELD_INTERVAL = 18;
+
+async function yieldToUi(): Promise<void> {
+  await new Promise<void>(resolve => setTimeout(resolve, 0));
+}
+
+function normalizeSlashPath(raw: string): string {
+  return (raw || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+}
+
+function isIgnoredSystemPath(rawPath: string): boolean {
+  const p = normalizeSlashPath(rawPath);
+  if (!p) return true;
+  const segments = p.split('/');
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (
+      lower === '.obsidian' ||
+      lower === '.git' ||
+      lower === '.trash' ||
+      lower === '__macosx' ||
+      lower === '.ds_store' ||
+      lower === 'thumbs.db'
+    ) {
+      return true;
+    }
+  }
+  const fileName = segments[segments.length - 1] || '';
+  if (fileName.startsWith('.')) return true;
+  return false;
+}
+
+function isResourceAssetFolder(folderPath: string): boolean {
+  const segments = normalizeSlashPath(folderPath).split('/').filter(Boolean);
+  return segments.some(seg => seg.toLowerCase() === '_resources');
 }
 
 function hashId(seed: string): string {
@@ -51,7 +107,7 @@ function cleanNotebookPath(raw: string, rootOverride?: string): string {
     const root = rootOverride.trim().replace(/^\/+|\/+$/g, '');
     return joined ? `${root}/${joined}` : root;
   }
-  return joined || 'Inbox';
+  return joined || '';
 }
 
 function stripNotionUuid(segment: string): string {
@@ -355,9 +411,13 @@ function parseJoplinRawRecords(
   return { notes, folders: Array.from(folderSet) };
 }
 
-function parseEvernoteEnex(xmlText: string, rootOverride?: string): Note[] {
+function parseEvernoteEnex(xmlText: string, fileName: string, rootOverride?: string): Note[] {
   const parser = new DOMParser();
   const doc = parser.parseFromString(xmlText, 'application/xml');
+  const parseErr = doc.querySelector('parsererror');
+  if (parseErr) {
+    throw new Error(`Invalid Evernote XML in "${fileName}": ${parseErr.textContent?.slice(0, 140) || 'Malformed XML'}`);
+  }
   const noteNodes = Array.from(doc.querySelectorAll('en-export > note, note'));
   const notebook = cleanNotebookPath('Evernote Import', rootOverride);
 
@@ -506,7 +566,9 @@ function parseRoamJson(jsonText: string, rootOverride?: string): Note[] {
     return children
       .map(block => {
         const indent = '  '.repeat(depth);
-        const text = String(block.string || '').replace(/\{\{\[\[TODO\]\]\}\}/g, '[ ]').replace(/\{\{\[\[DONE\]\]\}\}/g, '[x]');
+        const text = String(block.string || '')
+          .replace(/\{\{\[\[TODO\]\]\}\}/g, '[ ]')
+          .replace(/\{\{\[\[DONE\]\]\}\}/g, '[x]');
         const sub = block.children ? renderBlocks(block.children, depth + 1) : '';
         return sub ? `${indent}- ${text}\n${sub}` : `${indent}- ${text}`;
       })
@@ -532,72 +594,166 @@ function parseRoamJson(jsonText: string, rootOverride?: string): Note[] {
     });
 }
 
-async function expandEntries(files: FileList | File[]): Promise<RawImportEntry[]> {
-  const expanded: RawImportEntry[] = [];
-  const arr = Array.from(files);
+function getFileRelativePath(file: File): string {
+  const extended = file as File & { webkitRelativePath?: string; __relativePath?: string };
+  return normalizeSlashPath(extended.webkitRelativePath || extended.__relativePath || file.name);
+}
 
-  for (const file of arr) {
+async function expandEntries(
+  files: FileList | File[],
+  onProgress?: (p: SyncProgress) => void
+): Promise<{ entries: RawImportEntry[]; explicitDirs: string[]; hasZipArchive: boolean }> {
+  const expanded: RawImportEntry[] = [];
+  const explicitDirs: string[] = [];
+  const arr = Array.from(files);
+  let hasZipArchive = false;
+
+  for (let fileIdx = 0; fileIdx < arr.length; fileIdx++) {
+    const file = arr[fileIdx];
     const lower = file.name.toLowerCase();
-    const relPath = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
+    const relPath = getFileRelativePath(file);
 
     if (lower.endsWith('.zip') || lower.endsWith('.bear2bk')) {
-      const buf = await file.arrayBuffer();
-      const zip = await JSZip.loadAsync(buf);
-      const entries = Object.values(zip.files).filter(f => !f.dir);
-      for (const entry of entries) {
-        const cleanName = entry.name.split('/').pop() || entry.name;
+      hasZipArchive = true;
+      onProgress?.({
+        active: true,
+        phase: 'scanning',
+        stage: 'Unpacking archive…',
+        current: fileIdx + 1,
+        total: arr.length,
+        percentage: 6,
+        message: `Unpacking archive "${file.name}"…`,
+      });
+      await yieldToUi();
+
+      let buf: ArrayBuffer;
+      let zip: JSZip;
+      try {
+        buf = await file.arrayBuffer();
+        zip = await JSZip.loadAsync(buf);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Invalid or corrupt ZIP stream';
+        throw new Error(
+          `Could not unpack "${file.name}": the archive appears corrupt, incomplete, or password-protected (${reason}).`
+        );
+      }
+
+      const zipObjects = Object.values(zip.files);
+      for (let z = 0; z < zipObjects.length; z++) {
+        const entry = zipObjects[z];
+        const cleanZipPath = normalizeSlashPath(entry.name);
+        if (!cleanZipPath || isIgnoredSystemPath(cleanZipPath)) continue;
+
+        if (entry.dir) {
+          if (!isResourceAssetFolder(cleanZipPath)) {
+            explicitDirs.push(cleanZipPath);
+          }
+          continue;
+        }
+
+        const cleanName = cleanZipPath.split('/').pop() || cleanZipPath;
         expanded.push({
-          path: entry.name,
+          path: cleanZipPath,
           name: cleanName,
           lastModified: entry.date?.getTime() || file.lastModified,
           readText: () => entry.async('string'),
           readBuffer: () => entry.async('arraybuffer'),
         });
+
+        if ((z + 1) % YIELD_INTERVAL === 0) {
+          const pct = Math.min(18, 6 + Math.round(((z + 1) / Math.max(1, zipObjects.length)) * 12));
+          onProgress?.({
+            active: true,
+            phase: 'scanning',
+            stage: 'Unpacking archive…',
+            current: z + 1,
+            total: zipObjects.length,
+            percentage: pct,
+            message: `Unpacking archive "${file.name}" (${z + 1}/${zipObjects.length} entries)…`,
+          });
+          await yieldToUi();
+        }
       }
     } else {
-      expanded.push({
-        path: relPath,
-        name: file.name,
-        lastModified: file.lastModified,
-        readText: () => file.text(),
-        readBuffer: () => file.arrayBuffer(),
-      });
+      const normalizedRel = normalizeSlashPath(relPath);
+      if (normalizedRel && !isIgnoredSystemPath(normalizedRel)) {
+        expanded.push({
+          path: normalizedRel,
+          name: file.name,
+          lastModified: file.lastModified,
+          readText: () => file.text(),
+          readBuffer: () => file.arrayBuffer(),
+        });
+      }
+      if ((fileIdx + 1) % YIELD_INTERVAL === 0) {
+        const pct = Math.min(18, 4 + Math.round(((fileIdx + 1) / Math.max(1, arr.length)) * 14));
+        onProgress?.({
+          active: true,
+          phase: 'scanning',
+          stage: 'Scanning folders…',
+          current: fileIdx + 1,
+          total: arr.length,
+          percentage: pct,
+          message: `Scanning local folders (${fileIdx + 1}/${arr.length} files)…`,
+        });
+        await yieldToUi();
+      }
     }
   }
 
-  return expanded;
+  return { entries: expanded, explicitDirs, hasZipArchive };
+}
+
+interface ParsedNoteWithRawDir {
+  note: Note;
+  rawFolder: string;
+}
+
+interface LocalImageEntry extends LocalImageCandidate {
+  entry: RawImportEntry;
+  isInsideResources: boolean;
 }
 
 export async function importNotesFromOtherApps(
   files: FileList | File[],
   sourceApp: ImportSourceApp = 'auto',
   rootNotebook?: string,
-  onProgress?: (p: SyncProgress) => void
+  onProgress?: (p: SyncProgress) => void,
+  options?: ImportAppsOptions
 ): Promise<MultiAppImportResult> {
+  const includeTxt = options?.includeTxt ?? true;
+
   onProgress?.({
     active: true,
     phase: 'scanning',
+    stage: 'Scanning folders…',
     current: 0,
     total: 0,
-    percentage: 10,
-    message: 'Unpacking files & detecting note application format...',
+    percentage: 3,
+    message: 'Scanning folders & detecting export format…',
   });
 
-  const entries = await expandEntries(files);
+  const { entries: filtered, explicitDirs, hasZipArchive } = await expandEntries(files, onProgress);
   const warnings: string[] = [];
-  const notes: Note[] = [];
+  const parsedNotesWithDir: ParsedNoteWithRawDir[] = [];
+  const localImages: LocalImageEntry[] = [];
   const folderSet = new Set<string>();
   const detectedApps = new Set<string>();
+  let skippedCount = 0;
+  let parseFailureCount = 0;
 
-  const filtered = entries.filter(e => {
-    const p = e.path.replace(/\\/g, '/');
-    return (
-      !p.includes('/.obsidian/') &&
-      !p.startsWith('.obsidian/') &&
-      !p.includes('/.git/') &&
-      !p.includes('/.trash/') &&
-      !p.includes('__MACOSX/')
-    );
+  for (const dirPath of explicitDirs) {
+    folderSet.add(cleanNotebookPath(dirPath, rootNotebook));
+  }
+
+  onProgress?.({
+    active: true,
+    phase: 'scanning',
+    stage: hasZipArchive ? 'Unpacking archive…' : 'Scanning folders…',
+    current: 0,
+    total: filtered.length,
+    percentage: 20,
+    message: `Scanned ${filtered.length} file(s). Inspecting notes and images…`,
   });
 
   // Collect Joplin raw files if a Joplin raw export folder/zip was uploaded
@@ -605,187 +761,351 @@ export async function importNotesFromOtherApps(
 
   for (let i = 0; i < filtered.length; i++) {
     const entry = filtered[i];
+    const normalizedPath = normalizeSlashPath(entry.path);
     const lower = entry.name.toLowerCase();
-    const pct = Math.round(15 + ((i + 1) / Math.max(1, filtered.length)) * 80);
+    const rawDir = normalizedPath.includes('/') ? normalizedPath.slice(0, normalizedPath.lastIndexOf('/')) : '';
 
-    onProgress?.({
-      active: true,
-      phase: 'importing',
-      current: i + 1,
-      total: filtered.length,
-      percentage: pct,
-      message: `Processing (${i + 1}/${filtered.length}): ${entry.name}`,
-    });
-
-    // 1. Joplin .jex TAR archive
-    if (lower.endsWith('.jex')) {
-      detectedApps.add('Joplin (.jex)');
-      const buf = await entry.readBuffer();
-      const tarItems = parseTarEntries(buf);
-      const parsed = parseJoplinRawRecords(tarItems, rootNotebook);
-      parsed.folders.forEach(f => folderSet.add(f));
-      notes.push(...parsed.notes);
-      continue;
+    if (i % YIELD_INTERVAL === 0 || i === filtered.length - 1) {
+      const pct = Math.round(20 + ((i + 1) / Math.max(1, filtered.length)) * 35);
+      onProgress?.({
+        active: true,
+        phase: 'importing',
+        stage: `Importing notes (${i + 1} / ${filtered.length})…`,
+        current: i + 1,
+        total: filtered.length,
+        percentage: pct,
+        message: `Importing notes (${i + 1}/${filtered.length}): ${entry.name}`,
+      });
+      if (i > 0 && i % YIELD_INTERVAL === 0) {
+        await yieldToUi();
+      }
     }
 
-    // 2. Evernote .enex XML
-    if (lower.endsWith('.enex')) {
-      detectedApps.add('Evernote (.enex)');
-      const xml = await entry.readText();
-      const parsed = parseEvernoteEnex(xml, rootNotebook);
-      parsed.forEach(n => folderSet.add(n.notebook));
-      notes.push(...parsed);
-      continue;
-    }
+    try {
+      // 0. Image files (.png, .jpg, .jpeg, .gif, .webp, .svg, .bmp, including _resources)
+      if (isSupportedImageFile(entry.name)) {
+        localImages.push({
+          key: normalizedPath,
+          normalizedPath,
+          folderPath: rawDir,
+          name: entry.name,
+          entry,
+          isInsideResources: isResourceAssetFolder(rawDir),
+        });
+        continue;
+      }
 
-    // 3. JSON-based exports (Simplenote, Standard Notes, Google Keep, Roam Research)
-    if (lower.endsWith('.json')) {
-      try {
+      // 1. Joplin .jex TAR archive
+      if (lower.endsWith('.jex')) {
+        detectedApps.add('Joplin (.jex)');
+        const buf = await entry.readBuffer();
+        const tarItems = parseTarEntries(buf);
+        if (tarItems.length === 0) {
+          throw new Error(`No readable records found inside "${entry.name}".`);
+        }
+        const parsed = parseJoplinRawRecords(tarItems, rootNotebook);
+        parsed.folders.forEach(f => folderSet.add(f));
+        parsed.notes.forEach(n => parsedNotesWithDir.push({ note: n, rawFolder: '' }));
+        continue;
+      }
+
+      // 2. Evernote .enex XML
+      if (lower.endsWith('.enex')) {
+        detectedApps.add('Evernote (.enex)');
+        const xml = await entry.readText();
+        const parsed = parseEvernoteEnex(xml, entry.name, rootNotebook);
+        parsed.forEach(n => {
+          folderSet.add(n.notebook);
+          parsedNotesWithDir.push({ note: n, rawFolder: '' });
+        });
+        continue;
+      }
+
+      // 3. JSON-based exports (Simplenote, Standard Notes, Google Keep, Roam Research)
+      if (lower.endsWith('.json')) {
+        let parsedJson: unknown;
         const text = await entry.readText();
-        const parsedJson = JSON.parse(text);
+        try {
+          parsedJson = JSON.parse(text);
+        } catch (jsonErr) {
+          const msg = jsonErr instanceof Error ? jsonErr.message : 'Invalid JSON syntax';
+          warnings.push(`Could not parse JSON "${entry.path}": ${msg}`);
+          parseFailureCount++;
+          continue;
+        }
 
+        const pj = parsedJson as any;
         if (
           sourceApp === 'simplenote' ||
-          (parsedJson && (Array.isArray(parsedJson.activeNotes) || Array.isArray(parsedJson.trashedNotes)))
+          (pj && (Array.isArray(pj.activeNotes) || Array.isArray(pj.trashedNotes)))
         ) {
           detectedApps.add('Simplenote');
           const res = parseSimplenoteJson(text, rootNotebook);
-          res.forEach(n => folderSet.add(n.notebook));
-          notes.push(...res);
+          res.forEach(n => {
+            folderSet.add(n.notebook);
+            parsedNotesWithDir.push({ note: n, rawFolder: rawDir });
+          });
           continue;
         }
 
         if (
           sourceApp === 'standardnotes' ||
-          (parsedJson && Array.isArray(parsedJson.items) && parsedJson.items.some((it: any) => it.content_type))
+          (pj && Array.isArray(pj.items) && pj.items.some((it: any) => it.content_type))
         ) {
           detectedApps.add('Standard Notes');
           const res = parseStandardNotesJson(text, rootNotebook);
-          res.forEach(n => folderSet.add(n.notebook));
-          notes.push(...res);
+          res.forEach(n => {
+            folderSet.add(n.notebook);
+            parsedNotesWithDir.push({ note: n, rawFolder: rawDir });
+          });
           continue;
         }
 
         if (
           sourceApp === 'roam' ||
-          (Array.isArray(parsedJson) && parsedJson.some((p: any) => p && typeof p.title === 'string' && 'children' in p))
+          (Array.isArray(pj) && pj.some((p: any) => p && typeof p.title === 'string' && 'children' in p))
         ) {
           detectedApps.add('Roam Research');
           const res = parseRoamJson(text, rootNotebook);
-          res.forEach(n => folderSet.add(n.notebook));
-          notes.push(...res);
+          res.forEach(n => {
+            folderSet.add(n.notebook);
+            parsedNotesWithDir.push({ note: n, rawFolder: rawDir });
+          });
           continue;
         }
 
-        if (
-          sourceApp === 'keep' ||
-          (parsedJson && ('textContent' in parsedJson || 'listContent' in parsedJson))
-        ) {
+        if (sourceApp === 'keep' || (pj && ('textContent' in pj || 'listContent' in pj))) {
           detectedApps.add('Google Keep');
           const keepNote = parseGoogleKeepJson(text, entry.name, rootNotebook);
           if (keepNote) {
             folderSet.add(keepNote.notebook);
-            notes.push(keepNote);
+            parsedNotesWithDir.push({ note: keepNote, rawFolder: rawDir });
           }
           continue;
         }
-      } catch {
-        warnings.push(`Skipped unrecognized JSON file: ${entry.name}`);
-      }
-      continue;
-    }
 
-    // 4. HTML exports (Notion HTML, Evernote HTML, Apple Notes, OneNote, Keep HTML)
-    if (lower.endsWith('.html') || lower.endsWith('.htm')) {
-      const html = await entry.readText();
-      if (lower === 'index.html' && html.includes('notion')) continue;
-      const isNotion = sourceApp === 'notion' || /\s[0-9a-f]{32}\.html$/i.test(entry.name);
-      detectedApps.add(isNotion ? 'Notion (HTML)' : 'HTML / Apple Notes / OneNote');
-
-      const relDir = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '';
-      const cleanedDir = isNotion
-        ? relDir.split('/').map(stripNotionUuid).join('/')
-        : relDir;
-      const notebook = cleanNotebookPath(cleanedDir || (isNotion ? 'Notion Import' : 'Imported Notes'), rootNotebook);
-      folderSet.add(notebook);
-
-      const rawTitle = entry.name.replace(/\.(html|htm)$/i, '');
-      const title = isNotion ? stripNotionUuid(rawTitle) : rawTitle;
-      const md = htmlToMarkdown(html);
-
-      notes.push({
-        id: `html_${hashId(entry.path + title)}`,
-        title: title || 'Untitled Note',
-        content: md,
-        notebook,
-        tags: [],
-        pinned: false,
-        trash: false,
-        updatedAt: entry.lastModified || Date.now(),
-        rev: 1,
-      });
-      continue;
-    }
-
-    // 5. Markdown & Plain Text (Obsidian, Joplin raw/md, Notion MD, Bear, Logseq, Typora, TXT)
-    if (/\.(md|markdown|mdown|mkd|txt)$/i.test(lower)) {
-      const text = await entry.readText();
-
-      // Detect Joplin Raw format inside directory/zip
-      if (/\ntype_:\s*[1256]\s*$/m.test(text) && /\nid:\s*[a-f0-9]{20,}/m.test(text)) {
-        detectedApps.add('Joplin (Raw)');
-        joplinRawCandidates.push({ name: entry.name, content: text });
+        skippedCount++;
+        warnings.push(`Skipped unrecognized JSON file: ${entry.path}`);
         continue;
       }
 
-      const relDir = entry.path.includes('/') ? entry.path.slice(0, entry.path.lastIndexOf('/')) : '';
-      const isNotionMd = sourceApp === 'notion' || /\s[0-9a-f]{32}\.md$/i.test(entry.name);
-      const isLogseq = sourceApp === 'logseq' || /(^|\/)(pages|journals)\//i.test(entry.path);
-      const isBear = sourceApp === 'bear';
+      // 4. HTML exports (Notion HTML, Evernote HTML, Apple Notes, OneNote, Keep HTML)
+      if (lower.endsWith('.html') || lower.endsWith('.htm')) {
+        const html = await entry.readText();
+        if (lower === 'index.html' && html.includes('notion')) continue;
+        const isNotion = sourceApp === 'notion' || /\s[0-9a-f]{32}\.html$/i.test(entry.name);
+        detectedApps.add(isNotion ? 'Notion (HTML)' : 'HTML / Apple Notes / OneNote');
 
-      if (isNotionMd) detectedApps.add('Notion (Markdown)');
-      else if (isLogseq) detectedApps.add('Logseq');
-      else if (isBear) detectedApps.add('Bear');
-      else if (sourceApp === 'obsidian' || /\[\[[^\]]+\]\]/.test(text)) detectedApps.add('Obsidian');
-      else detectedApps.add('Markdown Vault');
+        const cleanedDir = isNotion ? rawDir.split('/').map(stripNotionUuid).join('/') : rawDir;
+        const notebook = cleanNotebookPath(cleanedDir || (isNotion ? 'Notion Import' : 'Imported Notes'), rootNotebook);
+        folderSet.add(notebook);
 
-      const cleanedDir = isNotionMd
-        ? relDir.split('/').map(stripNotionUuid).join('/')
-        : relDir;
-      const rawTitle = entry.name.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '');
-      const title = isNotionMd ? stripNotionUuid(rawTitle) : rawTitle;
+        const rawTitle = entry.name.replace(/\.(html|htm)$/i, '');
+        const title = isNotion ? stripNotionUuid(rawTitle) : rawTitle;
+        const md = htmlToMarkdown(html);
 
-      const inlineTags = extractInlineTags(text);
-      let notebook = cleanNotebookPath(
-        cleanedDir || (isNotionMd ? 'Notion Import' : 'Imported Vault'),
-        rootNotebook
-      );
-
-      // Bear uses nested #tag/subtag as folder organization when flat
-      if (isBear && !cleanedDir && inlineTags.length > 0 && inlineTags[0].includes('/')) {
-        notebook = cleanNotebookPath(inlineTags[0], rootNotebook);
+        parsedNotesWithDir.push({
+          rawFolder: rawDir,
+          note: {
+            id: `html_${hashId(normalizedPath + title)}`,
+            title: title || 'Untitled Note',
+            content: md,
+            notebook,
+            tags: [],
+            pinned: false,
+            trash: false,
+            updatedAt: entry.lastModified || Date.now(),
+            rev: 1,
+          },
+        });
+        continue;
       }
 
-      const parsed = parseMarkdownToNote(text, title, notebook, 'import', entry.lastModified, {
-        preserveNotebook: Boolean(cleanedDir || rootNotebook),
-        uniqueSeed: entry.path,
-      });
+      // 5. Markdown & Plain Text (Obsidian, Joplin raw/md, Notion MD, Bear, Logseq, Typora, TXT)
+      const isTxt = lower.endsWith('.txt');
+      if (isTxt && !includeTxt) {
+        skippedCount++;
+        continue;
+      }
 
-      const mergedTags = Array.from(new Set([...parsed.tags, ...inlineTags]));
-      const finalNote: Note = {
-        ...parsed,
-        notebook,
-        tags: mergedTags,
-      };
-      folderSet.add(finalNote.notebook);
-      notes.push(finalNote);
+      if (/\.(md|markdown|mdown|mkd)$/i.test(lower) || (isTxt && includeTxt)) {
+        const text = await entry.readText();
+
+        // Detect Joplin Raw format inside directory/zip
+        if (!isTxt && /\ntype_:\s*[1256]\s*$/m.test(text) && /\nid:\s*[a-f0-9]{20,}/m.test(text)) {
+          detectedApps.add('Joplin (Raw)');
+          joplinRawCandidates.push({ name: entry.name, content: text });
+          continue;
+        }
+
+        const isNotionMd = sourceApp === 'notion' || /\s[0-9a-f]{32}\.md$/i.test(entry.name);
+        const isLogseq = sourceApp === 'logseq' || /(^|\/)(pages|journals)\//i.test(normalizedPath);
+        const isBear = sourceApp === 'bear';
+
+        if (isNotionMd) detectedApps.add('Notion (Markdown)');
+        else if (isLogseq) detectedApps.add('Logseq');
+        else if (isBear) detectedApps.add('Bear');
+        else if (sourceApp === 'obsidian' || /\[\[[^\]]+\]\]/.test(text)) detectedApps.add('Obsidian');
+        else detectedApps.add(isTxt ? 'Plain Text / Markdown' : 'Markdown Vault');
+
+        const cleanedDir = isNotionMd ? rawDir.split('/').map(stripNotionUuid).join('/') : rawDir;
+        const rawTitle = entry.name.replace(/\.(md|markdown|mdown|mkd|txt)$/i, '');
+        const title = isNotionMd ? stripNotionUuid(rawTitle) : rawTitle;
+
+        const inlineTags = extractInlineTags(text);
+        let notebook = cleanNotebookPath(
+          cleanedDir || (isNotionMd ? 'Notion Import' : 'Imported Vault'),
+          rootNotebook
+        );
+
+        // Bear uses nested #tag/subtag as folder organization when flat
+        if (isBear && !cleanedDir && inlineTags.length > 0 && inlineTags[0].includes('/')) {
+          notebook = cleanNotebookPath(inlineTags[0], rootNotebook);
+        }
+
+        const parsed = parseMarkdownToNote(text, title, notebook, 'import', entry.lastModified, {
+          preserveNotebook: Boolean(cleanedDir || rootNotebook),
+          uniqueSeed: normalizedPath,
+        });
+
+        const mergedTags = Array.from(new Set([...parsed.tags, ...inlineTags]));
+        const finalNote: Note = {
+          ...parsed,
+          notebook,
+          tags: mergedTags,
+        };
+        folderSet.add(finalNote.notebook);
+        parsedNotesWithDir.push({ note: finalNote, rawFolder: rawDir });
+        continue;
+      }
+
+      skippedCount++;
+    } catch (err) {
+      parseFailureCount++;
+      const msg = err instanceof Error ? err.message : 'Unreadable or malformed file';
+      warnings.push(`Failed to import "${entry.path}": ${msg}`);
     }
   }
 
   if (joplinRawCandidates.length > 0) {
-    const parsedJoplin = parseJoplinRawRecords(joplinRawCandidates, rootNotebook);
-    parsedJoplin.folders.forEach(f => folderSet.add(f));
-    notes.push(...parsedJoplin.notes);
+    try {
+      const parsedJoplin = parseJoplinRawRecords(joplinRawCandidates, rootNotebook);
+      parsedJoplin.folders.forEach(f => folderSet.add(f));
+      parsedJoplin.notes.forEach(n => parsedNotesWithDir.push({ note: n, rawFolder: '' }));
+    } catch (err) {
+      parseFailureCount++;
+      const msg = err instanceof Error ? err.message : 'Failed to parse Joplin raw records';
+      warnings.push(msg);
+    }
+  }
+
+  // Step 6: Extract images into imageStore, rewrite Markdown links, and import standalone photos
+  let imagesImported = 0;
+  const uriByImageKey = new Map<string, string>();
+  const referencedImageKeys = new Set<string>();
+
+  if (localImages.length > 0) {
+    const resolver = createLocalImageResolver(localImages);
+
+    for (let i = 0; i < parsedNotesWithDir.length; i++) {
+      const item = parsedNotesWithDir[i];
+      collectReferencedLocalImages(item.note.content, item.rawFolder, resolver.resolve, referencedImageKeys);
+      if ((i + 1) % YIELD_INTERVAL === 0) await yieldToUi();
+    }
+
+    for (let i = 0; i < localImages.length; i++) {
+      const img = localImages[i];
+      try {
+        const buffer = await img.entry.readBuffer();
+        const mimeType = inferImageMimeType(img.name);
+        const blob = new Blob([buffer], { type: mimeType });
+        const imageId = await saveImageBlob(blob, {
+          fileName: img.name,
+          mimeType,
+        });
+        uriByImageKey.set(img.key, buildNoteImageUri(imageId));
+        imagesImported++;
+      } catch (err) {
+        parseFailureCount++;
+        const msg = err instanceof Error ? err.message : 'Failed to store image binary';
+        warnings.push(`Could not import image "${img.normalizedPath}": ${msg}`);
+      }
+
+      if (i % YIELD_INTERVAL === 0 || i === localImages.length - 1) {
+        const pct = Math.round(55 + ((i + 1) / Math.max(1, localImages.length)) * 25);
+        onProgress?.({
+          active: true,
+          phase: 'importing',
+          stage: `Syncing images (${i + 1} / ${localImages.length})…`,
+          current: i + 1,
+          total: localImages.length,
+          percentage: pct,
+          message: `Syncing images (${i + 1}/${localImages.length}): ${img.name}`,
+        });
+        if (i > 0 && i % YIELD_INTERVAL === 0) {
+          await yieldToUi();
+        }
+      }
+    }
+
+    // Rewrite relative image links in all parsed notes
+    for (let i = 0; i < parsedNotesWithDir.length; i++) {
+      const item = parsedNotesWithDir[i];
+      if (uriByImageKey.size > 0) {
+        const rewritten = rewriteLocalImageLinks(
+          item.note.content,
+          item.rawFolder,
+          resolver.resolve,
+          uriByImageKey
+        );
+        if (rewritten !== item.note.content) {
+          item.note = { ...item.note, content: rewritten };
+        }
+      }
+      if ((i + 1) % YIELD_INTERVAL === 0) await yieldToUi();
+    }
+
+    // Import standalone images (not referenced inside notes and not inside _resources asset folders) as photo notes
+    for (let i = 0; i < localImages.length; i++) {
+      const img = localImages[i];
+      if (referencedImageKeys.has(img.key) || img.isInsideResources) continue;
+      const uri = uriByImageKey.get(img.key);
+      if (!uri) continue;
+
+      const notebook = cleanNotebookPath(img.folderPath || 'Imported Photos', rootNotebook);
+      folderSet.add(notebook);
+      const baseTitle = img.name.replace(SUPPORTED_IMAGE_EXT_RE, '').trim() || img.name;
+      parsedNotesWithDir.push({
+        rawFolder: img.folderPath,
+        note: {
+          id: `local_img_${hashId(img.normalizedPath)}`,
+          title: baseTitle,
+          content: `![${img.name}](${uri})\n`,
+          notebook,
+          tags: [],
+          pinned: false,
+          trash: false,
+          updatedAt: img.entry.lastModified || Date.now(),
+          rev: 1,
+        },
+      });
+      if ((i + 1) % YIELD_INTERVAL === 0) await yieldToUi();
+    }
+  }
+
+  const finalNotes = parsedNotesWithDir.map(item => item.note);
+
+  if (finalNotes.length === 0 && imagesImported === 0) {
+    if (parseFailureCount > 0 && warnings.length > 0) {
+      throw new Error(`Import failed: ${warnings[0]}`);
+    }
+    throw new Error(
+      `No supported notes (${includeTxt ? '.md, .txt, ' : '.md, '}.html, .json, .jex, .enex) or images were found in the selected archive or folder.`
+    );
+  }
+
+  if (finalNotes.length === 0 && imagesImported > 0) {
+    detectedApps.add('Images / Assets');
   }
 
   const detectedAppLabel =
@@ -796,18 +1116,21 @@ export async function importNotesFromOtherApps(
       : sourceApp;
 
   onProgress?.({
-    active: false,
-    phase: 'done',
-    current: notes.length,
-    total: notes.length,
-    percentage: 100,
-    message: `Imported ${notes.length} note(s) across ${folderSet.size} folder(s) (${detectedAppLabel}).`,
+    active: true,
+    phase: 'importing',
+    stage: 'Saving to vault…',
+    current: finalNotes.length,
+    total: finalNotes.length,
+    percentage: 85,
+    message: `Preparing ${finalNotes.length} note(s) and ${imagesImported} image(s) for vault…`,
   });
 
   return {
-    notes,
+    notes: finalNotes,
     folders: Array.from(folderSet),
     detectedApp: detectedAppLabel,
     warnings,
+    imagesImported,
+    skippedCount,
   };
 }

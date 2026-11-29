@@ -28,8 +28,11 @@ import {
   setConfiguredGithubRepo,
 } from '../lib/updater';
 import {
+  AppThemePreset,
   CustomHotstring,
+  EditorFontFamily,
   EditorPreferences,
+  EditorWidthMode,
   HotstringMap,
   NoteSortBy,
   NoteSortOrder,
@@ -45,6 +48,7 @@ import {
   getDefaultShortcutMap,
   normalizeComboFromEvent,
 } from '../services/shortcuts';
+import { ToggleSwitch } from './ToggleSwitch';
 
 interface JoplinOptionsModalProps {
   isOpen: boolean;
@@ -64,7 +68,7 @@ interface JoplinOptionsModalProps {
 
 export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   isOpen,
-  initialTab = 'shortcuts',
+  initialTab = 'options',
   onClose,
   editorPrefs,
   onUpdateEditorPrefs,
@@ -211,7 +215,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
         <div className="p-4 border-b border-zinc-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 font-bold text-white text-sm">
             <Sliders size={17} className="text-cyan-400" />
-            <span>Joplin Note Options, Hotkeys & Hotstrings</span>
+            <span>NoteNotes Preferences, Hotkeys & Snippets</span>
           </div>
           <button
             onClick={onClose}
@@ -284,6 +288,128 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 text-xs text-zinc-300 space-y-5">
           {tab === 'options' && (
             <div className="space-y-5">
+              {/* Appearance, Theme Presets, Typography & Custom CSS */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
+                <div className="font-semibold text-white text-sm">Appearance, Typography & Custom CSS</div>
+
+                {/* Theme Presets */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="font-medium text-zinc-200">Color Theme</div>
+                    <div className="text-zinc-500">Switch workspace surfaces across Dark, OLED Black, or Light</div>
+                  </div>
+                  <div className="inline-flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg shrink-0">
+                    {(
+                      [
+                        { id: 'dark', label: 'Dark' },
+                        { id: 'oled', label: 'OLED Black' },
+                        { id: 'light', label: 'Light' },
+                      ] as { id: AppThemePreset; label: string }[]
+                    ).map(item => {
+                      const active = (editorPrefs.theme || 'dark') === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onUpdateEditorPrefs({ ...editorPrefs, theme: item.id })}
+                          className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                            active ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Editor Font */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">Editor Font Family</div>
+                    <div className="text-zinc-500">Use clean prose Sans-serif or technical Monospace in Edit mode</div>
+                  </div>
+                  <div className="inline-flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg shrink-0">
+                    {(
+                      [
+                        { id: 'sans', label: 'Sans-serif' },
+                        { id: 'mono', label: 'Monospace' },
+                      ] as { id: EditorFontFamily; label: string }[]
+                    ).map(item => {
+                      const active = (editorPrefs.editorFont || 'sans') === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onUpdateEditorPrefs({ ...editorPrefs, editorFont: item.id })}
+                          className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                            active ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Editor Width */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">Readable Line Width</div>
+                    <div className="text-zinc-500">Center notes to 720px for comfortable reading or span full width</div>
+                  </div>
+                  <div className="inline-flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg shrink-0">
+                    {(
+                      [
+                        { id: 'centered', label: 'Centered (720px)' },
+                        { id: 'full', label: 'Full Width' },
+                      ] as { id: EditorWidthMode; label: string }[]
+                    ).map(item => {
+                      const active = (editorPrefs.editorWidth || 'centered') === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => onUpdateEditorPrefs({ ...editorPrefs, editorWidth: item.id })}
+                          className={`px-3 py-1 rounded-md text-xs font-medium transition ${
+                            active ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {item.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Live Custom CSS */}
+                <div className="space-y-1.5 pt-3 border-t border-zinc-800/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="notenotes-custom-css-input" className="font-medium text-zinc-200">
+                      Live Custom CSS
+                    </label>
+                    {editorPrefs.customCss && (
+                      <button
+                        type="button"
+                        onClick={() => onUpdateEditorPrefs({ ...editorPrefs, customCss: '' })}
+                        className="text-[11px] text-zinc-400 hover:text-white transition"
+                      >
+                        Clear CSS
+                      </button>
+                    )}
+                  </div>
+                  <textarea
+                    id="notenotes-custom-css-input"
+                    rows={3}
+                    value={editorPrefs.customCss || ''}
+                    onChange={e => onUpdateEditorPrefs({ ...editorPrefs, customCss: e.target.value })}
+                    placeholder="/* Optional CSS overrides applied live, e.g. .cm-nn-h1 { color: #38bdf8; } */"
+                    className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 font-mono text-[11px] text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                  />
+                </div>
+              </div>
+
               {/* Editor Behavior */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
                 <div className="font-semibold text-white text-sm">Markdown Editor Preferences</div>
@@ -307,29 +433,31 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 </div>
 
                 {[
-                  { key: 'showRichToolbar', title: 'Show Joplin Rich Markdown Toolbar', desc: 'Display formatting, math, Mermaid, table, and insert controls above the editor' },
+                  { key: 'showRichToolbar', title: 'Show Rich Markdown Toolbar', desc: 'Display formatting, math, Mermaid, table, and insert controls above the editor' },
                   { key: 'wordWrap', title: 'Soft Word Wrap', desc: 'Wrap long Markdown lines cleanly inside the editor viewport' },
                   { key: 'lineNumbers', title: 'Show Line Numbers', desc: 'Display line number gutter in the Markdown editor' },
                   { key: 'spellCheck', title: 'Browser Spellcheck', desc: 'Highlight spelling errors while writing Markdown notes' },
-                ].map(item => (
-                  <label key={item.key} className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
-                    <div>
-                      <div className="font-medium text-zinc-200">{item.title}</div>
-                      <div className="text-zinc-500">{item.desc}</div>
+                ].map(item => {
+                  const checked = Boolean(editorPrefs[item.key as keyof EditorPreferences]);
+                  return (
+                    <div key={item.key} className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
+                      <div>
+                        <div className="font-medium text-zinc-200">{item.title}</div>
+                        <div className="text-zinc-500">{item.desc}</div>
+                      </div>
+                      <ToggleSwitch
+                        checked={checked}
+                        onChange={next =>
+                          onUpdateEditorPrefs({ ...editorPrefs, [item.key]: next })
+                        }
+                        ariaLabel={item.title}
+                      />
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(editorPrefs[item.key as keyof EditorPreferences])}
-                      onChange={e =>
-                        onUpdateEditorPrefs({ ...editorPrefs, [item.key]: e.target.checked })
-                      }
-                      className="w-4 h-4 accent-cyan-500 cursor-pointer"
-                    />
-                  </label>
-                ))}
+                  );
+                })}
               </div>
 
-              {/* Joplin Note List Sorting */}
+              {/* Note List Sorting */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
                 <div className="font-semibold text-white text-sm">Note List Sorting & Display</div>
 
@@ -365,18 +493,17 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   </div>
                 </div>
 
-                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
                   <div>
                     <div className="font-medium text-zinc-200">Keep Pinned / Favorite Notes on Top</div>
                     <div className="text-zinc-500">Always group pinned notes above regular notes in the note list</div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={editorPrefs.pinnedFirst}
-                    onChange={e => onUpdateEditorPrefs({ ...editorPrefs, pinnedFirst: e.target.checked })}
-                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                    onChange={next => onUpdateEditorPrefs({ ...editorPrefs, pinnedFirst: next })}
+                    ariaLabel="Keep Pinned / Favorite Notes on Top"
                   />
-                </label>
+                </div>
               </div>
 
               {/* Automatic Duplicate Prevention & Cleaner */}
@@ -419,37 +546,35 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   )}
                 </div>
 
-                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
                   <div>
                     <div className="font-medium text-zinc-200">Auto-Clean Duplicates</div>
                     <div className="text-zinc-500">
                       Automatically skip identical SHA-256 notes and keep the newest copy when importing or syncing
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={editorPrefs.autoCleanDuplicates}
-                    onChange={e => onUpdateEditorPrefs({ ...editorPrefs, autoCleanDuplicates: e.target.checked })}
-                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                    onChange={next => onUpdateEditorPrefs({ ...editorPrefs, autoCleanDuplicates: next })}
+                    ariaLabel="Auto-Clean Duplicates"
                   />
-                </label>
+                </div>
 
-                <label className="flex items-center justify-between cursor-pointer pt-2 border-t border-zinc-800/70">
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
                   <div>
                     <div className="font-medium text-zinc-200">Trash Auto-Cleanup (Permanently Delete Duplicates)</div>
                     <div className="text-zinc-500">
                       Save a snapshot to Version History and permanently delete older duplicate copies instead of keeping them in Trash
                     </div>
                   </div>
-                  <input
-                    type="checkbox"
+                  <ToggleSwitch
                     checked={editorPrefs.autoCleanupDuplicateTrash}
-                    onChange={e =>
-                      onUpdateEditorPrefs({ ...editorPrefs, autoCleanupDuplicateTrash: e.target.checked })
+                    onChange={next =>
+                      onUpdateEditorPrefs({ ...editorPrefs, autoCleanupDuplicateTrash: next })
                     }
-                    className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                    ariaLabel="Trash Auto-Cleanup"
                   />
-                </label>
+                </div>
 
                 {cleanResultMsg && (
                   <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-3 py-2 rounded-lg text-xs">
@@ -545,23 +670,22 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     </div>
                   </div>
 
-                  <label className="flex items-center justify-between cursor-pointer bg-zinc-900/50 border border-zinc-800/80 rounded-lg px-3 py-2">
+                  <div className="flex items-center justify-between gap-3 bg-zinc-900/50 border border-zinc-800/80 rounded-lg px-3 py-2">
                     <div>
                       <div className="font-medium text-zinc-200 text-xs">Auto-Check on Startup</div>
                       <div className="text-[11px] text-zinc-500">
                         Check GitHub Releases silently in the background
                       </div>
                     </div>
-                    <input
-                      type="checkbox"
+                    <ToggleSwitch
                       checked={autoCheckUpdates}
-                      onChange={(e) => {
-                        setAutoCheckUpdates(e.target.checked);
-                        setAutoUpdateCheckEnabled(e.target.checked);
+                      onChange={(next) => {
+                        setAutoCheckUpdates(next);
+                        setAutoUpdateCheckEnabled(next);
                       }}
-                      className="w-4 h-4 accent-cyan-500 cursor-pointer shrink-0 ml-2"
+                      ariaLabel="Auto-Check on Startup"
                     />
-                  </label>
+                  </div>
                 </div>
 
                 {updateStatusMsg && (

@@ -68,7 +68,7 @@ export const DuplicateScannerPanel: React.FC<DuplicateScannerPanelProps> = ({
     try {
       await onTrashNotesBatch(older.map(n => n.id));
       setStatusMessage(
-        `Kept "${newest.title}" (${newest.notebook}) and moved ${older.length} older duplicate(s) to Trash.`
+        `Kept "${newest.title}" (${newest.notebook || 'All Notes'}) and moved ${older.length} older duplicate(s) to Trash.`
       );
     } finally {
       setBusyGroupId(null);
@@ -288,7 +288,7 @@ export const DuplicateScannerPanel: React.FC<DuplicateScannerPanelProps> = ({
                             : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white'
                         }`}
                       >
-                        Copy #{idx + 2} · {cand.notebook}
+                        Copy #{idx + 2} · {cand.notebook || 'All Notes'}
                       </button>
                     ))}
                   </div>
@@ -319,7 +319,7 @@ export const DuplicateScannerPanel: React.FC<DuplicateScannerPanelProps> = ({
                               </span>
                             </div>
                             <div className="text-[11px] text-zinc-400 mt-1 flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-cyan-400 truncate">{side.note.notebook}</span>
+                              <span className="font-mono text-cyan-400 truncate">{side.note.notebook || 'All Notes'}</span>
                               <span>·</span>
                               <span className="tabular-nums">
                                 {new Date(side.note.updatedAt).toLocaleString()}

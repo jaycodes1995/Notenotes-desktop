@@ -1,0 +1,1562 @@
+import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view';
+import { Extension, Range, StateEffect, StateField, Text } from '@codemirror/state';
+import {
+  extractImageIdFromUri,
+  getCachedImageObjectUrl,
+  resolveImageUrl,
+} from '../storage/imageStore';
+
+export type TableAlign = 'left' | 'center' | 'right';
+
+export interface ParsedMarkdownTable {
+  from: number;
+  to: number;
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+}
+
+interface TableFieldState {
+  rawRange: { from: number; to: number } | null;
+  tables: ParsedMarkdownTable[];
+  decorations: DecorationSet;
+}
+
+export const setRawTableEffect = StateEffect.define<{ from: number; to: number } | null>();
+
+function splitTableRow(lineText: string): string[] {
+  let trimmed = lineText.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length && trimmed[i + 1] === '|') {
+      current += '|';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableSeparatorLine(lineText: string): boolean {
+  const trimmed = lineText.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  const cells = splitTableRow(trimmed);
+  if (cells.length === 0) return false;
+  return cells.every(cell => /^:?-{2,}:?$/.test(cell.trim()));
+}
+
+function isTableRowLine(lineText: string): boolean {
+  const trimmed = lineText.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) return false;
+  if (/^#{1,6}\s/.test(trimmed)) return false;
+  if (trimmed.startsWith('>')) return false;
+  // Ensure there is at least one unescaped pipe
+  return /(^|[^\\])\|/.test(trimmed);
+}
+
+function parseAlignments(sepLine: string, colCount: number): TableAlign[] {
+  const cells = splitTableRow(sepLine);
+  return Array.from({ length: colCount }, (_, i) => {
+    const c = (cells[i] || '---').trim();
+    const startsColon = c.startsWith(':');
+    const endsColon = c.endsWith(':');
+    if (startsColon && endsColon) return 'center';
+    if (endsColon) return 'right';
+    return 'left';
+  });
+}
+
+function escapeTableCell(value: string): string {
+  return value.replace(/\r?\n/g, ' ').replace(/(?<!\\)\|/g, '\\|').trim();
+}
+
+export function serializeGfmTable(
+  headers: string[],
+  alignments: TableAlign[],
+  rows: string[][]
+): string {
+  const colCount = Math.max(1, headers.length);
+  const normHeaders = Array.from({ length: colCount }, (_, i) => escapeTableCell(headers[i] ?? ''));
+  const normAligns = Array.from({ length: colCount }, (_, i) => alignments[i] || 'left');
+
+  const headerLine = `| ${normHeaders.join(' | ')} |`;
+  const sepLine = `| ${normAligns
+    .map(a => (a === 'center' ? ':---:' : a === 'right' ? '---:' : ':---'))
+    .join(' | ')} |`;
+  const bodyLines = rows.map(row => {
+    const normRow = Array.from({ length: colCount }, (_, i) => escapeTableCell(row[i] ?? ''));
+    return `| ${normRow.join(' | ')} |`;
+  });
+
+  return [headerLine, sepLine, ...bodyLines].join('\n');
+}
+
+function findAllMarkdownTables(doc: Text): ParsedMarkdownTable[] {
+  const tables: ParsedMarkdownTable[] = [];
+  let inFence = false;
+  let ln = 1;
+
+  while (ln <= doc.lines) {
+    const line = doc.line(ln);
+    const trimmed = line.text.trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      ln++;
+      continue;
+    }
+
+    if (
+      !inFence &&
+      ln + 1 <= doc.lines &&
+      isTableRowLine(line.text) &&
+      isTableSeparatorLine(doc.line(ln + 1).text)
+    ) {
+      const sepLine = doc.line(ln + 1);
+      const rawHeaders = splitTableRow(line.text);
+      const rawSep = splitTableRow(sepLine.text);
+      const colCount = Math.max(1, rawHeaders.length, rawSep.length);
+      const alignments = parseAlignments(sepLine.text, colCount);
+
+      const headers = Array.from({ length: colCount }, (_, i) => rawHeaders[i] ?? '');
+      const rows: string[][] = [];
+
+      let endLine = ln + 1;
+      let cursorLn = ln + 2;
+      while (cursorLn <= doc.lines) {
+        const bodyLine = doc.line(cursorLn);
+        const bodyTrimmed = bodyLine.text.trim();
+        if (bodyTrimmed.startsWith('```') || bodyTrimmed.startsWith('~~~')) break;
+        if (!isTableRowLine(bodyLine.text)) break;
+        const parsedRow = splitTableRow(bodyLine.text);
+        rows.push(Array.from({ length: colCount }, (_, i) => parsedRow[i] ?? ''));
+        endLine = cursorLn;
+        cursorLn++;
+      }
+
+      tables.push({
+        from: line.from,
+        to: doc.line(endLine).to,
+        headers,
+        alignments,
+        rows,
+      });
+
+      ln = endLine + 1;
+      continue;
+    }
+
+    ln++;
+  }
+
+  return tables;
+}
+
+interface TableWidgetCtx {
+  view: EditorView;
+  from: number;
+  to: number;
+  headers: string[];
+  alignments: TableAlign[];
+  rows: string[][];
+  activeRow: number; // -1 for header, >=0 for body row
+  activeCol: number;
+  pendingFocus: { row: number; col: number } | null;
+  tableHost: HTMLDivElement;
+  toolbarEl: HTMLDivElement;
+}
+
+class InteractiveTableWidget extends WidgetType {
+  readonly signature: string;
+
+  constructor(readonly table: ParsedMarkdownTable) {
+    super();
+    this.signature = serializeGfmTable(table.headers, table.alignments, table.rows);
+  }
+
+  eq(other: InteractiveTableWidget): boolean {
+    return (
+      other.table.from === this.table.from &&
+      other.table.to === this.table.to &&
+      other.signature === this.signature
+    );
+  }
+
+  private getCtx(dom: HTMLElement): TableWidgetCtx | undefined {
+    return (dom as unknown as { __nnTableCtx?: TableWidgetCtx }).__nnTableCtx;
+  }
+
+  private setCtx(dom: HTMLElement, ctx: TableWidgetCtx) {
+    (dom as unknown as { __nnTableCtx?: TableWidgetCtx }).__nnTableCtx = ctx;
+  }
+
+  private commitTable(
+    ctx: TableWidgetCtx,
+    nextHeaders: string[],
+    nextAlignments: TableAlign[],
+    nextRows: string[][]
+  ) {
+    if (ctx.view.state.readOnly) return;
+    const nextMarkdown = serializeGfmTable(nextHeaders, nextAlignments, nextRows);
+    const currentSlice = ctx.view.state.sliceDoc(ctx.from, ctx.to);
+    if (currentSlice === nextMarkdown) return;
+
+    ctx.headers = nextHeaders;
+    ctx.alignments = nextAlignments;
+    ctx.rows = nextRows;
+
+    const prevFrom = ctx.from;
+    const prevTo = ctx.to;
+    ctx.to = prevFrom + nextMarkdown.length;
+
+    ctx.view.dispatch({
+      changes: { from: prevFrom, to: prevTo, insert: nextMarkdown },
+    });
+  }
+
+  private focusCell(dom: HTMLElement, row: number, col: number, placeAtEnd = true) {
+    const target = dom.querySelector<HTMLElement>(
+      `[data-nn-row="${row}"][data-nn-col="${col}"]`
+    );
+    if (!target) return;
+    target.focus();
+    if (placeAtEnd && typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+  }
+
+  private updateToolbarState(ctx: TableWidgetCtx) {
+    const readOnly = ctx.view.state.readOnly;
+    ctx.toolbarEl.style.display = readOnly ? 'none' : '';
+
+    const delRowBtn = ctx.toolbarEl.querySelector<HTMLButtonElement>('[data-action="del-row"]');
+    if (delRowBtn) {
+      delRowBtn.disabled = ctx.rows.length <= 1;
+    }
+    const delColBtn = ctx.toolbarEl.querySelector<HTMLButtonElement>('[data-action="del-col"]');
+    if (delColBtn) {
+      delColBtn.disabled = ctx.headers.length <= 1;
+    }
+
+    const activeAlign = ctx.alignments[ctx.activeCol] || 'left';
+    (['left', 'center', 'right'] as TableAlign[]).forEach(align => {
+      const btn = ctx.toolbarEl.querySelector<HTMLButtonElement>(`[data-align="${align}"]`);
+      if (btn) {
+        btn.setAttribute('data-active', activeAlign === align ? 'true' : 'false');
+      }
+    });
+  }
+
+  private buildCellElement(
+    dom: HTMLElement,
+    ctx: TableWidgetCtx,
+    row: number,
+    col: number,
+    value: string,
+    isHeader: boolean
+  ): HTMLElement {
+    const cellTag = isHeader ? 'th' : 'td';
+    const wrapperCell = document.createElement(cellTag);
+    const align = ctx.alignments[col] || 'left';
+    wrapperCell.className = isHeader ? 'cm-nn-th' : 'cm-nn-td';
+    wrapperCell.style.textAlign = align;
+
+    const editable = document.createElement('div');
+    editable.className = 'cm-nn-table-cell';
+    editable.contentEditable = ctx.view.state.readOnly ? 'false' : 'true';
+    editable.spellcheck = true;
+    editable.setAttribute('role', 'textbox');
+    editable.setAttribute('data-nn-row', String(row));
+    editable.setAttribute('data-nn-col', String(col));
+    if (isHeader) {
+      editable.setAttribute('data-placeholder', `Header ${col + 1}`);
+    }
+    editable.style.textAlign = align;
+    editable.textContent = value;
+
+    editable.addEventListener('focus', () => {
+      ctx.activeRow = row;
+      ctx.activeCol = col;
+      dom.setAttribute('data-focused', 'true');
+      this.updateToolbarState(ctx);
+    });
+
+    editable.addEventListener('blur', () => {
+      requestAnimationFrame(() => {
+        if (!dom.contains(document.activeElement)) {
+          dom.removeAttribute('data-focused');
+        }
+      });
+    });
+
+    editable.addEventListener('mousedown', e => {
+      e.stopPropagation();
+    });
+
+    editable.addEventListener('input', () => {
+      if (ctx.view.state.readOnly) return;
+      const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
+      const nextHeaders = [...ctx.headers];
+      const nextRows = ctx.rows.map(r => [...r]);
+      if (row === -1) {
+        nextHeaders[col] = cleanVal;
+      } else if (nextRows[row]) {
+        nextRows[row][col] = cleanVal;
+      }
+      this.commitTable(ctx, nextHeaders, ctx.alignments, nextRows);
+    });
+
+    editable.addEventListener('paste', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r?\n/g, ' ');
+      if (typeof document !== 'undefined') {
+        document.execCommand('insertText', false, plain);
+      }
+    });
+
+    editable.addEventListener('keydown', e => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        const cols = ctx.headers.length;
+        const totalBodyRows = ctx.rows.length;
+        if (e.shiftKey) {
+          if (col > 0) {
+            this.focusCell(dom, row, col - 1);
+          } else if (row > 0) {
+            this.focusCell(dom, row - 1, cols - 1);
+          } else if (row === 0) {
+            this.focusCell(dom, -1, cols - 1);
+          } else {
+            // Exit before table
+            const exitPos = Math.max(0, ctx.from - 1);
+            ctx.view.focus();
+            ctx.view.dispatch({ selection: { anchor: exitPos } });
+          }
+        } else {
+          if (col + 1 < cols) {
+            this.focusCell(dom, row, col + 1);
+          } else if (row + 1 < totalBodyRows) {
+            this.focusCell(dom, row + 1, 0);
+          } else {
+            // Tab on last cell adds a new row below and focuses its first cell
+            if (!ctx.view.state.readOnly) {
+              const newRow = Array.from({ length: cols }, () => '');
+              const nextRows = [...ctx.rows.map(r => [...r]), newRow];
+              ctx.pendingFocus = { row: nextRows.length - 1, col: 0 };
+              this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+            }
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (ctx.view.state.readOnly) return;
+        const insertIdx = row < 0 ? 0 : row + 1;
+        const newRow = Array.from({ length: ctx.headers.length }, () => '');
+        const nextRows = ctx.rows.map(r => [...r]);
+        nextRows.splice(insertIdx, 0, newRow);
+        ctx.pendingFocus = { row: insertIdx, col };
+        this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        const exitPos = Math.min(ctx.view.state.doc.length, ctx.to);
+        ctx.view.focus();
+        ctx.view.dispatch({ selection: { anchor: exitPos } });
+        return;
+      }
+
+      if (e.key === 'ArrowUp' && row === -1) {
+        e.preventDefault();
+        e.stopPropagation();
+        const exitPos = Math.max(0, ctx.from - 1);
+        ctx.view.focus();
+        ctx.view.dispatch({ selection: { anchor: exitPos } });
+        return;
+      }
+
+      if (e.key === 'ArrowDown' && row === ctx.rows.length - 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        const afterPos = Math.min(ctx.view.state.doc.length, ctx.to + 1);
+        ctx.view.focus();
+        ctx.view.dispatch({ selection: { anchor: afterPos } });
+      }
+    });
+
+    wrapperCell.appendChild(editable);
+    return wrapperCell;
+  }
+
+  private renderTableGrid(dom: HTMLElement, ctx: TableWidgetCtx) {
+    const tableEl = document.createElement('table');
+    tableEl.className = 'cm-nn-table';
+
+    const thead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    ctx.headers.forEach((h, cIdx) => {
+      headTr.appendChild(this.buildCellElement(dom, ctx, -1, cIdx, h, true));
+    });
+    thead.appendChild(headTr);
+    tableEl.appendChild(thead);
+
+    const tbody = document.createElement('tbody');
+    ctx.rows.forEach((rowCells, rIdx) => {
+      const tr = document.createElement('tr');
+      for (let cIdx = 0; cIdx < ctx.headers.length; cIdx++) {
+        tr.appendChild(this.buildCellElement(dom, ctx, rIdx, cIdx, rowCells[cIdx] ?? '', false));
+      }
+      tbody.appendChild(tr);
+    });
+    tableEl.appendChild(tbody);
+
+    ctx.tableHost.replaceChildren(tableEl);
+    this.updateToolbarState(ctx);
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const dom = document.createElement('div');
+    dom.className = 'cm-nn-table-widget';
+
+    const toolbarEl = document.createElement('div');
+    toolbarEl.className = 'cm-nn-table-toolbar';
+
+    const tableHost = document.createElement('div');
+    tableHost.className = 'cm-nn-table-scroll';
+
+    const ctx: TableWidgetCtx = {
+      view,
+      from: this.table.from,
+      to: this.table.to,
+      headers: [...this.table.headers],
+      alignments: [...this.table.alignments],
+      rows: this.table.rows.map(r => [...r]),
+      activeRow: 0,
+      activeCol: 0,
+      pendingFocus: null,
+      tableHost,
+      toolbarEl,
+    };
+    this.setCtx(dom, ctx);
+
+    const mkBtn = (
+      label: string,
+      title: string,
+      onClick: () => void,
+      extraAttrs?: Record<string, string>
+    ) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cm-nn-table-btn';
+      btn.textContent = label;
+      btn.title = title;
+      if (extraAttrs) {
+        for (const [k, v] of Object.entries(extraAttrs)) {
+          btn.setAttribute(k, v);
+        }
+      }
+      btn.addEventListener('mousedown', e => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      btn.addEventListener('click', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        onClick();
+      });
+      return btn;
+    };
+
+    const leftGroup = document.createElement('div');
+    leftGroup.className = 'cm-nn-table-btn-group';
+    leftGroup.appendChild(
+      mkBtn('+ Row', 'Add row below active row', () => {
+        const insertIdx =
+          ctx.activeRow < 0 ? 0 : Math.min(ctx.rows.length, ctx.activeRow + 1);
+        const newRow = Array.from({ length: ctx.headers.length }, () => '');
+        const nextRows = ctx.rows.map(r => [...r]);
+        nextRows.splice(insertIdx, 0, newRow);
+        ctx.pendingFocus = { row: insertIdx, col: Math.min(ctx.activeCol, ctx.headers.length - 1) };
+        this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+      })
+    );
+    leftGroup.appendChild(
+      mkBtn('+ Col', 'Add column to the right', () => {
+        const nextColIdx = ctx.headers.length;
+        const nextHeaders = [...ctx.headers, `Header ${nextColIdx + 1}`];
+        const nextAlignments: TableAlign[] = [...ctx.alignments, 'left'];
+        const nextRows = ctx.rows.map(r => [...r, '']);
+        ctx.pendingFocus = { row: -1, col: nextColIdx };
+        this.commitTable(ctx, nextHeaders, nextAlignments, nextRows);
+      })
+    );
+    leftGroup.appendChild(
+      mkBtn(
+        'Del Row',
+        'Delete active row',
+        () => {
+          if (ctx.rows.length <= 1) return;
+          const targetIdx =
+            ctx.activeRow >= 0 && ctx.activeRow < ctx.rows.length
+              ? ctx.activeRow
+              : ctx.rows.length - 1;
+          const nextRows = ctx.rows.filter((_, idx) => idx !== targetIdx).map(r => [...r]);
+          const nextFocusRow = Math.min(targetIdx, nextRows.length - 1);
+          ctx.pendingFocus = {
+            row: nextFocusRow,
+            col: Math.min(ctx.activeCol, ctx.headers.length - 1),
+          };
+          this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+        },
+        { 'data-action': 'del-row' }
+      )
+    );
+    leftGroup.appendChild(
+      mkBtn(
+        'Del Col',
+        'Delete active column',
+        () => {
+          if (ctx.headers.length <= 1) return;
+          const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
+          const nextHeaders = ctx.headers.filter((_, idx) => idx !== targetCol);
+          const nextAlignments = ctx.alignments.filter((_, idx) => idx !== targetCol);
+          const nextRows = ctx.rows.map(r => r.filter((_, idx) => idx !== targetCol));
+          const nextCol = Math.min(targetCol, nextHeaders.length - 1);
+          ctx.activeCol = nextCol;
+          ctx.pendingFocus = { row: ctx.activeRow, col: nextCol };
+          this.commitTable(ctx, nextHeaders, nextAlignments, nextRows);
+        },
+        { 'data-action': 'del-col' }
+      )
+    );
+
+    const alignGroup = document.createElement('div');
+    alignGroup.className = 'cm-nn-table-btn-group';
+    const alignDefs: { align: TableAlign; title: string; svg: string }[] = [
+      {
+        align: 'left',
+        title: 'Align column Left',
+        svg: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>',
+      },
+      {
+        align: 'center',
+        title: 'Align column Center',
+        svg: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="6" y1="12" x2="18" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>',
+      },
+      {
+        align: 'right',
+        title: 'Align column Right',
+        svg: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="9" y1="12" x2="21" y2="12"/><line x1="6" y1="18" x2="21" y2="18"/></svg>',
+      },
+    ];
+    for (const def of alignDefs) {
+      const btn = mkBtn('', def.title, () => {
+        const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
+        const nextAlignments = [...ctx.alignments];
+        nextAlignments[targetCol] = def.align;
+        ctx.pendingFocus = { row: ctx.activeRow, col: targetCol };
+        this.commitTable(ctx, ctx.headers, nextAlignments, ctx.rows);
+      }, { 'data-align': def.align });
+      btn.innerHTML = def.svg;
+      alignGroup.appendChild(btn);
+    }
+
+    const rawGroup = document.createElement('div');
+    rawGroup.className = 'cm-nn-table-btn-group';
+    rawGroup.appendChild(
+      mkBtn('</> Raw', 'Edit raw Markdown table pipes', () => {
+        ctx.view.focus();
+        ctx.view.dispatch({
+          effects: setRawTableEffect.of({ from: ctx.from, to: ctx.to }),
+          selection: { anchor: ctx.from },
+        });
+      })
+    );
+
+    toolbarEl.appendChild(leftGroup);
+    toolbarEl.appendChild(alignGroup);
+    toolbarEl.appendChild(rawGroup);
+
+    dom.appendChild(toolbarEl);
+    dom.appendChild(tableHost);
+
+    this.renderTableGrid(dom, ctx);
+    return dom;
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    const ctx = this.getCtx(dom);
+    if (!ctx) return false;
+
+    const prevRows = ctx.rows.length;
+    const prevCols = ctx.headers.length;
+    const nextCols = this.table.headers.length;
+    const nextRowsCount = this.table.rows.length;
+
+    ctx.view = view;
+    ctx.from = this.table.from;
+    ctx.to = this.table.to;
+    ctx.headers = [...this.table.headers];
+    ctx.alignments = [...this.table.alignments];
+    ctx.rows = this.table.rows.map(r => [...r]);
+
+    const pending = ctx.pendingFocus;
+    ctx.pendingFocus = null;
+
+    if (prevRows === nextRowsCount && prevCols === nextCols && !pending) {
+      // Fast surgical DOM sync preserving active cell focus & caret position
+      const activeEl = document.activeElement;
+      const cells = dom.querySelectorAll<HTMLElement>('[data-nn-row][data-nn-col]');
+      cells.forEach(cell => {
+        const r = Number(cell.getAttribute('data-nn-row'));
+        const c = Number(cell.getAttribute('data-nn-col'));
+        const expected = r === -1 ? (ctx.headers[c] ?? '') : (ctx.rows[r]?.[c] ?? '');
+        const align = ctx.alignments[c] || 'left';
+        cell.style.textAlign = align;
+        if (cell.parentElement) {
+          cell.parentElement.style.textAlign = align;
+        }
+        cell.contentEditable = view.state.readOnly ? 'false' : 'true';
+        if (cell !== activeEl) {
+          if (cell.textContent !== expected) {
+            cell.textContent = expected;
+          }
+        } else if ((cell.textContent || '').replace(/\r?\n/g, ' ') !== expected) {
+          // Sync external undo/redo changes into active cell
+          cell.textContent = expected;
+        }
+      });
+      this.updateToolbarState(ctx);
+      return true;
+    }
+
+    this.renderTableGrid(dom, ctx);
+    if (pending) {
+      queueMicrotask(() => {
+        this.focusCell(dom, pending.row, pending.col, true);
+      });
+    }
+    return true;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+export const tableField = StateField.define<TableFieldState>({
+  create(state) {
+    const tables = findAllMarkdownTables(state.doc);
+    const decorations = Decoration.set(
+      tables.map(t =>
+        Decoration.replace({
+          widget: new InteractiveTableWidget(t),
+          block: true,
+        }).range(t.from, t.to)
+      ),
+      true
+    );
+    return { rawRange: null, tables, decorations };
+  },
+  update(prev, tr) {
+    let rawRange = prev.rawRange;
+    let rawChanged = false;
+
+    if (rawRange && tr.docChanged) {
+      rawRange = {
+        from: tr.changes.mapPos(rawRange.from, -1),
+        to: tr.changes.mapPos(rawRange.to, 1),
+      };
+      rawChanged = true;
+    }
+
+    for (const eff of tr.effects) {
+      if (eff.is(setRawTableEffect)) {
+        rawRange = eff.value;
+        rawChanged = true;
+      }
+    }
+
+    if (rawRange && tr.selection) {
+      const sel = tr.state.selection.main;
+      if (sel.to < rawRange.from || sel.from > rawRange.to) {
+        rawRange = null;
+        rawChanged = true;
+      }
+    }
+
+    if (!tr.docChanged && !rawChanged) {
+      return prev;
+    }
+
+    const tables = tr.docChanged ? findAllMarkdownTables(tr.state.doc) : prev.tables;
+    const decos = tables
+      .filter(t => !(rawRange && rawRange.from <= t.to && rawRange.to >= t.from))
+      .map(t =>
+        Decoration.replace({
+          widget: new InteractiveTableWidget(t),
+          block: true,
+        }).range(t.from, t.to)
+      );
+
+    return {
+      rawRange,
+      tables,
+      decorations: Decoration.set(decos, true),
+    };
+  },
+  provide: f => EditorView.decorations.from(f, val => val.decorations),
+});
+
+class TableGridToggleWidget extends WidgetType {
+  constructor(
+    readonly from: number,
+    readonly to: number
+  ) {
+    super();
+  }
+
+  eq(other: TableGridToggleWidget) {
+    return other.from === this.from && other.to === this.to;
+  }
+
+  toDOM(view: EditorView) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-nn-table-grid-pill';
+    btn.textContent = '⊞ Grid View';
+    btn.title = 'Switch back to interactive table grid';
+    btn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetPos = Math.max(0, this.from - 1);
+      view.dispatch({
+        effects: setRawTableEffect.of(null),
+        selection: { anchor: targetPos },
+      });
+    });
+    return btn;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class TaskCheckboxWidget extends WidgetType {
+  constructor(
+    readonly checked: boolean,
+    readonly bracketFrom: number,
+    readonly bracketTo: number
+  ) {
+    super();
+  }
+
+  eq(other: TaskCheckboxWidget) {
+    return (
+      other.checked === this.checked &&
+      other.bracketFrom === this.bracketFrom &&
+      other.bracketTo === this.bracketTo
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cm-nn-checkbox-widget';
+    btn.setAttribute('data-checked', this.checked ? 'true' : 'false');
+    btn.setAttribute('aria-label', this.checked ? 'Mark task incomplete' : 'Mark task complete');
+    btn.innerHTML = this.checked
+      ? '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>'
+      : '';
+
+    btn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (view.state.readOnly) return;
+      const currentText = view.state.sliceDoc(this.bracketFrom, this.bracketTo);
+      if (!/^\[[ xX]\]$/.test(currentText)) return;
+      const nextText = this.checked ? '[ ]' : '[x]';
+      view.dispatch({
+        changes: { from: this.bracketFrom, to: this.bracketTo, insert: nextText },
+      });
+    });
+
+    return btn;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class BulletWidget extends WidgetType {
+  constructor(readonly depth: number) {
+    super();
+  }
+
+  eq(other: BulletWidget) {
+    return other.depth === this.depth;
+  }
+
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-nn-bullet-dot';
+    span.setAttribute('data-depth', String(Math.min(this.depth, 3)));
+    span.textContent = this.depth % 3 === 1 ? '◦' : this.depth % 3 === 2 ? '▪' : '•';
+    return span;
+  }
+}
+
+class HrDividerWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+
+  toDOM() {
+    const wrap = document.createElement('span');
+    wrap.className = 'cm-nn-hr-widget';
+    const line = document.createElement('span');
+    line.className = 'cm-nn-hr-bar';
+    wrap.appendChild(line);
+    return wrap;
+  }
+}
+
+class CodeFenceHeaderWidget extends WidgetType {
+  constructor(
+    readonly lang: string,
+    readonly codeText: string,
+    readonly lineFrom: number
+  ) {
+    super();
+  }
+
+  eq(other: CodeFenceHeaderWidget) {
+    return (
+      other.lang === this.lang &&
+      other.codeText === this.codeText &&
+      other.lineFrom === this.lineFrom
+    );
+  }
+
+  toDOM(view: EditorView) {
+    const bar = document.createElement('span');
+    bar.className = 'cm-nn-codeblock-header';
+
+    const badge = document.createElement('span');
+    badge.className = 'cm-nn-code-lang-badge';
+    badge.textContent = this.lang || 'code';
+    bar.appendChild(badge);
+
+    const actions = document.createElement('span');
+    actions.className = 'cm-nn-codeblock-actions';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'cm-nn-code-copy-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.title = 'Copy code block';
+    copyBtn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      void navigator.clipboard?.writeText(this.codeText);
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1400);
+    });
+    actions.appendChild(copyBtn);
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'cm-nn-code-copy-btn';
+    editBtn.textContent = '</>';
+    editBtn.title = 'Edit fence syntax';
+    editBtn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      view.focus();
+      view.dispatch({ selection: { anchor: this.lineFrom } });
+    });
+    actions.appendChild(editBtn);
+
+    bar.appendChild(actions);
+    return bar;
+  }
+
+  ignoreEvent() {
+    return true;
+  }
+}
+
+class CodeFenceFooterWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+
+  toDOM() {
+    const cap = document.createElement('span');
+    cap.className = 'cm-nn-codeblock-footer';
+    return cap;
+  }
+}
+
+interface ImageWidgetCtx {
+  view: EditorView;
+  alt: string;
+  src: string;
+  title?: string;
+  from: number;
+  to: number;
+  isStandaloneLine: boolean;
+}
+
+class InlineImageWidget extends WidgetType {
+  constructor(
+    readonly alt: string,
+    readonly src: string,
+    readonly title: string | undefined,
+    readonly from: number,
+    readonly to: number,
+    readonly isStandaloneLine: boolean
+  ) {
+    super();
+  }
+
+  eq(other: InlineImageWidget): boolean {
+    return (
+      other.alt === this.alt &&
+      other.src === this.src &&
+      other.title === this.title &&
+      other.isStandaloneLine === this.isStandaloneLine
+    );
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const card = document.createElement('span');
+    card.className = this.isStandaloneLine
+      ? 'cm-nn-image-card cm-nn-image-card-block'
+      : 'cm-nn-image-card cm-nn-image-card-inline';
+
+    const ctx: ImageWidgetCtx = {
+      view,
+      alt: this.alt,
+      src: this.src,
+      title: this.title,
+      from: this.from,
+      to: this.to,
+      isStandaloneLine: this.isStandaloneLine,
+    };
+    (card as unknown as { __nnImgCtx?: ImageWidgetCtx }).__nnImgCtx = ctx;
+
+    const getCtx = () =>
+      (card as unknown as { __nnImgCtx?: ImageWidgetCtx }).__nnImgCtx || ctx;
+
+    const img = document.createElement('img');
+    img.className = 'cm-nn-image-img';
+    img.alt = this.alt || 'image';
+    if (this.title) img.title = this.title;
+    img.loading = 'lazy';
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = 'cm-nn-image-status';
+    statusBadge.style.display = 'none';
+
+    const hoverBar = document.createElement('span');
+    hoverBar.className = 'cm-nn-image-hoverbar';
+
+    const labelSpan = document.createElement('span');
+    labelSpan.className = 'cm-nn-image-label';
+    labelSpan.textContent = this.alt && this.alt !== 'image' ? this.alt : 'Image';
+    hoverBar.appendChild(labelSpan);
+
+    const btnWrap = document.createElement('span');
+    btnWrap.className = 'cm-nn-image-btns';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'cm-nn-image-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.title = 'Copy Markdown image link';
+    copyBtn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const c = getCtx();
+      const snippet = `![${c.alt}](${c.src})`;
+      void navigator.clipboard?.writeText(snippet);
+      copyBtn.textContent = 'Copied!';
+      setTimeout(() => {
+        copyBtn.textContent = 'Copy';
+      }, 1400);
+    });
+    btnWrap.appendChild(copyBtn);
+
+    const rawBtn = document.createElement('button');
+    rawBtn.type = 'button';
+    rawBtn.className = 'cm-nn-image-btn';
+    rawBtn.textContent = '</> Raw';
+    rawBtn.title = 'Show raw Markdown syntax';
+    rawBtn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const c = getCtx();
+      c.view.focus();
+      c.view.dispatch({
+        selection: { anchor: Math.min(c.from, c.view.state.doc.length) },
+      });
+    });
+    btnWrap.appendChild(rawBtn);
+
+    if (!view.state.readOnly) {
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'cm-nn-image-btn cm-nn-image-btn-danger';
+      removeBtn.textContent = 'Remove';
+      removeBtn.title = 'Remove image from note';
+      removeBtn.addEventListener('mousedown', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const c = getCtx();
+        if (c.view.state.readOnly) return;
+        const doc = c.view.state.doc;
+        let delFrom = Math.max(0, Math.min(c.from, doc.length));
+        let delTo = Math.max(delFrom, Math.min(c.to, doc.length));
+        if (c.isStandaloneLine) {
+          const line = doc.lineAt(delFrom);
+          delFrom = line.from;
+          delTo = line.to < doc.length ? line.to + 1 : line.to;
+        }
+        c.view.focus();
+        c.view.dispatch({
+          changes: { from: delFrom, to: delTo, insert: '' },
+          selection: { anchor: delFrom },
+        });
+      });
+      btnWrap.appendChild(removeBtn);
+    }
+
+    hoverBar.appendChild(btnWrap);
+
+    img.addEventListener('dblclick', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const c = getCtx();
+      c.view.focus();
+      c.view.dispatch({
+        selection: { anchor: Math.min(c.from, c.view.state.doc.length) },
+      });
+    });
+
+    img.addEventListener('load', () => {
+      statusBadge.style.display = 'none';
+      img.style.display = '';
+      getCtx().view.requestMeasure();
+    });
+
+    img.addEventListener('error', () => {
+      img.style.display = 'none';
+      statusBadge.style.display = 'inline-flex';
+      statusBadge.textContent = `Missing image${this.alt ? ` (${this.alt})` : ''}`;
+      getCtx().view.requestMeasure();
+    });
+
+    card.appendChild(img);
+    card.appendChild(statusBadge);
+    card.appendChild(hoverBar);
+
+    const trimmedSrc = (this.src || '').trim();
+    const imageId = extractImageIdFromUri(trimmedSrc);
+    if (imageId) {
+      const cached = getCachedImageObjectUrl(imageId);
+      if (cached) {
+        img.src = cached;
+      } else {
+        statusBadge.style.display = 'inline-flex';
+        statusBadge.textContent = 'Loading image…';
+        void resolveImageUrl(trimmedSrc).then(resolved => {
+          if (!card.isConnected) return;
+          if (resolved) {
+            img.src = resolved;
+          } else {
+            img.style.display = 'none';
+            statusBadge.style.display = 'inline-flex';
+            statusBadge.textContent = `Missing local image${this.alt ? ` (${this.alt})` : ''}`;
+            getCtx().view.requestMeasure();
+          }
+        });
+      }
+    } else if (
+      /^https?:\/\//i.test(trimmedSrc) ||
+      /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i.test(trimmedSrc) ||
+      trimmedSrc.startsWith('blob:')
+    ) {
+      img.src = trimmedSrc;
+    } else {
+      img.style.display = 'none';
+      statusBadge.style.display = 'inline-flex';
+      statusBadge.textContent = `Unsupported image URI (${trimmedSrc})`;
+    }
+
+    return card;
+  }
+
+  updateDOM(dom: HTMLElement, view: EditorView): boolean {
+    const existing = (dom as unknown as { __nnImgCtx?: ImageWidgetCtx }).__nnImgCtx;
+    if (!existing) return false;
+    existing.view = view;
+    existing.from = this.from;
+    existing.to = this.to;
+    return true;
+  }
+
+  ignoreEvent(): boolean {
+    return true;
+  }
+}
+
+function getActiveCursorLines(view: EditorView): Set<number> {
+  const activeLines = new Set<number>();
+  const doc = view.state.doc;
+  for (const range of view.state.selection.ranges) {
+    const startLine = doc.lineAt(range.from).number;
+    const endLine = doc.lineAt(range.to).number;
+    for (let ln = startLine; ln <= endLine; ln++) {
+      activeLines.add(ln);
+    }
+  }
+  return activeLines;
+}
+
+interface OccupiedSpan {
+  from: number;
+  to: number;
+}
+
+function overlaps(spans: OccupiedSpan[], from: number, to: number): boolean {
+  return spans.some(s => from < s.to && to > s.from);
+}
+
+function addInlineDecorations(
+  lineFrom: number,
+  text: string,
+  startOffset: number,
+  ranges: Range<Decoration>[]
+) {
+  const occupied: OccupiedSpan[] = [];
+
+  // 1. Inline code (`...`) first so delimiters inside code aren't parsed as formatting
+  const codeRe = /`([^`\n]+)`/g;
+  let m: RegExpExecArray | null;
+  while ((m = codeRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 1));
+    ranges.push(Decoration.mark({ class: 'cm-nn-inline-code' }).range(absFrom + 1, absTo - 1));
+    ranges.push(Decoration.replace({}).range(absTo - 1, absTo));
+  }
+
+  // 2. Inline Images ![alt](url) mixed with text
+  const inlineImgRe = /!\[([^\]]*)\]\(([^)\n\s]+)(?:\s+"([^"]*)")?\)/g;
+  while ((m = inlineImgRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(
+      Decoration.replace({
+        widget: new InlineImageWidget(m[1] || '', m[2] || '', m[3], absFrom, absTo, false),
+      }).range(absFrom, absTo)
+    );
+  }
+
+  // 3. Bold (**...**)
+  const boldRe = /\*\*([^*\n]+?)\*\*/g;
+  while ((m = boldRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 2));
+    ranges.push(Decoration.mark({ class: 'cm-nn-strong' }).range(absFrom + 2, absTo - 2));
+    ranges.push(Decoration.replace({}).range(absTo - 2, absTo));
+  }
+
+  // 4. Italic (*...* excluding **)
+  const italicRe = /(?<!\*)\*([^*\n]+?)\*(?!\*)/g;
+  while ((m = italicRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 1));
+    ranges.push(Decoration.mark({ class: 'cm-nn-em' }).range(absFrom + 1, absTo - 1));
+    ranges.push(Decoration.replace({}).range(absTo - 1, absTo));
+  }
+
+  // 5. Strikethrough (~~...~~)
+  const strikeRe = /~~([^~\n]+?)~~/g;
+  while ((m = strikeRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 2));
+    ranges.push(Decoration.mark({ class: 'cm-nn-strike' }).range(absFrom + 2, absTo - 2));
+    ranges.push(Decoration.replace({}).range(absTo - 2, absTo));
+  }
+
+  // 6. Highlight (==...==)
+  const hlRe = /==([^=\n]+?)==/g;
+  while ((m = hlRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 2));
+    ranges.push(Decoration.mark({ class: 'cm-nn-highlight' }).range(absFrom + 2, absTo - 2));
+    ranges.push(Decoration.replace({}).range(absTo - 2, absTo));
+  }
+
+  // 7. WikiLinks ([[Title]])
+  const wikiRe = /\[\[([^\]\n]+?)\]\]/g;
+  while ((m = wikiRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 2));
+    ranges.push(Decoration.mark({ class: 'cm-nn-wikilink' }).range(absFrom + 2, absTo - 2));
+    ranges.push(Decoration.replace({}).range(absTo - 2, absTo));
+  }
+
+  // 8. Markdown links ([label](url)) - ignore images (![alt](url))
+  const linkRe = /(?<!!)\[([^\]\n]+)\]\(([^)\n]+)\)/g;
+  while ((m = linkRe.exec(text)) !== null) {
+    if (m.index < startOffset) continue;
+    const absFrom = lineFrom + m.index;
+    const absTo = absFrom + m[0].length;
+    if (overlaps(occupied, absFrom, absTo)) continue;
+    occupied.push({ from: absFrom, to: absTo });
+    const labelEnd = absFrom + 1 + m[1].length;
+    ranges.push(Decoration.replace({}).range(absFrom, absFrom + 1));
+    ranges.push(Decoration.mark({ class: 'cm-nn-link' }).range(absFrom + 1, labelEnd));
+    ranges.push(Decoration.replace({}).range(labelEnd, absTo));
+  }
+}
+
+interface FenceInfo {
+  openLine: number;
+  closeLine: number | null;
+  lang: string;
+  codeText: string;
+}
+
+function scanFences(doc: Text, upToLine: number): Map<number, FenceInfo> {
+  const lineToFence = new Map<number, FenceInfo>();
+  let current: { openLine: number; lang: string; lines: string[] } | null = null;
+
+  for (let ln = 1; ln <= doc.lines; ln++) {
+    const trimmed = doc.line(ln).text.trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      if (!current) {
+        const lang = trimmed.slice(3).trim();
+        current = { openLine: ln, lang, lines: [] };
+      } else {
+        const info: FenceInfo = {
+          openLine: current.openLine,
+          closeLine: ln,
+          lang: current.lang,
+          codeText: current.lines.join('\n'),
+        };
+        for (let k = current.openLine; k <= ln; k++) {
+          lineToFence.set(k, info);
+        }
+        current = null;
+        if (ln >= upToLine) break;
+      }
+    } else if (current) {
+      current.lines.push(doc.line(ln).text);
+    } else if (ln > upToLine) {
+      break;
+    }
+  }
+
+  if (current) {
+    const info: FenceInfo = {
+      openLine: current.openLine,
+      closeLine: null,
+      lang: current.lang,
+      codeText: current.lines.join('\n'),
+    };
+    for (let k = current.openLine; k <= doc.lines; k++) {
+      lineToFence.set(k, info);
+    }
+  }
+
+  return lineToFence;
+}
+
+function buildLiveMarkdownDecorations(view: EditorView): DecorationSet {
+  const ranges: Range<Decoration>[] = [];
+  const doc = view.state.doc;
+  const activeLines = getActiveCursorLines(view);
+
+  const tableState = view.state.field(tableField, false);
+  const replacedTableRanges = (tableState?.tables || []).filter(
+    t => !(tableState?.rawRange && tableState.rawRange.from <= t.to && tableState.rawRange.to >= t.from)
+  );
+  const rawTableHeaderLines = new Set<number>();
+  if (tableState?.rawRange) {
+    for (const t of tableState.tables) {
+      if (tableState.rawRange.from <= t.to && tableState.rawRange.to >= t.from) {
+        rawTableHeaderLines.add(doc.lineAt(t.from).number);
+      }
+    }
+  }
+
+  const isInsideReplacedTable = (lineFrom: number, lineTo: number) =>
+    replacedTableRanges.some(t => lineFrom >= t.from && lineTo <= t.to);
+
+  const lastVisiblePos = view.visibleRanges.reduce((max, r) => Math.max(max, r.to), 0);
+  const lastVisibleLine = doc.lineAt(Math.min(lastVisiblePos, doc.length)).number;
+
+  const visibleLineSet = new Set<number>();
+  for (const r of view.visibleRanges) {
+    const startLn = doc.lineAt(r.from).number;
+    const endLn = doc.lineAt(r.to).number;
+    for (let ln = startLn; ln <= endLn; ln++) {
+      visibleLineSet.add(ln);
+    }
+  }
+
+  const fenceMap = scanFences(doc, lastVisibleLine);
+
+  for (const ln of visibleLineSet) {
+    if (ln < 1 || ln > doc.lines) continue;
+    const line = doc.line(ln);
+    if (isInsideReplacedTable(line.from, line.to)) continue;
+
+    // Show "⊞ Grid View" pill on raw-mode table header lines
+    if (rawTableHeaderLines.has(ln) && tableState?.rawRange) {
+      ranges.push(
+        Decoration.widget({
+          widget: new TableGridToggleWidget(tableState.rawRange.from, tableState.rawRange.to),
+          side: 1,
+        }).range(line.to)
+      );
+      continue;
+    }
+
+    const fence = fenceMap.get(ln);
+    if (fence) {
+      if (ln === fence.openLine) {
+        ranges.push(Decoration.line({ class: 'cm-nn-codeblock-line cm-nn-codeblock-open' }).range(line.from));
+        if (!activeLines.has(ln)) {
+          ranges.push(
+            Decoration.replace({
+              widget: new CodeFenceHeaderWidget(fence.lang, fence.codeText, line.from),
+            }).range(line.from, line.to)
+          );
+        }
+      } else if (fence.closeLine === ln) {
+        ranges.push(Decoration.line({ class: 'cm-nn-codeblock-line cm-nn-codeblock-close' }).range(line.from));
+        if (!activeLines.has(ln)) {
+          ranges.push(
+            Decoration.replace({
+              widget: new CodeFenceFooterWidget(),
+            }).range(line.from, line.to)
+          );
+        }
+      } else {
+        ranges.push(Decoration.line({ class: 'cm-nn-codeblock-line' }).range(line.from));
+      }
+      continue;
+    }
+
+    const text = line.text;
+
+    // Blockquotes (> quote): always display left accent bar even when editing
+    const quoteMatch = text.match(/^(\s*>\s?)(.*)$/);
+    if (quoteMatch) {
+      ranges.push(Decoration.line({ class: 'cm-nn-quote-line' }).range(line.from));
+      if (!activeLines.has(ln)) {
+        const markerLen = quoteMatch[1].length;
+        if (markerLen > 0) {
+          ranges.push(Decoration.replace({}).range(line.from, line.from + markerLen));
+        }
+        const calloutMatch = quoteMatch[2].match(/^(\[![A-Z]+\])/);
+        if (calloutMatch) {
+          const tagFrom = line.from + markerLen;
+          ranges.push(
+            Decoration.mark({ class: 'cm-nn-callout-tag' }).range(tagFrom, tagFrom + calloutMatch[1].length)
+          );
+        }
+        addInlineDecorations(line.from, text, markerLen, ranges);
+      }
+      continue;
+    }
+
+    // Active cursor line reveals raw Markdown syntax
+    if (activeLines.has(ln)) continue;
+
+    // Horizontal rules (---, ***, ___)
+    if (/^\s*(?:---|\*\*\*|___)\s*$/.test(text)) {
+      ranges.push(
+        Decoration.replace({
+          widget: new HrDividerWidget(),
+        }).range(line.from, line.to)
+      );
+      continue;
+    }
+
+    // Standalone image line: ![alt](src)
+    const standaloneImgMatch = text.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)\s*$/);
+    if (standaloneImgMatch) {
+      ranges.push(
+        Decoration.replace({
+          widget: new InlineImageWidget(
+            standaloneImgMatch[1] || '',
+            standaloneImgMatch[2] || '',
+            standaloneImgMatch[3],
+            line.from,
+            line.to,
+            true
+          ),
+        }).range(line.from, line.to)
+      );
+      continue;
+    }
+
+    // Headings (# .. ######)
+    const headingMatch = text.match(/^(#{1,6})\s+(.+)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const prefixLen = level + 1;
+      const cls = level === 1 ? 'cm-nn-h1' : level === 2 ? 'cm-nn-h2' : 'cm-nn-h3';
+      ranges.push(Decoration.replace({}).range(line.from, line.from + prefixLen));
+      if (line.to > line.from + prefixLen) {
+        ranges.push(Decoration.mark({ class: cls }).range(line.from + prefixLen, line.to));
+      }
+      addInlineDecorations(line.from, text, prefixLen, ranges);
+      continue;
+    }
+
+    // Task checkboxes (- [ ] or - [x])
+    const taskMatch = text.match(/^(\s*)([-*+]\s+)(\[[ xX]\])(\s*)(.*)$/);
+    if (taskMatch) {
+      const indentLen = taskMatch[1].length;
+      const bulletLen = taskMatch[2].length;
+      const bracketFrom = line.from + indentLen + bulletLen;
+      const bracketTo = bracketFrom + 3;
+      const checked = taskMatch[3].toLowerCase() === '[x]';
+
+      ranges.push(Decoration.replace({}).range(line.from + indentLen, bracketFrom));
+      ranges.push(
+        Decoration.replace({
+          widget: new TaskCheckboxWidget(checked, bracketFrom, bracketTo),
+        }).range(bracketFrom, bracketTo)
+      );
+
+      const contentOffset = indentLen + bulletLen + 3 + taskMatch[4].length;
+      if (checked && line.to > line.from + contentOffset) {
+        ranges.push(Decoration.mark({ class: 'cm-nn-task-done' }).range(line.from + contentOffset, line.to));
+      }
+      addInlineDecorations(line.from, text, contentOffset, ranges);
+      continue;
+    }
+
+    // Unordered bullet lists (- item, * item, + item)
+    const bulletMatch = text.match(/^(\s*)([-*+])(\s+)(.*)$/);
+    if (bulletMatch) {
+      const indentLen = bulletMatch[1].length;
+      const depth = Math.floor(indentLen / 2);
+      const markerFrom = line.from + indentLen;
+      const markerTo = markerFrom + bulletMatch[2].length;
+      ranges.push(
+        Decoration.replace({
+          widget: new BulletWidget(depth),
+        }).range(markerFrom, markerTo)
+      );
+      const contentOffset = indentLen + bulletMatch[2].length + bulletMatch[3].length;
+      addInlineDecorations(line.from, text, contentOffset, ranges);
+      continue;
+    }
+
+    // Ordered list marker styling (1. item)
+    const orderedMatch = text.match(/^(\s*)(\d+[.)])(\s+)(.*)$/);
+    if (orderedMatch) {
+      const indentLen = orderedMatch[1].length;
+      const markerFrom = line.from + indentLen;
+      const markerTo = markerFrom + orderedMatch[2].length;
+      ranges.push(Decoration.mark({ class: 'cm-nn-ordered-marker' }).range(markerFrom, markerTo));
+      const contentOffset = indentLen + orderedMatch[2].length + orderedMatch[3].length;
+      addInlineDecorations(line.from, text, contentOffset, ranges);
+      continue;
+    }
+
+    // Normal inline formatting
+    addInlineDecorations(line.from, text, 0, ranges);
+  }
+
+  return Decoration.set(ranges, true);
+}
+
+const liveMarkdownPlugin = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+
+    constructor(view: EditorView) {
+      this.decorations = buildLiveMarkdownDecorations(view);
+    }
+
+    update(update: ViewUpdate) {
+      const rawToggled = update.transactions.some(tr =>
+        tr.effects.some(eff => eff.is(setRawTableEffect))
+      );
+      if (update.docChanged || update.selectionSet || update.viewportChanged || rawToggled) {
+        this.decorations = buildLiveMarkdownDecorations(update.view);
+      }
+    }
+  },
+  {
+    decorations: v => v.decorations,
+  }
+);
+
+export const liveMarkdownExtension: Extension = [tableField, liveMarkdownPlugin];

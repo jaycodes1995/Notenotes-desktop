@@ -30,6 +30,7 @@ import {
   Keyboard,
   Brackets,
   Asterisk,
+  MoreHorizontal,
   X,
 } from 'lucide-react';
 import { HotstringMap, ShortcutActionId, ShortcutMap } from '../types/note';
@@ -63,11 +64,9 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
   showFindReplace,
   onToggleFindReplace,
 }) => {
-  const [popover, setPopover] = useState<'link' | 'image' | 'table' | null>(null);
+  const [popover, setPopover] = useState<'link' | 'image' | 'more' | null>(null);
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('https://');
-  const [tableRows, setTableRows] = useState(3);
-  const [tableCols, setTableCols] = useState(3);
 
   const tip = (label: string, shortcutId?: ShortcutActionId) => {
     if (!shortcutId) return label;
@@ -94,9 +93,15 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
     setPopover(null);
   };
 
+  const runMoreCommand = (cmd: RichMarkdownCommand) => {
+    onCommand(cmd);
+    setPopover(null);
+  };
+
   return (
-    <div className="bg-zinc-900/70 border-b border-zinc-800 px-3 py-1.5 relative shrink-0 select-none">
-      <div className="flex items-center flex-wrap gap-0.5 text-xs">
+    <div className="bg-zinc-900/70 border-b border-zinc-800 px-3 py-1 relative shrink-0 select-none">
+      {/* Single clean horizontal formatting bar */}
+      <div className="flex items-center flex-nowrap gap-0.5 text-xs overflow-x-auto">
         {/* Headings */}
         <button type="button" disabled={disabled} onClick={() => onCommand('h1')} className={btnCls} title={tip('Heading 1', 'md.h1')}>
           <Heading1 size={14} />
@@ -108,7 +113,7 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           <Heading3 size={14} />
         </button>
 
-        <div className="w-px h-4 bg-zinc-800 mx-1" />
+        <div className="w-px h-4 bg-zinc-800 mx-1 shrink-0" />
 
         {/* Inline Rich Formatting */}
         <button type="button" disabled={disabled} onClick={() => onCommand('bold')} className={btnCls} title={tip('Bold', 'md.bold')}>
@@ -126,14 +131,8 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
         <button type="button" disabled={disabled} onClick={() => onCommand('inlineCode')} className={btnCls} title={tip('Inline Code', 'md.inlineCode')}>
           <Code size={14} />
         </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('subscript')} className={btnCls} title={tip('Subscript ~sub~', 'md.subscript')}>
-          <Subscript size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('superscript')} className={btnCls} title={tip('Superscript ^sup^', 'md.superscript')}>
-          <Superscript size={14} />
-        </button>
 
-        <div className="w-px h-4 bg-zinc-800 mx-1" />
+        <div className="w-px h-4 bg-zinc-800 mx-1 shrink-0" />
 
         {/* Lists & Blocks */}
         <button type="button" disabled={disabled} onClick={() => onCommand('bulletList')} className={btnCls} title={tip('Bulleted List', 'md.bulletList')}>
@@ -145,28 +144,16 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
         <button type="button" disabled={disabled} onClick={() => onCommand('checkbox')} className={btnCls} title={tip('Task Checkbox', 'md.checkbox')}>
           <CheckSquare size={14} />
         </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('indent')} className={btnCls} title="Indent Line">
-          <Indent size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('outdent')} className={btnCls} title="Outdent Line">
-          <Outdent size={14} />
-        </button>
         <button type="button" disabled={disabled} onClick={() => onCommand('blockquote')} className={btnCls} title={tip('Blockquote', 'md.blockquote')}>
           <Quote size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('callout')} className={btnCls} title={tip('Callout [!NOTE]', 'md.callout')}>
-          <AlertCircle size={14} />
         </button>
         <button type="button" disabled={disabled} onClick={() => onCommand('codeBlock')} className={btnCls} title={tip('Code Block', 'md.codeBlock')}>
           <FileCode2 size={14} />
         </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('hr')} className={btnCls} title={tip('Horizontal Divider ---', 'md.hr')}>
-          <Minus size={14} />
-        </button>
 
-        <div className="w-px h-4 bg-zinc-800 mx-1" />
+        <div className="w-px h-4 bg-zinc-800 mx-1 shrink-0" />
 
-        {/* Links, Tables, Math, Mermaid & Joplin Inserts */}
+        {/* Links, Image, Table & Overflow More Menu */}
         <button
           type="button"
           disabled={disabled}
@@ -199,31 +186,31 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
         <button
           type="button"
           disabled={disabled}
-          onClick={() => setPopover(popover === 'table' ? null : 'table')}
-          className={`${btnCls} ${popover === 'table' ? 'bg-zinc-800 text-cyan-400' : ''}`}
-          title={tip('Insert Table', 'md.table')}
+          onClick={() => {
+            setPopover(null);
+            onCommand('table', { rows: 3, cols: 3 });
+          }}
+          className={btnCls}
+          title={tip('Insert 3×3 Table', 'md.table')}
         >
           <Table size={14} />
         </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('mathBlock')} className={btnCls} title={tip('Math / KaTeX Block $$', 'md.mathBlock')}>
-          <Sigma size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('mermaid')} className={btnCls} title={tip('Mermaid Diagram', 'md.mermaid')}>
-          <GitBranch size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('footnote')} className={btnCls} title={tip('Insert Footnote [^1]', 'md.footnote')}>
-          <Asterisk size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('toc')} className={btnCls} title={tip('Insert [TOC]', 'md.toc')}>
-          <ListTree size={14} />
-        </button>
-        <button type="button" disabled={disabled} onClick={() => onCommand('timestamp')} className={btnCls} title={tip('Insert Date & Time', 'md.timestamp')}>
-          <CalendarClock size={14} />
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => setPopover(popover === 'more' ? null : 'more')}
+          className={`${btnCls} flex items-center gap-1 px-1.5 ${popover === 'more' ? 'bg-zinc-800 text-cyan-400' : ''}`}
+          title="More formatting & blocks (type / for slash commands)"
+        >
+          <MoreHorizontal size={14} />
         </button>
 
-        <div className="flex-1" />
+        <div className="flex-1 min-w-[8px]" />
 
-        {/* Find & Customize Shortcuts */}
+        {/* Find & Shortcuts */}
+        <span className="hidden lg:inline text-[10px] text-zinc-500 mr-2 shrink-0">
+          Type <span className="font-mono text-zinc-400">/</span> for commands
+        </span>
         <button
           type="button"
           onClick={onToggleFindReplace}
@@ -236,16 +223,58 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           type="button"
           onClick={onOpenShortcutsModal}
           className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-cyan-400 flex items-center gap-1 text-[11px] transition shrink-0"
-          title={tip('Customize Rich Markdown Shortcuts', 'app.openOptions')}
+          title={tip('Customize Preferences & Shortcuts', 'app.openOptions')}
         >
           <Keyboard size={13} />
           <span className="hidden xl:inline">Shortcuts</span>
         </button>
       </div>
 
+      {/* Overflow Secondary Formatting Popover */}
+      {popover === 'more' && (
+        <div className="mt-1.5 p-2 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-1 text-xs shadow-xl">
+          <button type="button" onClick={() => runMoreCommand('callout')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <AlertCircle size={13} className="text-cyan-400" /> Callout
+          </button>
+          <button type="button" onClick={() => runMoreCommand('hr')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Minus size={13} /> Divider
+          </button>
+          <button type="button" onClick={() => runMoreCommand('mathBlock')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Sigma size={13} /> Math Block
+          </button>
+          <button type="button" onClick={() => runMoreCommand('mermaid')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <GitBranch size={13} /> Mermaid
+          </button>
+          <button type="button" onClick={() => runMoreCommand('footnote')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Asterisk size={13} /> Footnote
+          </button>
+          <button type="button" onClick={() => runMoreCommand('toc')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <ListTree size={13} /> [TOC]
+          </button>
+          <button type="button" onClick={() => runMoreCommand('timestamp')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <CalendarClock size={13} /> Timestamp
+          </button>
+          <button type="button" onClick={() => runMoreCommand('subscript')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Subscript size={13} /> Subscript
+          </button>
+          <button type="button" onClick={() => runMoreCommand('superscript')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Superscript size={13} /> Superscript
+          </button>
+          <button type="button" onClick={() => runMoreCommand('indent')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Indent size={13} /> Indent
+          </button>
+          <button type="button" onClick={() => runMoreCommand('outdent')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
+            <Outdent size={13} /> Outdent
+          </button>
+          <button type="button" onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white ml-auto">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
       {/* Inline Popovers for Link / Image / Table */}
       {popover === 'link' && (
-        <div className="mt-2 p-2.5 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-2 text-xs">
+        <div className="mt-1.5 p-2 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-2 text-xs">
           <input
             type="text"
             placeholder="Label (optional)"
@@ -276,7 +305,7 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
       )}
 
       {popover === 'image' && (
-        <div className="mt-2 p-2.5 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-2 text-xs">
+        <div className="mt-1.5 p-2 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-2 text-xs">
           <input
             type="text"
             placeholder="Alt text"
@@ -311,45 +340,6 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
             />
           </label>
           <button onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white">
-            <X size={14} />
-          </button>
-        </div>
-      )}
-
-      {popover === 'table' && (
-        <div className="mt-2 p-2.5 bg-zinc-950 border border-zinc-800 rounded-lg flex items-center gap-3 text-xs">
-          <label className="flex items-center gap-1.5 text-zinc-300">
-            Rows
-            <input
-              type="number"
-              min={2}
-              max={20}
-              value={tableRows}
-              onChange={e => setTableRows(Math.max(2, Number(e.target.value)))}
-              className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-white w-16"
-            />
-          </label>
-          <label className="flex items-center gap-1.5 text-zinc-300">
-            Cols
-            <input
-              type="number"
-              min={1}
-              max={12}
-              value={tableCols}
-              onChange={e => setTableCols(Math.max(1, Number(e.target.value)))}
-              className="bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-white w-16"
-            />
-          </label>
-          <button
-            onClick={() => {
-              onCommand('table', { rows: tableRows, cols: tableCols });
-              setPopover(null);
-            }}
-            className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1 rounded font-medium"
-          >
-            Insert {tableRows}×{tableCols} Table
-          </button>
-          <button onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white ml-auto">
             <X size={14} />
           </button>
         </div>
