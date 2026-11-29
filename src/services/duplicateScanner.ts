@@ -222,6 +222,7 @@ export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCle
   const hashesById = await resolveHashesFast(eligible);
 
   const parent = eligible.map((_, idx) => idx);
+  const componentDriveIds = eligible.map((n) => (n.driveFileId ? new Set([n.driveFileId]) : new Set<string>()));
   const find = (x: number): number => {
     while (parent[x] !== x) {
       parent[x] = parent[parent[x]];
@@ -232,7 +233,18 @@ export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCle
   const union = (a: number, b: number) => {
     const ra = find(a);
     const rb = find(b);
-    if (ra !== rb) parent[rb] = ra;
+    if (ra === rb) return;
+    const drivesA = componentDriveIds[ra];
+    const drivesB = componentDriveIds[rb];
+    if (drivesA.size > 0 && drivesB.size > 0) {
+      for (const id of drivesB) {
+        if (!drivesA.has(id)) return;
+      }
+    }
+    parent[rb] = ra;
+    for (const id of drivesB) {
+      drivesA.add(id);
+    }
   };
 
   const byHash = new Map<string, number[]>();
@@ -257,12 +269,16 @@ export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCle
 
   for (const idxs of byHash.values()) {
     if (idxs.length > 1) {
-      for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+      for (let i = 1; i < idxs.length; i++) {
+        for (let j = 0; j < i; j++) union(idxs[j], idxs[i]);
+      }
     }
   }
   for (const idxs of byTitleAndFolder.values()) {
     if (idxs.length > 1) {
-      for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+      for (let i = 1; i < idxs.length; i++) {
+        for (let j = 0; j < i; j++) union(idxs[j], idxs[i]);
+      }
     }
   }
 

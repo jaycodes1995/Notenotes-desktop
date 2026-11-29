@@ -12,6 +12,7 @@ function hashString(str: string): number {
 export interface ParseMarkdownOptions {
   preserveNotebook?: boolean;
   uniqueSeed?: string;
+  explicitId?: string;
 }
 
 export function parseMarkdownToNote(
@@ -88,9 +89,14 @@ export function parseMarkdownToNote(
     }
   }
 
-  const safeIdBase = `${notebook}_${title}`.toLowerCase().replace(/[^a-z0-9]+/g, '_');
   const seed = options?.uniqueSeed || `${fallbackTitle}::${notebook}`;
-  const id = `${sourcePrefix}_${safeIdBase}_${Math.abs(hashString(seed)).toString(36)}`.slice(0, 64);
+  const hashSuffix = Math.abs(hashString(seed)).toString(36);
+  const maxSlugLen = Math.max(8, 62 - sourcePrefix.length - hashSuffix.length);
+  const safeIdBase = `${notebook}_${title}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .slice(0, maxSlugLen);
+  const id = options?.explicitId || `${sourcePrefix}_${safeIdBase}_${hashSuffix}`;
 
   return {
     id,

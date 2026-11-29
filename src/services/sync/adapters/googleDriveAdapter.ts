@@ -640,9 +640,11 @@ export async function scanDriveDirectoryForImport(
           const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
           const parsed = parseMarkdownToNote(text, fallbackTitle, item.notebook, 'gdrive', item.modifiedTime, {
             preserveNotebook: true,
-            uniqueSeed: `gdrive_${item.id}:::${item.notebook}/${item.name}`,
+            explicitId: `gdrive_${item.id}`,
+            uniqueSeed: `gdrive_${item.id}`,
           });
           parsed.driveFileId = item.id;
+          parsed.notebook = item.notebook;
           discoveredFolders.add(parsed.notebook);
           importedNotes.push(parsed);
         } else {
@@ -709,9 +711,11 @@ export async function importSpecificDriveFiles(
           const fallbackTitle = item.name.replace(/\.(md|markdown|mdown|mkd)$/i, '').trim() || 'Untitled Note';
           const parsed = parseMarkdownToNote(text, fallbackTitle, targetNotebook, 'gdrive', item.modifiedTime, {
             preserveNotebook: true,
-            uniqueSeed: `gdrive_${item.id}:::${targetNotebook}/${item.name}`,
+            explicitId: `gdrive_${item.id}`,
+            uniqueSeed: `gdrive_${item.id}`,
           });
           parsed.driveFileId = item.id;
+          parsed.notebook = targetNotebook;
           importedNotes.push(parsed);
         } else {
           failedCount++;

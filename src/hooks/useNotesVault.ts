@@ -615,11 +615,28 @@ export function useNotesVault() {
       const noteStateMap = new Map<string, Note>(hashedExisting.map(n => [n.id, n]));
       const activeHashMap = new Map<string, Note>();
       const activeTitleFolderMap = new Map<string, Note>();
-      const activeDriveFileFolderMap = new Map<string, Note>();
+      const driveFileMap = new Map<string, Note>();
       const deletedIds = new Set<string>();
       const changedNoteIds = new Set<string>();
 
+      const extractDriveId = (n: Note): string | undefined =>
+        n.driveFileId || (n.id.startsWith('gdrive_') ? n.id.slice('gdrive_'.length) : undefined);
+
+      for (const n of hashedExisting) {
+        const dId = extractDriveId(n);
+        if (dId) {
+          const prev = driveFileMap.get(dId);
+          if (!prev || (prev.trash && !n.trash)) {
+            driveFileMap.set(dId, n);
+          }
+        }
+      }
+
       const indexActiveNote = (n: Note) => {
+        const dId = extractDriveId(n);
+        if (dId) {
+          driveFileMap.set(dId, n);
+        }
         if (n.trash || isIgnoredDuplicateFolder(n.notebook)) return;
         if (n.contentHash) {
           activeHashMap.set(n.contentHash, n);
@@ -627,9 +644,6 @@ export function useNotesVault() {
         const normTitle = normalizeDuplicateTitle(n.title);
         if (normTitle) {
           activeTitleFolderMap.set(`${normTitle}:::${normalizeNotebookPathKey(n.notebook)}`, n);
-        }
-        if (n.driveFileId) {
-          activeDriveFileFolderMap.set(`${n.driveFileId}:::${normalizeNotebookPathKey(n.notebook)}`, n);
         }
       };
 
@@ -642,12 +656,6 @@ export function useNotesVault() {
           const tfKey = `${normTitle}:::${normalizeNotebookPathKey(n.notebook)}`;
           if (activeTitleFolderMap.get(tfKey)?.id === n.id) {
             activeTitleFolderMap.delete(tfKey);
-          }
-        }
-        if (n.driveFileId) {
-          const dfKey = `${n.driveFileId}:::${normalizeNotebookPathKey(n.notebook)}`;
-          if (activeDriveFileFolderMap.get(dfKey)?.id === n.id) {
-            activeDriveFileFolderMap.delete(dfKey);
           }
         }
       };
@@ -674,108 +682,138 @@ export function useNotesVault() {
           continue;
         }
 
-        const driveFolderMatch = incoming.driveFileId
-          ? activeDriveFileFolderMap.get(`${incoming.driveFileId}:::${normalizeNotebookPathKey(incoming.notebook)}`)
+        const incomingDriveId = extractDriveId(incoming);
+        const driveIdMatch = incomingDriveId
+          ? driveFileMap.get(incomingDriveId) || noteStateMap.get(`gdrive_${incomingDriveId}`)
           : undefined;
-        const resolvedIncoming =
-          driveFolderMatch && driveFolderMatch.id !== incoming.id
-            ? { ...incoming, id: driveFolderMatch.id }
-            : incoming;
 
-        // 1. Exact SHA-256 content hash match against existing active notes -> skip creating duplicate
+        const resolvedIncoming: Note = driveIdMatch
+          ? {
+              ...incoming,
+              id: driveIdMatch.id,
+              driveFileId: incomingDriveId || driveIdMatch.driveFileId,
+              // Always move matched Drive note into the target imported subfolder
+              notebook: incoming.notebook,
+              ...(driveIdMatch.driveBackupFileId && !incoming.driveBackupFileId
+                ? {
+                    driveBackupFileId: driveIdMatch.driveBackupFileId,
+                    lastBackedUpAt: driveIdMatch.lastBackedUpAt,
+                  }
+                : {}),
+            }
+          : {
+              ...incoming,
+              ...(incomingDriveId ? { driveFileId: incomingDriveId } : {}),
+            };
+
+        const prevById = noteStateMap.get(resolvedIncoming.id) || driveIdMatch;
+        const folderMoved =
+          Boolean(prevById) &&
+          (prevById!.trash ||
+            normalizeNotebookPathKey(prevById!.notebook) !== normalizeNotebookPathKey(resolvedIncoming.notebook));
+
+        // 1. Exact SHA-256 content hash match against existing active notes -> skip only if not moving folders and not a distinct Drive file.id
         if (resolvedIncoming.contentHash && activeHashMap.has(resolvedIncoming.contentHash)) {
           const existingMatch = activeHashMap.get(resolvedIncoming.contentHash)!;
-          skippedCount++;
-          if (skippedItems.length < 150) {
-            skippedItems.push({
-              name: resolvedIncoming.title,
-              folderPath: resolvedIncoming.notebook,
-              reason:
-                existingMatch.id === resolvedIncoming.id
-                  ? 'Unchanged (already up to date)'
-                  : `Identical content (SHA-256 match with "${existingMatch.title}" in ${existingMatch.notebook})`,
-            });
+          const isDriveNote = Boolean(incomingDriveId);
+          const isSameNoteUnchanged =
+            existingMatch.id === resolvedIncoming.id &&
+            !folderMoved &&
+            existingMatch.title === resolvedIncoming.title;
+
+          if (isDriveNote ? isSameNoteUnchanged : !(existingMatch.id === resolvedIncoming.id && folderMoved)) {
+            skippedCount++;
+            if (skippedItems.length < 150) {
+              skippedItems.push({
+                name: resolvedIncoming.title,
+                folderPath: resolvedIncoming.notebook,
+                reason:
+                  existingMatch.id === resolvedIncoming.id
+                    ? 'Unchanged (already up to date)'
+                    : `Identical content (SHA-256 match with "${existingMatch.title}" in ${existingMatch.notebook})`,
+              });
+            }
+            continue;
           }
-          continue;
         }
 
-        const prevById = noteStateMap.get(resolvedIncoming.id) || driveFolderMatch;
-        const normTitle = normalizeDuplicateTitle(resolvedIncoming.title);
-        const tfKey = normTitle ? `${normTitle}:::${normalizeNotebookPathKey(resolvedIncoming.notebook)}` : '';
-        const existingTitleFolder = tfKey ? activeTitleFolderMap.get(tfKey) : undefined;
+        // 2. For non-Drive notes only: exact same title + folder collision with a different note ID.
+        // Drive-imported notes are matched strictly by driveFileId (never by title slug or filename prefix).
+        if (!incomingDriveId) {
+          const normTitle = normalizeDuplicateTitle(resolvedIncoming.title);
+          const tfKey = normTitle ? `${normTitle}:::${normalizeNotebookPathKey(resolvedIncoming.notebook)}` : '';
+          const existingTitleFolder = tfKey ? activeTitleFolderMap.get(tfKey) : undefined;
 
-        // 2. Exact same title + folder collision with a different note ID -> keep newer, snapshot & remove/trash older
-        if (existingTitleFolder && existingTitleFolder.id !== incoming.id) {
-          if (incoming.updatedAt >= existingTitleFolder.updatedAt) {
-            // Incoming is newer or same age: keep incoming, snapshot & trash/delete existing
-            await saveNoteVersionSnapshot(activeDb, existingTitleFolder, 'pre-sync', false);
-            unindexActiveNote(existingTitleFolder);
-            dirtyVersionNoteIdsRef.current.delete(existingTitleFolder.id);
-            const pendingTimer = versionTimersRef.current.get(existingTitleFolder.id);
-            if (pendingTimer) {
-              clearTimeout(pendingTimer);
-              versionTimersRef.current.delete(existingTitleFolder.id);
-            }
+          if (existingTitleFolder && existingTitleFolder.id !== resolvedIncoming.id) {
+            if (resolvedIncoming.updatedAt >= existingTitleFolder.updatedAt) {
+              await saveNoteVersionSnapshot(activeDb, existingTitleFolder, 'pre-sync', false);
+              unindexActiveNote(existingTitleFolder);
+              dirtyVersionNoteIdsRef.current.delete(existingTitleFolder.id);
+              const pendingTimer = versionTimersRef.current.get(existingTitleFolder.id);
+              if (pendingTimer) {
+                clearTimeout(pendingTimer);
+                versionTimersRef.current.delete(existingTitleFolder.id);
+              }
 
-            if (permanentlyDelete) {
+              if (permanentlyDelete) {
+                await saveNoteVersionSnapshot(
+                  activeDb,
+                  { ...existingTitleFolder, id: resolvedIncoming.id },
+                  'pre-sync',
+                  false
+                );
+                noteStateMap.delete(existingTitleFolder.id);
+                deletedIds.add(existingTitleFolder.id);
+              } else {
+                const trashedOlder: Note = {
+                  ...existingTitleFolder,
+                  trash: true,
+                  updatedAt: now,
+                  rev: existingTitleFolder.rev + 1,
+                };
+                noteStateMap.set(trashedOlder.id, trashedOlder);
+                changedNoteIds.add(trashedOlder.id);
+              }
+
+              noteStateMap.set(resolvedIncoming.id, resolvedIncoming);
+              changedNoteIds.add(resolvedIncoming.id);
+              indexActiveNote(resolvedIncoming);
+              versionBaselineRef.current.set(resolvedIncoming.id, {
+                title: resolvedIncoming.title,
+                content: resolvedIncoming.content,
+              });
+              if (!firstKeptId) firstKeptId = resolvedIncoming.id;
+              importedCount++;
+              removedDuplicatesCount++;
+            } else {
+              await saveNoteVersionSnapshot(activeDb, resolvedIncoming, 'pre-sync', false);
               await saveNoteVersionSnapshot(
                 activeDb,
-                { ...existingTitleFolder, id: incoming.id },
+                { ...resolvedIncoming, id: existingTitleFolder.id },
                 'pre-sync',
                 false
               );
-              noteStateMap.delete(existingTitleFolder.id);
-              deletedIds.add(existingTitleFolder.id);
-            } else {
-              const trashedOlder: Note = {
-                ...existingTitleFolder,
-                trash: true,
-                updatedAt: now,
-                rev: existingTitleFolder.rev + 1,
-              };
-              noteStateMap.set(trashedOlder.id, trashedOlder);
-              changedNoteIds.add(trashedOlder.id);
+              if (!permanentlyDelete) {
+                const trashedIncoming: Note = {
+                  ...resolvedIncoming,
+                  trash: true,
+                  updatedAt: now,
+                };
+                noteStateMap.set(trashedIncoming.id, trashedIncoming);
+                changedNoteIds.add(trashedIncoming.id);
+              }
+              if (!firstKeptId) firstKeptId = existingTitleFolder.id;
+              removedDuplicatesCount++;
             }
-
-            noteStateMap.set(incoming.id, incoming);
-            changedNoteIds.add(incoming.id);
-            indexActiveNote(incoming);
-            versionBaselineRef.current.set(incoming.id, {
-              title: incoming.title,
-              content: incoming.content,
-            });
-            if (!firstKeptId) firstKeptId = incoming.id;
-            importedCount++;
-            removedDuplicatesCount++;
-          } else {
-            // Existing note is strictly newer: keep existing, snapshot older incoming, trash or discard
-            await saveNoteVersionSnapshot(activeDb, incoming, 'pre-sync', false);
-            await saveNoteVersionSnapshot(
-              activeDb,
-              { ...incoming, id: existingTitleFolder.id },
-              'pre-sync',
-              false
-            );
-            if (!permanentlyDelete) {
-              const trashedIncoming: Note = {
-                ...incoming,
-                trash: true,
-                updatedAt: now,
-              };
-              noteStateMap.set(trashedIncoming.id, trashedIncoming);
-              changedNoteIds.add(trashedIncoming.id);
-            }
-            if (!firstKeptId) firstKeptId = existingTitleFolder.id;
-            removedDuplicatesCount++;
+            continue;
           }
-          continue;
         }
 
-        // 3. Genuine update to same existing note ID (pre-sync snapshot before overwrite)
+        // 3. Genuine update (including moving an existing driveFileId note into its new target subfolder) or new import
         if (prevById) {
           unindexActiveNote(prevById);
           updatedCount++;
-          if (prevById.content !== incoming.content || prevById.title !== incoming.title) {
+          if (prevById.content !== resolvedIncoming.content || prevById.title !== resolvedIncoming.title) {
             await saveNoteVersionSnapshot(activeDb, prevById, 'pre-sync', false);
             dirtyVersionNoteIdsRef.current.delete(prevById.id);
             const pendingTimer = versionTimersRef.current.get(prevById.id);
@@ -788,14 +826,14 @@ export function useNotesVault() {
           importedCount++;
         }
 
-        noteStateMap.set(incoming.id, incoming);
-        changedNoteIds.add(incoming.id);
-        indexActiveNote(incoming);
-        versionBaselineRef.current.set(incoming.id, {
-          title: incoming.title,
-          content: incoming.content,
+        noteStateMap.set(resolvedIncoming.id, resolvedIncoming);
+        changedNoteIds.add(resolvedIncoming.id);
+        indexActiveNote(resolvedIncoming);
+        versionBaselineRef.current.set(resolvedIncoming.id, {
+          title: resolvedIncoming.title,
+          content: resolvedIncoming.content,
         });
-        if (!firstKeptId) firstKeptId = incoming.id;
+        if (!firstKeptId) firstKeptId = resolvedIncoming.id;
       }
 
       if (activeDb && (changedNoteIds.size > 0 || deletedIds.size > 0)) {
