@@ -248,7 +248,7 @@ export interface GoogleAuthSession {
 }
 const GOOGLE_WEB_CLIENT_ID =
   (firebaseConfig as { oAuthClientId?: string }).oAuthClientId ||
-  'PASTE_YOUR_WEB_CLIENT_ID_HERE.apps.googleusercontent.com';
+  '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com?project=gen-lang-client-0826929968.apps.googleusercontent.com';
 
 const isTauriDesktop = (): boolean =>
   typeof window !== 'undefined' &&
