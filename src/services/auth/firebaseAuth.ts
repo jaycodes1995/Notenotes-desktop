@@ -246,18 +246,27 @@ export interface GoogleAuthSession {
   user: User;
   driveAccessToken: string | null;
 }
+const GOOGLE_WEB_CLIENT_ID =
+  (firebaseConfig as { oAuthClientId?: string }).oAuthClientId ||
+  'PASTE_YOUR_WEB_CLIENT_ID_HERE.apps.googleusercontent.com';
+
 const isTauriDesktop = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+  typeof window !== 'undefined' &&
+  ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
 
 async function signInWithTauriExternalBrowser(
   scopes: string[]
 ): Promise<{ idToken: string; accessToken: string | null }> {
+  if (!GOOGLE_WEB_CLIENT_ID || GOOGLE_WEB_CLIENT_ID.includes('PASTE_YOUR')) {
+    throw new Error('Missing Google Web OAuth Client ID in firebaseAuth.ts.');
+  }
+
   const { start, cancel, onUrl } = await import('@fabianlars/tauri-plugin-oauth');
   const { openUrl } = await import('@tauri-apps/plugin-opener');
 
   const port = await start({
     response:
-      '<html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;"><div><h2>Signed in to NoteNotes</h2><p>You can close this browser tab and return to the app.</p></div><script>if(window.location.hash){fetch("http://localhost:"+window.location.port+"/callback?"+window.location.hash.slice(1));}</script></body></html>',
+      '<html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;margin:0"><h2>Signed in to NoteNotes. You can close this tab.</h2></body></html>',
   });
 
   const redirectUri = `http://localhost:${port}`;
@@ -265,7 +274,7 @@ async function signInWithTauriExternalBrowser(
   const allScopes = ['openid', 'email', 'profile', ...scopes].join(' ');
 
   const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-  authUrl.searchParams.set('client_id', firebaseConfig.oAuthClientId);
+  authUrl.searchParams.set('client_id', GOOGLE_WEB_CLIENT_ID);
   authUrl.searchParams.set('redirect_uri', redirectUri);
   authUrl.searchParams.set('response_type', 'id_token token');
   authUrl.searchParams.set('scope', allScopes);
@@ -281,11 +290,13 @@ async function signInWithTauriExternalBrowser(
     void onUrl((rawUrl) => {
       if (settled) return;
       const parsed = new URL(rawUrl);
-      if (!parsed.pathname.includes('callback')) return;
+      const hashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
+      const idToken = hashParams.get('id_token') || parsed.searchParams.get('id_token');
+      const accessToken =
+        hashParams.get('access_token') || parsed.searchParams.get('access_token');
+      const error = hashParams.get('error') || parsed.searchParams.get('error');
 
-      const idToken = parsed.searchParams.get('id_token');
-      const accessToken = parsed.searchParams.get('access_token');
-      const error = parsed.searchParams.get('error');
+      if (!idToken && !error) return;
 
       settled = true;
       cleanup();
@@ -294,6 +305,7 @@ async function signInWithTauriExternalBrowser(
         reject(new Error(error || 'Missing ID token from Google sign-in.'));
         return;
       }
+
       resolve({ idToken, accessToken });
     });
 
@@ -305,6 +317,7 @@ async function signInWithTauriExternalBrowser(
       }
     });
   });
+}
 }
 
 /**
