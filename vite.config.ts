@@ -9,6 +9,7 @@ export default defineConfig(() => {
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version?: string };
 
   return {
+    base: './',
     define: {
       __APP_VERSION__: JSON.stringify(pkg.version || '1.0.0'),
     },

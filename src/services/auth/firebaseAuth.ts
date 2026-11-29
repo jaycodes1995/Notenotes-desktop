@@ -246,69 +246,22 @@ export interface GoogleAuthSession {
   user: User;
   driveAccessToken: string | null;
 }
-const isTauriDesktop = (): boolean =>
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
-
-async function signInWithTauriExternalBrowser(
-  scopes: string[]
-): Promise<{ idToken: string; accessToken: string | null }> {
-  const { start, cancel, onUrl } = await import('@fabianlars/tauri-plugin-oauth');
-  const { openUrl } = await import('@tauri-apps/plugin-opener');
-
-  const port = await start({
-    response:
-      '<html><body style="font-family:sans-serif;background:#0f172a;color:#f8fafc;display:flex;align-items:center;justify-content:center;height:100vh;"><div><h2>Signed in to NoteNotes</h2><p>You can close this browser tab and return to the app.</p></div><script>if(window.location.hash){fetch("http://localhost:"+window.location.port+"/callback?"+window.location.hash.slice(1));}</script></body></html>',
-  });
-
-  const redirectUri = `http://localhost:${port}`;
-  const nonce = crypto.randomUUID();
-  const allScopes = ['openid', 'email', 'profile', ...scopes].join(' ');
-
-  const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-  authUrl.searchParams.set('client_id', firebaseConfig.oAuthClientId);
-  authUrl.searchParams.set('redirect_uri', redirectUri);
-  authUrl.searchParams.set('response_type', 'id_token token');
-  authUrl.searchParams.set('scope', allScopes);
-  authUrl.searchParams.set('nonce', nonce);
-  authUrl.searchParams.set('prompt', 'consent');
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const cleanup = () => {
-      void cancel(port).catch(() => {});
-    };
-
-    void onUrl((rawUrl) => {
-      if (settled) return;
-      const parsed = new URL(rawUrl);
-      if (!parsed.pathname.includes('callback')) return;
-
-      const idToken = parsed.searchParams.get('id_token');
-      const accessToken = parsed.searchParams.get('access_token');
-      const error = parsed.searchParams.get('error');
-
-      settled = true;
-      cleanup();
-
-      if (error || !idToken) {
-        reject(new Error(error || 'Missing ID token from Google sign-in.'));
-        return;
-      }
-      resolve({ idToken, accessToken });
-    });
-
-    openUrl(authUrl.toString()).catch((err) => {
-      if (!settled) {
-        settled = true;
-        cleanup();
-        reject(err);
-      }
-    });
-  });
+interface ElectronBridge {
+  isElectron?: boolean;
+  googleSignIn?: (scopes: string[]) => Promise<{ idToken: string; accessToken: string | null }>;
+  openExternal?: (url: string) => Promise<void>;
+  getAppVersion?: () => Promise<string>;
 }
 
+const getElectronBridge = (): ElectronBridge | undefined =>
+  typeof window !== 'undefined'
+    ? (window as Window & { electronAPI?: ElectronBridge }).electronAPI
+    : undefined;
+
+const isElectronDesktop = (): boolean => Boolean(getElectronBridge()?.isElectron);
+
 /**
- * Signs in via system browser OAuth on Tauri desktop, or Firebase Auth popup on web.
+ * Signs in via system browser OAuth on Electron desktop, or Firebase Auth popup on web.
  * Uses least-privilege 'drive.file' scope by default for upload-only backups to NoteNotes_Backup,
  * or full 'drive' scope when the user explicitly imports existing Drive folders.
  */
@@ -320,8 +273,12 @@ export async function signInWithGoogle(
     ? [scopeMode === 'full' ? GOOGLE_DRIVE_SCOPE : GOOGLE_DRIVE_FILE_SCOPE]
     : [];
 
-  if (isTauriDesktop()) {
-    const { idToken, accessToken } = await signInWithTauriExternalBrowser(scopes);
+  if (isElectronDesktop()) {
+    const bridge = getElectronBridge();
+    if (!bridge?.googleSignIn) {
+      throw new Error('Electron Google Sign-In bridge is unavailable.');
+    }
+    const { idToken, accessToken } = await bridge.googleSignIn(scopes);
     const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
     const result = await signInWithCredential(auth, credential);
 

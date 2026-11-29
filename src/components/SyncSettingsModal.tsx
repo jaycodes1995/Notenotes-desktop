@@ -253,7 +253,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
         await handleBrowseDriveFolders('root', [{ id: 'root', name: 'My Drive' }], false, session.driveAccessToken || undefined);
       }
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      const exactMessage =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+          ? err
+          : (err as { message?: string } | null)?.message || String(err);
+      setDriveError(exactMessage || 'Google Sign-In failed.');
       setTestStatus('failed');
     }
   };

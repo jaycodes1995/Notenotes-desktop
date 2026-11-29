@@ -23,7 +23,7 @@ import {
   getConfiguredGithubRepo,
   getCurrentAppVersion,
   isAutoUpdateCheckEnabled,
-  isTauriEnvironment,
+  isElectronEnvironment,
   setAutoUpdateCheckEnabled,
   setConfiguredGithubRepo,
 } from '../lib/updater';
@@ -85,8 +85,6 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [isCleaningDups, setIsCleaningDups] = useState(false);
   const [cleanResultMsg, setCleanResultMsg] = useState<string | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
-  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState<number | null>(null);
   const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
   const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
@@ -477,7 +475,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={isCheckingUpdate || isInstallingUpdate}
+                    disabled={isCheckingUpdate}
                     onClick={async () => {
                       const savedRepo = setConfiguredGithubRepo(githubRepoInput);
                       setGithubRepoInput(savedRepo);
@@ -494,7 +492,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                         } else if (res.status === 'up-to-date') {
                           setPendingUpdate(null);
                           setUpdateStatusMsg({ tone: 'success', text: res.message });
-                        } else if (res.status === 'unconfigured' || res.status === 'unsupported') {
+                        } else if (res.status === 'unconfigured') {
                           setPendingUpdate(null);
                           setUpdateStatusMsg({ tone: 'info', text: res.message });
                         } else {
@@ -599,69 +597,30 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                           {pendingUpdate.date ? ` · Released ${new Date(pendingUpdate.date).toLocaleDateString()}` : ''}
                         </div>
                       </div>
-                      {pendingUpdate.mode === 'tauri-native' ? (
-                        <button
-                          type="button"
-                          disabled={isInstallingUpdate}
-                          onClick={async () => {
-                            setIsInstallingUpdate(true);
-                            setDownloadProgress(0);
-                            setUpdateStatusMsg(null);
-                            try {
-                              await pendingUpdate.downloadAndInstall((pct) => {
-                                setDownloadProgress(pct);
-                              });
-                              await pendingUpdate.relaunchApp();
-                            } catch (err) {
-                              setUpdateStatusMsg({
-                                tone: 'error',
-                                text:
-                                  err instanceof Error
-                                    ? `Failed to install update: ${err.message}`
-                                    : 'Failed to download and install update.',
-                              });
-                              setIsInstallingUpdate(false);
-                            }
-                          }}
-                          className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                        >
-                          {isInstallingUpdate ? (
-                            <RefreshCw size={13} className="animate-spin" />
-                          ) : (
-                            <Download size={13} />
-                          )}
-                          {isInstallingUpdate
-                            ? downloadProgress !== null
-                              ? `Installing (${downloadProgress}%)...`
-                              : 'Downloading & Installing...'
-                            : 'Download, Install & Relaunch'}
-                        </button>
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-2">
-                          {pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
-                            pendingUpdate.installerAssets.slice(0, 2).map((asset) => (
-                              <a
-                                key={asset.name}
-                                href={asset.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                              >
-                                <Download size={12} /> {asset.name}
-                              </a>
-                            ))
-                          ) : pendingUpdate.releaseUrl ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
+                          pendingUpdate.installerAssets.slice(0, 2).map((asset) => (
                             <a
-                              href={pendingUpdate.releaseUrl}
+                              key={asset.name}
+                              href={asset.url}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
                             >
-                              <ExternalLink size={12} /> Open Release on GitHub
+                              <Download size={12} /> {asset.name}
                             </a>
-                          ) : null}
-                        </div>
-                      )}
+                          ))
+                        ) : pendingUpdate.releaseUrl ? (
+                          <a
+                            href={pendingUpdate.releaseUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                          >
+                            <ExternalLink size={12} /> Open Release on GitHub
+                          </a>
+                        ) : null}
+                      </div>
                     </div>
                     {pendingUpdate.body && (
                       <pre className="text-[11px] font-mono text-zinc-300 bg-zinc-950/70 border border-zinc-800 rounded-lg p-2.5 whitespace-pre-wrap max-h-28 overflow-y-auto">
@@ -673,17 +632,14 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
 
                 <details className="text-[11px] text-zinc-400 pt-1">
                   <summary className="cursor-pointer hover:text-zinc-200 font-medium">
-                    How automatic GitHub push-to-update works ({isTauriEnvironment() ? 'Desktop Ready' : 'CI Workflow Included'})
+                    How Windows Electron GitHub Releases work ({isElectronEnvironment() ? 'Electron Desktop Ready' : 'CI Workflow Included'})
                   </summary>
                   <div className="mt-2 space-y-1.5 bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 leading-relaxed">
                     <div>
-                      1. Generate a Tauri updater keypair once with <code className="text-cyan-300">npx tauri signer generate -w ~/.tauri/notenotes.key</code>.
+                      1. Every push to a feature branch runs <code className="text-zinc-200">.github/workflows/release-windows.yml</code> and uploads the Windows NSIS <code className="text-cyan-300">.exe</code> installer as a workflow artifact.
                     </div>
                     <div>
-                      2. In your GitHub repository Settings &rarr; Secrets &amp; Variables &rarr; Actions, add <code className="text-cyan-300">TAURI_SIGNING_PRIVATE_KEY</code> (Secret) and <code className="text-cyan-300">TAURI_SIGNING_PUBLIC_KEY</code> (Variable).
-                    </div>
-                    <div>
-                      3. Every push to <code className="text-cyan-300">main</code> (or a <code className="text-cyan-300">v*</code> tag) runs <code className="text-zinc-200">.github/workflows/release-windows.yml</code>, auto-bumps the version, signs the Windows installer + <code className="text-cyan-300">latest.json</code>, and publishes a GitHub Release that NoteNotes installs automatically.
+                      2. Every push to <code className="text-cyan-300">main</code>, a <code className="text-cyan-300">v*</code> tag, or manual workflow dispatch builds and publishes the Windows NSIS <code className="text-cyan-300">.exe</code> installer directly to GitHub Releases.
                     </div>
                   </div>
                 </details>

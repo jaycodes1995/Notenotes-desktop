@@ -7,7 +7,7 @@ export interface ReleaseAssetLink {
 }
 
 export interface AvailableAppUpdate {
-  mode: 'tauri-native' | 'github-release';
+  mode: 'github-release';
   version: string;
   currentVersion: string;
   date?: string;
@@ -21,23 +21,35 @@ export interface AvailableAppUpdate {
 
 export type UpdateCheckResult =
   | { status: 'unconfigured'; message: string }
-  | { status: 'unsupported'; message: string }
   | { status: 'up-to-date'; message: string }
   | { status: 'available'; update: AvailableAppUpdate }
   | { status: 'error'; message: string };
 
+const DEFAULT_GITHUB_REPO = 'jaycodes1995/Notenotes-desktop';
 const GITHUB_REPO_STORAGE_KEY = 'notenotes_github_repo';
 const AUTO_CHECK_STORAGE_KEY = 'notenotes_auto_check_updates';
 
-export function isTauriEnvironment(): boolean {
-  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+interface ElectronUpdaterBridge {
+  isElectron?: boolean;
+  openExternal?: (url: string) => Promise<void>;
+  getAppVersion?: () => Promise<string>;
+}
+
+function getElectronBridge(): ElectronUpdaterBridge | undefined {
+  return typeof window !== 'undefined'
+    ? (window as Window & { electronAPI?: ElectronUpdaterBridge }).electronAPI
+    : undefined;
+}
+
+export function isElectronEnvironment(): boolean {
+  return Boolean(getElectronBridge()?.isElectron);
 }
 
 export function getCurrentAppVersion(): string {
   if (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) {
     return __APP_VERSION__.replace(/^v/i, '');
   }
-  return '1.0.0';
+  return '1.0.1';
 }
 
 export function normalizeGithubRepo(raw: string): string {
@@ -67,7 +79,7 @@ export function getConfiguredGithubRepo(): string {
     // Ignore storage read failures
   }
   const envRepo = (import.meta.env?.VITE_GITHUB_REPO as string | undefined) || '';
-  return normalizeGithubRepo(envRepo);
+  return normalizeGithubRepo(envRepo) || DEFAULT_GITHUB_REPO;
 }
 
 export function setConfiguredGithubRepo(repo: string): string {
@@ -83,7 +95,7 @@ export function setConfiguredGithubRepo(repo: string): string {
   } catch {
     // Ignore storage write failures
   }
-  return normalized;
+  return normalized || DEFAULT_GITHUB_REPO;
 }
 
 export function isAutoUpdateCheckEnabled(): boolean {
@@ -150,7 +162,7 @@ async function checkGithubReleaseApi(repo: string, currentVersion: string): Prom
   if (res.status === 404) {
     return {
       status: 'up-to-date',
-      message: `No published GitHub releases found yet for ${normalized}. Push an update or tag (v1.0.1) to publish a release.`,
+      message: `No published GitHub releases found yet for ${normalized}. Push an update to main or tag v1.0.2 to publish a release.`,
     };
   }
 
@@ -222,6 +234,11 @@ async function checkGithubReleaseApi(repo: string, currentVersion: string): Prom
       installerAssets,
       downloadAndInstall: async (onProgress) => {
         onProgress?.(100);
+        const bridge = getElectronBridge();
+        if (bridge?.openExternal) {
+          await bridge.openExternal(fallbackUrl);
+          return;
+        }
         const link = document.createElement('a');
         link.href = fallbackUrl;
         link.target = '_blank';
@@ -237,87 +254,18 @@ async function checkGithubReleaseApi(repo: string, currentVersion: string): Prom
 }
 
 /**
- * Checks for NoteNotes updates from GitHub:
- * - Inside the Tauri Windows/Desktop app: uses @tauri-apps/plugin-updater (signed latest.json from GitHub Releases)
- *   for true one-click in-app download, install & relaunch, falling back to the GitHub Releases API if needed.
- * - Inside Browser/PWA: checks the configured GitHub repository's latest release via GitHub Releases API.
+ * Checks GitHub Releases API for newer NoteNotes desktop installer builds.
  */
 export async function checkForUpdates(options?: { githubRepo?: string }): Promise<UpdateCheckResult> {
   const configuredRepo = options?.githubRepo !== undefined ? normalizeGithubRepo(options.githubRepo) : getConfiguredGithubRepo();
-  const currentVersion = getCurrentAppVersion();
-
-  if (isTauriEnvironment()) {
+  let currentVersion = getCurrentAppVersion();
+  const bridge = getElectronBridge();
+  if (bridge?.getAppVersion) {
     try {
-      const [{ check }, { relaunch }] = await Promise.all([
-        import('@tauri-apps/plugin-updater'),
-        import('@tauri-apps/plugin-process'),
-      ]);
-
-      const update = await check();
-      if (update) {
-        const wrappedUpdate: AvailableAppUpdate = {
-          mode: 'tauri-native',
-          version: update.version,
-          currentVersion: update.currentVersion,
-          date: update.date,
-          body: update.body,
-          releaseUrl: configuredRepo ? `https://github.com/${configuredRepo}/releases/latest` : undefined,
-          downloadAndInstall: async (onProgress) => {
-            let contentLength: number | undefined;
-            let downloaded = 0;
-
-            await update.downloadAndInstall((event) => {
-              if (event.event === 'Started') {
-                contentLength = event.data.contentLength;
-                onProgress?.(contentLength ? 0 : null);
-              } else if (event.event === 'Progress') {
-                downloaded += event.data.chunkLength;
-                if (contentLength && contentLength > 0) {
-                  onProgress?.(Math.min(100, Math.round((downloaded / contentLength) * 100)));
-                } else {
-                  onProgress?.(null);
-                }
-              } else if (event.event === 'Finished') {
-                onProgress?.(100);
-              }
-            });
-          },
-          relaunchApp: async () => {
-            await relaunch();
-          },
-          close: async () => {
-            await update.close();
-          },
-        };
-
-        return {
-          status: 'available',
-          update: wrappedUpdate,
-        };
-      }
-
-      if (configuredRepo) {
-        return await checkGithubReleaseApi(configuredRepo, currentVersion);
-      }
-
-      return {
-        status: 'up-to-date',
-        message: `You are running the latest version of NoteNotes (v${currentVersion}).`,
-      };
-    } catch (err) {
-      if (configuredRepo) {
-        try {
-          return await checkGithubReleaseApi(configuredRepo, currentVersion);
-        } catch {
-          // Fall through to native updater error
-        }
-      }
-      const message =
-        err instanceof Error ? err.message : 'Unable to reach GitHub releases to check for updates.';
-      return {
-        status: 'error',
-        message,
-      };
+      const electronVer = await bridge.getAppVersion();
+      if (electronVer) currentVersion = electronVer.replace(/^v/i, '');
+    } catch {
+      // Keep Vite build version fallback
     }
   }
 
@@ -333,11 +281,11 @@ export async function checkForUpdates(options?: { githubRepo?: string }): Promis
 
 /**
  * Runs asynchronously in the background after boot without blocking startup (<400ms).
- * Silently ignores offline/network errors or unconfigured repositories.
+ * Silently ignores offline/network errors.
  */
 export async function checkForUpdatesSilent(): Promise<AvailableAppUpdate | null> {
   if (!isAutoUpdateCheckEnabled()) return null;
-  if (!isTauriEnvironment() && !getConfiguredGithubRepo()) return null;
+  if (!getConfiguredGithubRepo()) return null;
 
   try {
     const res = await checkForUpdates();
