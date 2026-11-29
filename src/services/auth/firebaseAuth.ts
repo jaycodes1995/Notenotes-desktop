@@ -358,7 +358,6 @@ export async function signInWithGoogle(
     driveAccessToken,
   };
 }
-}
 
 export async function fetchGoogleDriveToken(
   forceRefresh = false,
