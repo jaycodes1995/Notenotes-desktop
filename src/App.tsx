@@ -15,8 +15,13 @@ import { NoteHistoryDrawer } from './components/NoteHistoryDrawer';
 import { matchesShortcut } from './services/shortcuts';
 import { ShortcutActionId } from './types/note';
 import { AvailableAppUpdate, checkForUpdatesSilent } from './lib/updater';
+import { handleWebOAuthPopupReturnIfPresent } from './services/auth/directOAuth';
 
 export default function App() {
+  useEffect(() => {
+    handleWebOAuthPopupReturnIfPresent();
+  }, []);
+
   const vault = useNotesVault();
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);

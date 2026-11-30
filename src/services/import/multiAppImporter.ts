@@ -127,13 +127,19 @@ function extractInlineTags(markdown: string): string[] {
   return Array.from(tags);
 }
 
+interface TarArchiveEntry {
+  name: string;
+  content: string;
+  rawBytes: Uint8Array;
+}
+
 /**
- * Parses a POSIX TAR archive buffer (used by Joplin .jex exports).
+ * Parses a POSIX TAR archive buffer (used by Joplin .jex exports), preserving binary resource bytes.
  */
-function parseTarEntries(buffer: ArrayBuffer): { name: string; content: string }[] {
+function parseTarEntries(buffer: ArrayBuffer): TarArchiveEntry[] {
   const bytes = new Uint8Array(buffer);
   const decoder = new TextDecoder('utf-8');
-  const results: { name: string; content: string }[] = [];
+  const results: TarArchiveEntry[] = [];
   let offset = 0;
 
   while (offset + 512 <= bytes.length) {
@@ -152,9 +158,12 @@ function parseTarEntries(buffer: ArrayBuffer): { name: string; content: string }
     const dataEnd = Math.min(bytes.length, dataStart + size);
 
     if ((typeFlag === '0' || typeFlag === '\0' || typeFlag === ' ') && fullName && size >= 0) {
+      const slice = bytes.slice(dataStart, dataEnd);
+      const isTextMeta = fullName.toLowerCase().endsWith('.md') || fullName.toLowerCase().endsWith('.txt');
       results.push({
         name: fullName,
-        content: decoder.decode(bytes.subarray(dataStart, dataEnd)),
+        content: isTextMeta ? decoder.decode(slice) : '',
+        rawBytes: slice,
       });
     }
 
@@ -291,26 +300,46 @@ function htmlToMarkdown(html: string): string {
 }
 
 /**
- * Parses Joplin raw export records (from .jex TAR or Joplin raw folder).
+ * Parses Joplin raw export records (from .jex TAR or Joplin raw folder), persisting image resources in imageStore.
  */
-function parseJoplinRawRecords(
-  records: { name: string; content: string }[],
+async function parseJoplinRawRecords(
+  records: { name: string; content: string; rawBytes?: Uint8Array }[],
   rootOverride?: string
-): { notes: Note[]; folders: string[] } {
+): Promise<{ notes: Note[]; folders: string[]; imagesImported: number }> {
   interface JoplinRawItem {
     id: string;
     title: string;
     body: string;
     props: Record<string, string>;
   }
+  interface JoplinResourceMeta {
+    id: string;
+    title: string;
+    mime?: string;
+    fileExtension?: string;
+  }
 
   const foldersById = new Map<string, { id: string; title: string; parentId: string }>();
   const tagsById = new Map<string, string>();
   const noteTagIds = new Map<string, string[]>();
+  const resourcesById = new Map<string, JoplinResourceMeta>();
+  const binaryByBaseId = new Map<string, { name: string; rawBytes: Uint8Array }>();
   const rawNotes: JoplinRawItem[] = [];
 
   for (const rec of records) {
-    if (!rec.name.toLowerCase().endsWith('.md')) continue;
+    const normalizedName = normalizeSlashPath(rec.name);
+    const lowerName = normalizedName.toLowerCase();
+
+    if (lowerName.startsWith('resources/') && rec.rawBytes && rec.rawBytes.byteLength > 0) {
+      const filePart = normalizedName.slice('resources/'.length);
+      const resourceId = filePart.replace(/\.[^.]+$/, '').trim();
+      if (resourceId) {
+        binaryByBaseId.set(resourceId, { name: filePart, rawBytes: rec.rawBytes });
+      }
+      continue;
+    }
+
+    if (!lowerName.endsWith('.md')) continue;
     const text = rec.content.replace(/\r\n/g, '\n');
 
     // Joplin raw format stores key: value metadata after the last blank line
@@ -346,6 +375,13 @@ function parseJoplinRawRecords(
         title: titleLine || 'Untitled Notebook',
         parentId: props['parent_id'] || '',
       });
+    } else if (typeCode === '4' && props['id']) {
+      resourcesById.set(props['id'], {
+        id: props['id'],
+        title: titleLine || props['id'],
+        mime: props['mime'] || undefined,
+        fileExtension: props['file_extension'] || undefined,
+      });
     } else if (typeCode === '5' && props['id']) {
       tagsById.set(props['id'], titleLine || 'tag');
     } else if (typeCode === '6' && props['note_id'] && props['tag_id']) {
@@ -361,6 +397,55 @@ function parseJoplinRawRecords(
       });
     }
   }
+
+  // Persist binary image resources from Joplin .jex into IndexedDB imageStore
+  const resourceUriById = new Map<string, string>();
+  let imagesImported = 0;
+
+  for (const [resId, bin] of binaryByBaseId.entries()) {
+    const meta = resourcesById.get(resId);
+    const extSuffix = meta?.fileExtension ? `.${meta.fileExtension.replace(/^\./, '')}` : '';
+    const candidateName =
+      meta?.title && /\.[a-z0-9]+$/i.test(meta.title)
+        ? meta.title
+        : `${meta?.title || bin.name}${extSuffix}`;
+    const isImage =
+      isSupportedImageFile(candidateName, meta?.mime) ||
+      (meta?.mime ? meta.mime.toLowerCase().startsWith('image/') : false);
+
+    if (!isImage) continue;
+
+    const mimeType = inferImageMimeType(candidateName, meta?.mime);
+    const copyBytes = new Uint8Array(bin.rawBytes.byteLength);
+    copyBytes.set(bin.rawBytes);
+    const blob = new Blob([copyBytes.buffer], { type: mimeType });
+    const imageId = await saveImageBlob(blob, {
+      imageId: `joplin_res_${resId}`,
+      fileName: candidateName,
+      mimeType,
+    });
+    resourceUriById.set(resId, buildNoteImageUri(imageId));
+    imagesImported++;
+  }
+
+  const rewriteJoplinResources = (bodyText: string): string => {
+    if (resourceUriById.size === 0) return bodyText;
+    let next = bodyText.replace(
+      /(!\[[^\]]*\]\()\s*:\/([a-zA-Z0-9_-]+)([^)\n]*\))/g,
+      (full, prefix: string, resId: string, suffix: string) => {
+        const uri = resourceUriById.get(resId);
+        return uri ? `${prefix}${uri}${suffix}` : full;
+      }
+    );
+    next = next.replace(
+      /(<img\b[^>]*\bsrc\s*=\s*["'])\s*:\/([a-zA-Z0-9_-]+)(["'][^>]*>)/gi,
+      (full, prefix: string, resId: string, suffix: string) => {
+        const uri = resourceUriById.get(resId);
+        return uri ? `${prefix}${uri}${suffix}` : full;
+      }
+    );
+    return next;
+  };
 
   const resolveFolderPath = (folderId: string, seen = new Set<string>()): string => {
     if (!folderId || seen.has(folderId)) return '';
@@ -392,7 +477,7 @@ function parseJoplinRawRecords(
     return {
       id: `joplin_${item.id}`,
       title: item.title || 'Untitled Note',
-      content: item.body,
+      content: rewriteJoplinResources(item.body),
       notebook,
       tags,
       pinned: false,
@@ -408,7 +493,7 @@ function parseJoplinRawRecords(
     };
   });
 
-  return { notes, folders: Array.from(folderSet) };
+  return { notes, folders: Array.from(folderSet), imagesImported };
 }
 
 function parseEvernoteEnex(xmlText: string, fileName: string, rootOverride?: string): Note[] {
@@ -741,6 +826,7 @@ export async function importNotesFromOtherApps(
   const detectedApps = new Set<string>();
   let skippedCount = 0;
   let parseFailureCount = 0;
+  let imagesImportedCount = 0;
 
   for (const dirPath of explicitDirs) {
     folderSet.add(cleanNotebookPath(dirPath, rootNotebook));
@@ -803,7 +889,8 @@ export async function importNotesFromOtherApps(
         if (tarItems.length === 0) {
           throw new Error(`No readable records found inside "${entry.name}".`);
         }
-        const parsed = parseJoplinRawRecords(tarItems, rootNotebook);
+        const parsed = await parseJoplinRawRecords(tarItems, rootNotebook);
+        imagesImportedCount += parsed.imagesImported;
         parsed.folders.forEach(f => folderSet.add(f));
         parsed.notes.forEach(n => parsedNotesWithDir.push({ note: n, rawFolder: '' }));
         continue;
@@ -989,7 +1076,8 @@ export async function importNotesFromOtherApps(
 
   if (joplinRawCandidates.length > 0) {
     try {
-      const parsedJoplin = parseJoplinRawRecords(joplinRawCandidates, rootNotebook);
+      const parsedJoplin = await parseJoplinRawRecords(joplinRawCandidates, rootNotebook);
+      imagesImportedCount += parsedJoplin.imagesImported;
       parsedJoplin.folders.forEach(f => folderSet.add(f));
       parsedJoplin.notes.forEach(n => parsedNotesWithDir.push({ note: n, rawFolder: '' }));
     } catch (err) {
@@ -1000,7 +1088,7 @@ export async function importNotesFromOtherApps(
   }
 
   // Step 6: Extract images into imageStore, rewrite Markdown links, and import standalone photos
-  let imagesImported = 0;
+  let imagesImported = imagesImportedCount;
   const uriByImageKey = new Map<string, string>();
   const referencedImageKeys = new Set<string>();
 

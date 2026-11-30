@@ -53,6 +53,12 @@ import {
   scheduleLazyFirestoreInit,
 } from '../services/auth/firebaseAuth';
 import {
+  clearPersistedOAuthToken,
+  getPersistedOAuthRecord,
+  getPersistedOAuthToken,
+  savePersistedOAuthToken,
+} from '../services/auth/directOAuth';
+import {
   NoteNotesDB,
   countChangedChars,
   listNoteVersions,
@@ -367,11 +373,24 @@ export function useNotesVault() {
         setNotes(loadedAllNotes);
       }
 
-      // Load config
+      // Load config and hydrate persisted direct OAuth tokens/clientIds across .exe restarts
       const cfg = await database.get('config', 'syncConfig');
-      if (cfg && !Array.isArray(cfg) && 'target' in cfg) {
-        setSyncConfig(cfg);
-      }
+      const baseCfg: SyncConfig =
+        cfg && !Array.isArray(cfg) && 'target' in cfg ? cfg : DEFAULT_SYNC_CONFIG;
+      const gdriveRec = getPersistedOAuthRecord('gdrive');
+      const oneDriveRec = getPersistedOAuthRecord('onedrive');
+      const dropboxRec = getPersistedOAuthRecord('dropbox');
+      const hydratedCfg: SyncConfig = {
+        ...baseCfg,
+        gdriveAccessToken: baseCfg.gdriveAccessToken || gdriveRec?.accessToken,
+        gdriveClientId: baseCfg.gdriveClientId || gdriveRec?.clientId,
+        oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
+        oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
+        dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
+        dropboxClientId: baseCfg.dropboxClientId || dropboxRec?.clientId,
+      };
+      syncConfigRef.current = hydratedCfg;
+      setSyncConfig(hydratedCfg);
 
       // Load custom notebooks (migrate/strip legacy 'Inbox' entry)
       const savedNbs = await database.get('config', 'customNotebooks');
@@ -1033,6 +1052,7 @@ export function useNotesVault() {
       let token =
         opts?.tokenOverride?.trim() ||
         cfg.gdriveAccessToken?.trim() ||
+        getPersistedOAuthToken('gdrive') ||
         getGoogleDriveAccessToken('backup');
 
       if (!token) {
@@ -1175,6 +1195,7 @@ export function useNotesVault() {
       let token =
         tokenOverride?.trim() ||
         cfg.gdriveAccessToken?.trim() ||
+        getPersistedOAuthToken('gdrive') ||
         getGoogleDriveAccessToken('backup');
 
       if (!token) {
@@ -2037,6 +2058,32 @@ export function useNotesVault() {
   const updateSyncConfig = useCallback(async (newConfig: SyncConfig) => {
     syncConfigRef.current = newConfig;
     setSyncConfig(newConfig);
+
+    // Keep direct OAuth localStorage mirror synchronized so tokens survive .exe restarts
+    if (newConfig.gdriveAccessToken?.trim()) {
+      savePersistedOAuthToken('gdrive', newConfig.gdriveAccessToken, {
+        clientId: newConfig.gdriveClientId,
+      });
+    } else if ('gdriveAccessToken' in newConfig && newConfig.gdriveAccessToken === '') {
+      clearPersistedOAuthToken('gdrive');
+    }
+
+    if (newConfig.oneDriveAccessToken?.trim()) {
+      savePersistedOAuthToken('onedrive', newConfig.oneDriveAccessToken, {
+        clientId: newConfig.oneDriveClientId,
+      });
+    } else if ('oneDriveAccessToken' in newConfig && newConfig.oneDriveAccessToken === '') {
+      clearPersistedOAuthToken('onedrive');
+    }
+
+    if (newConfig.dropboxAccessToken?.trim()) {
+      savePersistedOAuthToken('dropbox', newConfig.dropboxAccessToken, {
+        clientId: newConfig.dropboxClientId,
+      });
+    } else if ('dropboxAccessToken' in newConfig && newConfig.dropboxAccessToken === '') {
+      clearPersistedOAuthToken('dropbox');
+    }
+
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', newConfig, 'syncConfig');
@@ -2049,115 +2096,197 @@ export function useNotesVault() {
     }
   }, [db, scheduleAutoDriveBackup]);
 
-  // Sync / Backup execution with real-time percentage progress (Firestore live sync or Upload-Only Drive Backup)
+  // Multi-cloud sync execution + optional Secondary Mirror Backup
   const triggerSync = useCallback(async () => {
-    if (syncConfig.target === 'gdrive' && !syncConfig.e2eeEnabled) {
-      await backupToGoogleDrive(syncConfig.gdriveAccessToken);
-      return;
-    }
-
+    const cfg = syncConfigRef.current;
     const activeNotes = notesRef.current.filter(n => !n.trash);
     const total = activeNotes.length;
+
+    const effectiveConfig: SyncConfig = {
+      ...cfg,
+      gdriveAccessToken: cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive') || undefined,
+      oneDriveAccessToken:
+        cfg.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined,
+      dropboxAccessToken:
+        cfg.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined,
+    };
+
+    const targets: SyncConfig['target'][] = [effectiveConfig.target];
+    if (
+      effectiveConfig.secondaryMirrorEnabled &&
+      effectiveConfig.secondaryTarget &&
+      effectiveConfig.secondaryTarget !== 'none' &&
+      effectiveConfig.secondaryTarget !== effectiveConfig.target
+    ) {
+      targets.push(effectiveConfig.secondaryTarget);
+    }
+
+    // Fast path: single non-E2EE Google Drive target uses incremental NoteNotes_Backup sync
+    if (targets.length === 1 && targets[0] === 'gdrive' && !effectiveConfig.e2eeEnabled) {
+      await backupToGoogleDrive(effectiveConfig.gdriveAccessToken);
+      return;
+    }
 
     setIsSyncing(true);
     setSyncProgress({
       active: true,
       phase: 'uploading',
+      stage: 'Preparing sync…',
       current: 0,
       total,
-      percentage: total === 0 ? 100 : 5,
-      message: total === 0 ? 'Nothing to sync.' : `Preparing ${total} note(s) for sync...`,
+      percentage: total === 0 ? 100 : 4,
+      message:
+        total === 0
+          ? 'Nothing to sync.'
+          : targets.length > 1
+          ? `Preparing dual sync (${targets[0]} + ${targets[1]})…`
+          : `Preparing ${total} note(s) for sync…`,
     });
 
+    const syncedLabels: string[] = [];
+
     try {
-      let adapter = localFolderAdapter;
-      let effectiveConfig = syncConfig;
+      for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+        const target = targets[tIdx];
+        const basePct = Math.round((tIdx / targets.length) * 100);
+        const spanPct = Math.round(100 / targets.length);
 
-      if (syncConfig.target === 'gdrive') {
-        adapter = googleDriveAdapter;
-        const token =
-          syncConfig.gdriveAccessToken?.trim() ||
-          getGoogleDriveAccessToken('backup') ||
-          (await fetchGoogleDriveToken(false, 'backup'));
-        effectiveConfig = { ...syncConfig, gdriveAccessToken: token };
-      } else if (syncConfig.target === 'onedrive') {
-        adapter = oneDriveAdapter;
-      } else if (syncConfig.target === 'dropbox') {
-        adapter = dropboxAdapter;
-      } else if (syncConfig.target === 'webdav') {
-        adapter = webdavAdapter;
-      } else if (syncConfig.target === 's3') {
-        adapter = s3Adapter;
-      } else if (syncConfig.target === 'firebase') {
-        adapter = firebaseAdapter;
-      }
+        if (target === 'gdrive' && !effectiveConfig.e2eeEnabled) {
+          const gRes = await backupNotesToDrive({
+            tokenOverride: effectiveConfig.gdriveAccessToken,
+            silent: true,
+            onProgress: (p) => {
+              const scaled = basePct + Math.round((p.percentage / 100) * spanPct);
+              setSyncProgress({
+                ...p,
+                active: true,
+                stage:
+                  targets.length > 1
+                    ? `[${tIdx + 1}/${targets.length}] Google Drive Backup…`
+                    : p.stage,
+                percentage: Math.min(99, scaled),
+              });
+            },
+          });
+          syncedLabels.push(`Google Drive (${gRes.backedUpCount} updated)`);
+          continue;
+        }
 
-      // If syncing with Firestore (non-E2EE), check for newer remote notes and save pre-sync snapshots before overwriting
-      const skippedUploadIds = new Set<string>();
-      if (syncConfig.target === 'firebase' && !effectiveConfig.e2eeEnabled) {
-        const remoteFiles = await adapter.listFiles(effectiveConfig);
-        const notesToUpdateLocally: Note[] = [];
-        for (const rf of remoteFiles) {
-          if (!rf.content || rf.path.endsWith('.enc')) continue;
-          const parts = rf.path.split('/');
-          const rawTitle = (parts.pop() || rf.path).replace(/\.md$/i, '');
-          const rawNotebook = parts.join('/') || '';
-          const parsed = parseMarkdownToNote(rf.content, rawTitle, rawNotebook, 'firebase', rf.updatedAt);
-          const localMatch = activeNotes.find(
-            n =>
-              n.id === parsed.id ||
-              (n.title.trim().toLowerCase() === parsed.title.trim().toLowerCase() &&
-                n.notebook.trim().toLowerCase() === parsed.notebook.trim().toLowerCase())
-          );
-          if (localMatch && rf.updatedAt > localMatch.updatedAt + 5000) {
-            notesToUpdateLocally.push({
-              ...parsed,
-              id: localMatch.id,
-              rev: Math.max(localMatch.rev + 1, parsed.rev),
-            });
-            skippedUploadIds.add(localMatch.id);
+        let adapter = localFolderAdapter;
+        let runConfig = effectiveConfig;
+
+        if (target === 'gdrive') {
+          adapter = googleDriveAdapter;
+          const token =
+            effectiveConfig.gdriveAccessToken?.trim() ||
+            getGoogleDriveAccessToken('backup') ||
+            (await fetchGoogleDriveToken(false, 'backup'));
+          runConfig = { ...effectiveConfig, gdriveAccessToken: token };
+        } else if (target === 'onedrive') {
+          if (!effectiveConfig.oneDriveAccessToken?.trim()) {
+            throw new Error(
+              'OneDrive access token is missing. Use "Sign In & Grab OAuth Token" or paste a token in Sync Settings.'
+            );
+          }
+          adapter = oneDriveAdapter;
+        } else if (target === 'dropbox') {
+          if (!effectiveConfig.dropboxAccessToken?.trim()) {
+            throw new Error(
+              'Dropbox access token is missing. Use "Sign In & Grab OAuth Token" or paste a token in Sync Settings.'
+            );
+          }
+          adapter = dropboxAdapter;
+        } else if (target === 'webdav') {
+          if (!effectiveConfig.webdavUrl?.trim()) {
+            throw new Error('WebDAV Server URL is required before syncing.');
+          }
+          adapter = webdavAdapter;
+        } else if (target === 's3') {
+          if (!effectiveConfig.s3Endpoint?.trim() || !effectiveConfig.s3Bucket?.trim()) {
+            throw new Error('S3 Endpoint URL and Bucket Name are required before syncing.');
+          }
+          adapter = s3Adapter;
+        } else if (target === 'firebase') {
+          adapter = firebaseAdapter;
+        }
+
+        // If syncing with Firestore (non-E2EE), check for newer remote notes
+        const skippedUploadIds = new Set<string>();
+        if (target === 'firebase' && !runConfig.e2eeEnabled) {
+          const remoteFiles = await adapter.listFiles(runConfig);
+          const notesToUpdateLocally: Note[] = [];
+          for (const rf of remoteFiles) {
+            if (!rf.content || rf.path.endsWith('.enc')) continue;
+            const parts = rf.path.split('/');
+            const rawTitle = (parts.pop() || rf.path).replace(/\.md$/i, '');
+            const rawNotebook = parts.join('/') || '';
+            const parsed = parseMarkdownToNote(rf.content, rawTitle, rawNotebook, 'firebase', rf.updatedAt);
+            const localMatch = activeNotes.find(
+              n =>
+                n.id === parsed.id ||
+                (n.title.trim().toLowerCase() === parsed.title.trim().toLowerCase() &&
+                  n.notebook.trim().toLowerCase() === parsed.notebook.trim().toLowerCase())
+            );
+            if (localMatch && rf.updatedAt > localMatch.updatedAt + 5000) {
+              notesToUpdateLocally.push({
+                ...parsed,
+                id: localMatch.id,
+                rev: Math.max(localMatch.rev + 1, parsed.rev),
+              });
+              skippedUploadIds.add(localMatch.id);
+            }
+          }
+          if (notesToUpdateLocally.length > 0) {
+            await importNotesBatch(notesToUpdateLocally, { source: 'firebase' });
           }
         }
-        if (notesToUpdateLocally.length > 0) {
-          await importNotesBatch(notesToUpdateLocally, { source: 'firebase' });
+
+        for (let i = 0; i < activeNotes.length; i++) {
+          const note = activeNotes[i];
+          if (skippedUploadIds.has(note.id)) continue;
+          const pct = basePct + Math.round(((i + 1) / Math.max(1, total)) * spanPct);
+          setSyncProgress({
+            active: true,
+            phase: 'uploading',
+            stage:
+              targets.length > 1
+                ? `[${tIdx + 1}/${targets.length}] ${adapter.name} (${i + 1}/${total})…`
+                : `Syncing to ${adapter.name} (${i + 1}/${total})…`,
+            current: i + 1,
+            total,
+            percentage: Math.min(99, pct),
+            message: `${adapter.name}: ${note.title}`,
+          });
+
+          let content =
+            `---\ntitle: "${note.title}"\nnotebook: "${note.notebook}"\ntags: [${note.tags.map(t => `"${t}"`).join(', ')}]\npinned: ${note.pinned}\nupdatedAt: ${note.updatedAt}\nrev: ${note.rev}\n---\n\n` +
+            note.content;
+          let filename = `${note.notebook ? note.notebook + '/' : ''}${note.title}.md`;
+
+          if (runConfig.e2eeEnabled && runConfig.e2eePassphrase) {
+            content = await encryptData(content, runConfig.e2eePassphrase);
+            filename = filename.replace('.md', '.enc');
+          }
+
+          await adapter.uploadFile(runConfig, {
+            path: filename,
+            content,
+            updatedAt: note.updatedAt,
+            rev: note.rev.toString(),
+          });
+
+          if (i > 0 && i % 15 === 0) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
         }
+
+        syncedLabels.push(adapter.name);
       }
 
-      for (let i = 0; i < activeNotes.length; i++) {
-        const note = activeNotes[i];
-        if (skippedUploadIds.has(note.id)) continue;
-        const pct = Math.round(((i + 1) / Math.max(1, total)) * 100);
-        setSyncProgress({
-          active: true,
-          phase: 'uploading',
-          stage: `Syncing notes (${i + 1} / ${total})…`,
-          current: i + 1,
-          total,
-          percentage: pct,
-          message: `Syncing (${i + 1}/${total}): ${note.title}`,
-        });
-
-        let content =
-          `---\ntitle: "${note.title}"\nnotebook: "${note.notebook}"\ntags: [${note.tags.map(t => `"${t}"`).join(', ')}]\npinned: ${note.pinned}\nupdatedAt: ${note.updatedAt}\nrev: ${note.rev}\n---\n\n` +
-          note.content;
-        let filename = `${note.notebook ? note.notebook + '/' : ''}${note.title}.md`;
-
-        if (effectiveConfig.e2eeEnabled && effectiveConfig.e2eePassphrase) {
-          content = await encryptData(content, effectiveConfig.e2eePassphrase);
-          filename = filename.replace('.md', '.enc');
-        }
-
-        await adapter.uploadFile(effectiveConfig, {
-          path: filename,
-          content,
-          updatedAt: note.updatedAt,
-          rev: note.rev.toString(),
-        });
-
-        if (i > 0 && i % 15 === 0) {
-          await new Promise<void>(resolve => setTimeout(resolve, 0));
-        }
-      }
+      const summary =
+        syncedLabels.length > 1
+          ? `Synced ${total} note(s) to ${syncedLabels[0]} + mirrored to ${syncedLabels[1]}.`
+          : `Synced ${total} note(s) to ${syncedLabels[0] || 'sync target'}.`;
 
       setSyncProgress({
         active: false,
@@ -2166,10 +2295,12 @@ export function useNotesVault() {
         current: total,
         total,
         percentage: 100,
-        message: `Synced ${total} note(s) to ${adapter.name}.`,
+        message: summary,
       });
+      showToast(summary);
     } catch (err) {
       console.error('Sync failed:', err);
+      const msg = err instanceof Error ? err.message : 'Sync failed.';
       setSyncProgress({
         active: false,
         phase: 'error',
@@ -2177,12 +2308,13 @@ export function useNotesVault() {
         current: 0,
         total,
         percentage: 0,
-        message: err instanceof Error ? err.message : 'Sync failed.',
+        message: msg,
       });
+      showToast(msg, 'info');
     } finally {
       setIsSyncing(false);
     }
-  }, [syncConfig, importNotesBatch, backupToGoogleDrive]);
+  }, [importNotesBatch, backupToGoogleDrive, backupNotesToDrive, showToast]);
 
   // Unified Joplin-style explicit manual Cloud Drive directory importer (folders + .md files)
   const importCloudDriveDirectory = useCallback(
@@ -2216,8 +2348,10 @@ export function useNotesVault() {
         if (provider === 'gdrive') {
           const currentUser = getCurrentUser();
           let token =
-            getGoogleDriveAccessToken('full') ||
             tokenOverride?.trim() ||
+            syncConfig.gdriveAccessToken?.trim() ||
+            getPersistedOAuthToken('gdrive') ||
+            getGoogleDriveAccessToken('full') ||
             (await fetchGoogleDriveToken(!currentUser, 'full'));
 
           const isRoot = !folderRef || folderRef === 'root';
@@ -2230,9 +2364,12 @@ export function useNotesVault() {
             setSyncProgress(progress);
           });
         } else if (provider === 'onedrive') {
-          const token = tokenOverride?.trim() || syncConfig.oneDriveAccessToken?.trim();
+          const token =
+            tokenOverride?.trim() ||
+            syncConfig.oneDriveAccessToken?.trim() ||
+            getPersistedOAuthToken('onedrive');
           if (!token) {
-            throw new Error('Enter a OneDrive access token before scanning folders.');
+            throw new Error('Enter or grab a OneDrive access token before scanning folders.');
           }
           const pathToScan = (folderRef ?? 'NoteNotes').trim();
           targetLabel = pathToScan || 'OneDrive';
@@ -2240,9 +2377,12 @@ export function useNotesVault() {
             setSyncProgress(progress);
           });
         } else {
-          const token = tokenOverride?.trim() || syncConfig.dropboxAccessToken?.trim();
+          const token =
+            tokenOverride?.trim() ||
+            syncConfig.dropboxAccessToken?.trim() ||
+            getPersistedOAuthToken('dropbox');
           if (!token) {
-            throw new Error('Enter a Dropbox access token before scanning folders.');
+            throw new Error('Enter or grab a Dropbox access token before scanning folders.');
           }
           const pathToScan = (folderRef ?? '').trim();
           targetLabel = pathToScan.replace(/^\/+/, '') || 'Dropbox';
@@ -2389,8 +2529,10 @@ export function useNotesVault() {
       try {
         const currentUser = getCurrentUser();
         const token =
-          getGoogleDriveAccessToken('full') ||
           tokenOverride?.trim() ||
+          syncConfig.gdriveAccessToken?.trim() ||
+          getPersistedOAuthToken('gdrive') ||
+          getGoogleDriveAccessToken('full') ||
           (await fetchGoogleDriveToken(!currentUser, 'full'));
 
         const result = await importSpecificDriveFiles(token, files, notebookName, (p) => setSyncProgress(p));

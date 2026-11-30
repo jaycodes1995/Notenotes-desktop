@@ -143,14 +143,20 @@ export interface SyncConfig {
   syncIntervalMinutes: number;
   e2eeEnabled: boolean;
   e2eePassphrase?: string;
+  // Optional secondary mirror backup target
+  secondaryMirrorEnabled?: boolean;
+  secondaryTarget?: SyncTargetType;
   // Provider specific settings
   localFolderPath?: string;
   gdriveAccessToken?: string;
+  gdriveClientId?: string;
   gdriveFolderId?: string;
   gdriveFolderName?: string;
   driveBackupFolderId?: string;
   oneDriveAccessToken?: string;
+  oneDriveClientId?: string;
   dropboxAccessToken?: string;
+  dropboxClientId?: string;
   webdavUrl?: string;
   webdavUser?: string;
   webdavPass?: string;

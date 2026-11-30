@@ -23,6 +23,11 @@ import {
   Square,
   Users,
   HardDrive,
+  KeyRound,
+  Layers,
+  Eye,
+  EyeOff,
+  Trash2,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -43,6 +48,12 @@ import {
   listAllDriveFolders,
   listDriveFolderContents,
 } from '../services/sync/adapters/googleDriveAdapter';
+import { oneDriveAdapter } from '../services/sync/adapters/oneDriveAdapter';
+import { dropboxAdapter } from '../services/sync/adapters/dropboxAdapter';
+import { webdavAdapter } from '../services/sync/adapters/webdavAdapter';
+import { s3Adapter } from '../services/sync/adapters/s3Adapter';
+import { localFolderAdapter } from '../services/sync/adapters/localFolderAdapter';
+import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
 import {
   signInWithGoogle,
   signOutFirebase,
@@ -52,6 +63,16 @@ import {
   getGoogleDriveTokenScope,
   fetchGoogleDriveToken,
 } from '../services/auth/firebaseAuth';
+import {
+  clearPersistedOAuthToken,
+  DEFAULT_GDRIVE_OAUTH_CLIENT_ID,
+  extractOAuthTokenFromInput,
+  getExpectedWebRedirectUri,
+  getPersistedOAuthToken,
+  launchDirectOAuthFlow,
+  OAuthSyncProvider,
+  savePersistedOAuthToken,
+} from '../services/auth/directOAuth';
 import { ToggleSwitch } from './ToggleSwitch';
 
 interface SyncSettingsModalProps {
@@ -142,6 +163,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [importDetails, setImportDetails] = useState<CloudDirectoryImportSummary | null>(null);
   const [isCleaningDups, setIsCleaningDups] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'cloud' | 'import' | 'security'>('cloud');
+  const [oauthLoadingProvider, setOauthLoadingProvider] = useState<OAuthSyncProvider | null>(null);
+  const [revealTokenFor, setRevealTokenFor] = useState<Partial<Record<OAuthSyncProvider, boolean>>>({});
+  const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
+  const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
+  const [testDetailMessage, setTestDetailMessage] = useState<string | null>(null);
 
   useEffect(() => {
     setConfig(syncConfig);
@@ -149,19 +175,21 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
-      setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
-      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
+      const hasDirectGdrive = Boolean(syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive'));
+      setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
+      setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
     }
-  }, [isOpen]);
+  }, [isOpen, syncConfig.gdriveAccessToken]);
 
   useEffect(() => {
     const unsub = subscribeToAuthState((user) => {
       setCurrentUser(user);
-      setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
-      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
+      const hasDirectGdrive = Boolean(syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive'));
+      setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
+      setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
     });
     return () => unsub();
-  }, []);
+  }, [syncConfig.gdriveAccessToken]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'import') return;
@@ -180,7 +208,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       return;
     }
 
-    const token = manualTokenInput.trim() || getGoogleDriveAccessToken('full');
+    const token =
+      manualTokenInput.trim() ||
+      config.gdriveAccessToken?.trim() ||
+      getPersistedOAuthToken('gdrive') ||
+      getGoogleDriveAccessToken('full');
     if (!token) {
       return;
     }
@@ -237,21 +269,169 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     onClose();
   };
 
+  const isElectronEnv =
+    typeof window !== 'undefined' &&
+    Boolean((window as Window & { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron);
+
+  const testSingleTarget = async (target: SyncTargetType, cfgToTest: SyncConfig): Promise<boolean> => {
+    const withTokens: SyncConfig = {
+      ...cfgToTest,
+      gdriveAccessToken:
+        cfgToTest.gdriveAccessToken?.trim() ||
+        getPersistedOAuthToken('gdrive') ||
+        getGoogleDriveAccessToken() ||
+        undefined,
+      oneDriveAccessToken:
+        cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined,
+      dropboxAccessToken:
+        cfgToTest.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined,
+    };
+
+    if (target === 'local') return localFolderAdapter.testConnection(withTokens);
+    if (target === 'gdrive') return googleDriveAdapter.testConnection(withTokens);
+    if (target === 'onedrive') return oneDriveAdapter.testConnection(withTokens);
+    if (target === 'dropbox') return dropboxAdapter.testConnection(withTokens);
+    if (target === 'webdav') return webdavAdapter.testConnection(withTokens);
+    if (target === 's3') return s3Adapter.testConnection(withTokens);
+    if (target === 'firebase') return firebaseAdapter.testConnection(withTokens);
+    return false;
+  };
+
   const handleTestConnection = async () => {
     setTestStatus('testing');
+    setTestDetailMessage(null);
+    setDriveError(null);
     try {
-      const ok = isLocalBackupTarget ? true : await googleDriveAdapter.testConnection(config);
-      setTestStatus(ok ? 'success' : 'failed');
+      const primaryOk = await testSingleTarget(config.target, config);
+      if (
+        config.secondaryMirrorEnabled &&
+        config.secondaryTarget &&
+        config.secondaryTarget !== 'none' &&
+        config.secondaryTarget !== config.target
+      ) {
+        const secondaryOk = await testSingleTarget(config.secondaryTarget, config);
+        setTestStatus(primaryOk && secondaryOk ? 'success' : 'failed');
+        setTestDetailMessage(
+          `Primary (${config.target}): ${primaryOk ? 'OK' : 'Failed'} · Mirror (${config.secondaryTarget}): ${secondaryOk ? 'OK' : 'Failed'}`
+        );
+      } else {
+        setTestStatus(primaryOk ? 'success' : 'failed');
+      }
     } catch {
       setTestStatus('failed');
     }
   };
 
-  const clearLegacySavedDriveToken = () => {
-    if (config.gdriveAccessToken) {
-      const cleaned = { ...config, gdriveAccessToken: undefined };
-      setConfig(cleaned);
-      onUpdateSyncConfig(cleaned);
+  const handleGrabOAuthToken = async (provider: OAuthSyncProvider) => {
+    setDriveError(null);
+    setImportSummary(null);
+    setOauthLoadingProvider(provider);
+    try {
+      const clientId =
+        provider === 'gdrive'
+          ? config.gdriveClientId?.trim() || DEFAULT_GDRIVE_OAUTH_CLIENT_ID
+          : provider === 'onedrive'
+          ? config.oneDriveClientId?.trim()
+          : config.dropboxClientId?.trim();
+
+      const res = await launchDirectOAuthFlow({
+        provider,
+        clientId,
+        driveScopeMode: 'full',
+      });
+
+      const updated: SyncConfig =
+        provider === 'gdrive'
+          ? { ...config, gdriveAccessToken: res.accessToken, gdriveClientId: res.clientId }
+          : provider === 'onedrive'
+          ? { ...config, oneDriveAccessToken: res.accessToken, oneDriveClientId: res.clientId }
+          : { ...config, dropboxAccessToken: res.accessToken, dropboxClientId: res.clientId };
+
+      setConfig(updated);
+      onUpdateSyncConfig(updated);
+
+      if (provider === 'gdrive') {
+        setHasDriveToken(true);
+        setHasFullDriveToken(true);
+      }
+
+      setTestStatus('success');
+      setTestDetailMessage(
+        `${provider === 'gdrive' ? 'Google Drive' : provider === 'onedrive' ? 'OneDrive' : 'Dropbox'} OAuth token captured and saved persistently.`
+      );
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : `Failed to capture ${provider} OAuth token.`);
+      setTestStatus('failed');
+    } finally {
+      setOauthLoadingProvider(null);
+    }
+  };
+
+  const handleManualTokenPasteChange = (provider: OAuthSyncProvider, rawValue: string) => {
+    const clean = extractOAuthTokenFromInput(rawValue);
+    let updated: SyncConfig;
+    if (provider === 'gdrive') {
+      updated = { ...config, gdriveAccessToken: clean };
+      if (clean) {
+        savePersistedOAuthToken('gdrive', clean, { clientId: config.gdriveClientId });
+        setHasDriveToken(true);
+        setHasFullDriveToken(true);
+      } else {
+        clearPersistedOAuthToken('gdrive');
+      }
+    } else if (provider === 'onedrive') {
+      updated = { ...config, oneDriveAccessToken: clean };
+      if (clean) {
+        savePersistedOAuthToken('onedrive', clean, { clientId: config.oneDriveClientId });
+      } else {
+        clearPersistedOAuthToken('onedrive');
+      }
+    } else {
+      updated = { ...config, dropboxAccessToken: clean };
+      if (clean) {
+        savePersistedOAuthToken('dropbox', clean, { clientId: config.dropboxClientId });
+      } else {
+        clearPersistedOAuthToken('dropbox');
+      }
+    }
+    setConfig(updated);
+    onUpdateSyncConfig(updated);
+  };
+
+  const handleClearPersistedToken = (provider: OAuthSyncProvider) => {
+    clearPersistedOAuthToken(provider);
+    const updated: SyncConfig =
+      provider === 'gdrive'
+        ? { ...config, gdriveAccessToken: '' }
+        : provider === 'onedrive'
+        ? { ...config, oneDriveAccessToken: '' }
+        : { ...config, dropboxAccessToken: '' };
+    setConfig(updated);
+    onUpdateSyncConfig(updated);
+    if (provider === 'gdrive') {
+      setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
+      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
+    }
+  };
+
+  const handleImportExternalCloudProvider = async (provider: 'onedrive' | 'dropbox') => {
+    setDriveError(null);
+    setImportSummary(null);
+    setImportDetails(null);
+    try {
+      const folderPath = provider === 'onedrive' ? oneDriveImportPath : dropboxImportPath;
+      const token =
+        provider === 'onedrive'
+          ? config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined
+          : config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined;
+      onUpdateSyncConfig(config);
+      const res = await onImportCloudDirectory(provider, folderPath, folderPath || provider, token);
+      setImportDetails(res);
+      setImportSummary(
+        `${provider === 'onedrive' ? 'OneDrive' : 'Dropbox'} import complete: ${res.importedCount} imported, ${res.updatedCount} updated.`
+      );
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : `Failed to import from ${provider}.`);
     }
   };
 
@@ -259,11 +439,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     const manual = manualTokenInput.trim();
     if (manual) return manual;
 
+    const persistedDirect = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive');
+    if (persistedDirect && !forceConsent) {
+      setHasDriveToken(true);
+      setHasFullDriveToken(true);
+      return persistedDirect;
+    }
+
     const existingFull = getGoogleDriveAccessToken('full');
     if (existingFull && !forceConsent) {
       setHasDriveToken(true);
       setHasFullDriveToken(true);
-      clearLegacySavedDriveToken();
       return existingFull;
     }
 
@@ -271,7 +457,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setCurrentUser(getCurrentUser());
     setHasDriveToken(true);
     setHasFullDriveToken(true);
-    clearLegacySavedDriveToken();
     return token;
   };
 
@@ -283,13 +468,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       if (session.driveAccessToken) {
         setHasDriveToken(true);
         setHasFullDriveToken(getGoogleDriveTokenScope() === 'full' || scopeMode === 'full');
-      }
-      // Never persist OAuth access tokens into IndexedDB syncConfig so a backup-only
-      // drive.file token never blocks full Drive folder browsing later.
-      if (config.gdriveAccessToken) {
-        const updated = { ...config, gdriveAccessToken: undefined };
-        setConfig(updated);
-        onUpdateSyncConfig(updated);
       }
       setTestStatus('success');
       if (scopeMode === 'full') {
@@ -310,8 +488,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const handleSignOut = async () => {
     await signOutFirebase();
     setCurrentUser(null);
-    setHasDriveToken(false);
-    setHasFullDriveToken(false);
+    setHasDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive')));
+    setHasFullDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive')));
     setManualTokenInput('');
     setDriveFolders([]);
     setDriveFiles([]);
@@ -320,7 +498,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setFolderSearchResults(null);
     setFolderStack([{ id: 'root', name: 'My Drive' }]);
     setSelectedImportFolder({ id: 'root', name: 'My Drive', path: 'My Drive' });
-    clearLegacySavedDriveToken();
     setTestStatus('idle');
   };
 
@@ -426,7 +603,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setImportSummary(null);
     setImportDetails(null);
     try {
-      clearLegacySavedDriveToken();
       const token = await getFullDriveImportToken(false);
       const destNotebook =
         destinationMode === 'custom' && customDestNotebook.trim()
@@ -654,206 +830,742 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             </div>
           )}
 
-          {/* Target Selector (Cloud & Backup tab) */}
-          {activeTab === 'cloud' && (
-          <div className="space-y-2">
-            <label className="font-semibold text-white flex items-center gap-1.5">
-              <Cloud size={14} className="text-cyan-400" /> Sync Provider Target
-            </label>
-            <select
-              value={isLocalBackupTarget ? 'local' : 'gdrive'}
-              onChange={e => {
-                setConfig({ ...config, target: e.target.value as SyncTargetType });
-                setTestStatus('idle');
-                setDriveError(null);
-              }}
-              className="w-full bg-zinc-950 border border-zinc-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-cyan-500"
-            >
-              <option value="gdrive">Google Drive (NoteNotes_Backup)</option>
-              <option value="local">Local Folder Backup</option>
-            </select>
-          </div>
-          )}
-
-          {/* Local Folder / Archive Backup Card (when Local Folder Backup selected) */}
-          {activeTab === 'cloud' && isLocalBackupTarget && (
-            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="font-semibold text-white mb-1 flex items-center gap-1.5">
-                  <HardDrive size={15} className="text-cyan-400" /> Local Folder & ZIP Backup
-                </div>
-                <p className="text-zinc-400">
-                  Export your entire vault as a local `.zip` archive or restore notes from a saved backup.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleExportZip}
-                  className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                >
-                  <Download size={14} /> Export Backup ZIP
-                </button>
-                <label className="bg-zinc-800 hover:bg-zinc-700 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 cursor-pointer transition">
-                  <Upload size={14} /> Restore ZIP
-                  <input type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
-                </label>
-              </div>
-            </div>
-          )}
-
-          {/* Firebase / Google Account Auth Card */}
-          {activeTab === 'cloud' && !isLocalBackupTarget && (
-            <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-white flex items-center gap-1.5">
-                  <UserCheck size={16} className="text-cyan-400" /> Firebase Google Authentication
-                </span>
-                {currentUser ? (
-                  <div className="flex items-center gap-2">
-                    {!hasDriveToken && (
-                      <button
-                        onClick={() => handleGoogleSignIn('backup')}
-                        className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium transition"
-                      >
-                        Grant Drive Backup Access
-                      </button>
-                    )}
-                    <button
-                      onClick={handleSignOut}
-                      className="bg-red-500/20 text-red-400 hover:bg-red-500/30 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
-                    >
-                      <LogOut size={13} /> Sign Out
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    onClick={() => handleGoogleSignIn('backup')}
-                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 transition"
-                  >
-                    Sign in with Google
-                  </button>
-                )}
-              </div>
-
-              {currentUser ? (
-                <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2.5 rounded-lg border border-emerald-500/20">
-                  <span className="flex items-center gap-2">
-                    <CheckCircle2 size={15} /> Signed in as <strong>{currentUser.email}</strong>
-                  </span>
-                  <span className="text-[11px] text-cyan-300">
-                    {hasFullDriveToken
-                      ? 'Full Drive + Backup Ready'
-                      : hasDriveToken
-                      ? 'Backup Ready'
-                      : 'Token needed'}
-                  </span>
-                </div>
-              ) : (
-                <p className="text-zinc-400">
-                  Sign in once with Google via Firebase to authenticate your session and securely fetch OAuth tokens for Google Drive & Cloud Sync.
-                </p>
-              )}
-            </div>
-          )}
-
-          {/* Google Drive Safe Upload-Only Backup */}
-          {activeTab === 'cloud' && !isLocalBackupTarget && (
-            <div className="space-y-4">
-              {/* Upload-Only Backup Panel */}
-              <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="font-semibold text-white flex items-center gap-1.5">
-                      <Upload size={15} className="text-cyan-400" /> Safe Upload-Only Backup (<span className="font-mono text-cyan-300">NoteNotes_Backup</span>)
+          {/* Provider & Secondary Mirror Selectors (Cloud & Backup tab) */}
+          {activeTab === 'cloud' && (() => {
+            const renderProviderPanel = (providerTarget: SyncTargetType, isSecondarySection = false) => {
+              if (providerTarget === 'local') {
+                return (
+                  <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-white mb-1 flex items-center gap-1.5">
+                          <HardDrive size={15} className="text-cyan-400" />
+                          {isSecondarySection ? 'Mirror: Local Folder & ZIP Backup' : 'Local Folder & ZIP Backup'}
+                        </div>
+                        <p className="text-zinc-400">
+                          Cache notes locally for folder sync, export a full `.zip` archive, or restore notes from a backup.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleExportZip}
+                          className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                        >
+                          <Download size={14} /> Export Backup ZIP
+                        </button>
+                        <label className="bg-zinc-800 hover:bg-zinc-700 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 cursor-pointer transition">
+                          <Upload size={14} /> Restore ZIP
+                          <input type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
+                        </label>
+                      </div>
                     </div>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">
-                      Updates existing backed-up `.md` files in-place inside <strong className="text-zinc-200">NoteNotes_Backup</strong> (with matching notebook subfolders). Never pulls or overwrites local notes automatically.
-                    </p>
+                    <div className="space-y-1">
+                      <label className="font-medium text-zinc-300">Local Sync Label / Folder Path (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. C:\\Users\\You\\Documents\\NoteNotes"
+                        value={config.localFolderPath || ''}
+                        onChange={e => setConfig({ ...config, localFolderPath: e.target.value })}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
                   </div>
-                  <span
-                    className={`px-2.5 py-1 rounded-full text-[11px] font-medium border shrink-0 ${
-                      driveBackupStatus.state === 'up-to-date'
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                        : driveBackupStatus.state === 'backing-up'
-                        ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
-                        : driveBackupStatus.state === 'error'
-                        ? 'bg-red-500/10 border-red-500/30 text-red-400'
-                        : driveBackupStatus.state === 'pending'
-                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
-                        : 'bg-zinc-900 border-zinc-700 text-zinc-400'
-                    }`}
-                  >
-                    {driveBackupStatus.label}
-                  </span>
-                </div>
+                );
+              }
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <span className="text-[11px] text-zinc-400">
-                    Pending changes: <strong className="text-white">{driveBackupStatus.pendingCount}</strong> note{driveBackupStatus.pendingCount === 1 ? '' : 's'}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      onClick={handleCreateDatedSnapshot}
-                      disabled={isSyncing || driveBackupStatus.state === 'backing-up'}
-                      className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                      title="Creates a dated folder (Backup_YYYY-MM-DD_HHmm) inside NoteNotes_Backup with all non-trashed notes"
-                    >
-                      <Folder size={14} className="text-cyan-400" />
-                      Save Full Snapshot Folder
-                    </button>
-                    <button
-                      onClick={handleBackupToGoogleDrive}
-                      disabled={isSyncing || driveBackupStatus.state === 'backing-up'}
-                      className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                    >
-                      {driveBackupStatus.state === 'backing-up' ? (
-                        <RefreshCw size={14} className="animate-spin" />
-                      ) : (
-                        <Upload size={14} />
+              if (providerTarget === 'gdrive') {
+                const gdriveToken = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive') || '';
+                const isRevealed = Boolean(revealTokenFor.gdrive);
+                return (
+                  <div className="space-y-4">
+                    {/* Direct OAuth Token Finder (Independent of Firebase, Persistent Across .exe Restarts) */}
+                    <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-semibold text-white flex items-center gap-1.5">
+                            <KeyRound size={15} className="text-cyan-400" /> Google Drive OAuth Token Finder
+                          </span>
+                          <p className="text-[11px] text-zinc-400 mt-0.5">
+                            Direct OAuth2 login independent of Firebase. Tokens persist locally across Windows `.exe` restarts.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleGrabOAuthToken('gdrive')}
+                            disabled={oauthLoadingProvider === 'gdrive'}
+                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                          >
+                            {oauthLoadingProvider === 'gdrive' ? (
+                              <RefreshCw size={13} className="animate-spin" />
+                            ) : (
+                              <KeyRound size={13} />
+                            )}
+                            Sign In &amp; Grab OAuth Token
+                          </button>
+                          {gdriveToken && (
+                            <button
+                              type="button"
+                              onClick={() => handleClearPersistedToken('gdrive')}
+                              className="p-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 transition"
+                              title="Clear saved Google Drive token"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium text-zinc-300">
+                          Google OAuth Client ID (built-in desktop client preconfigured)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder={DEFAULT_GDRIVE_OAUTH_CLIENT_ID}
+                          value={config.gdriveClientId ?? DEFAULT_GDRIVE_OAUTH_CLIENT_ID}
+                          onChange={e => setConfig({ ...config, gdriveClientId: e.target.value })}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+
+                      {gdriveToken && (
+                        <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20 text-[11px]">
+                          <span className="flex items-center gap-1.5 font-medium">
+                            <CheckCircle2 size={14} /> Persistent Google Drive OAuth token saved
+                          </span>
+                          <span className="font-mono text-emerald-300/80">
+                            {gdriveToken.slice(0, 8)}...{gdriveToken.slice(-4)}
+                          </span>
+                        </div>
                       )}
-                      Backup to Google Drive Now
-                    </button>
-                  </div>
-                </div>
 
-                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/80">
-                  <div>
-                    <div className="font-medium text-zinc-200">Auto-Backup Edits to Drive</div>
-                    <div className="text-zinc-400">
-                      Silently back up new and edited .md notes to NoteNotes_Backup 15s after typing stops
+                      <details className="pt-0.5">
+                        <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
+                          Paste / Inspect Access Token
+                        </summary>
+                        <div className="mt-2 space-y-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type={isRevealed ? 'text' : 'password'}
+                              placeholder="Paste ya29... token or full OAuth callback URL (#access_token=...)"
+                              value={config.gdriveAccessToken || ''}
+                              onChange={e => handleManualTokenPasteChange('gdrive', e.target.value)}
+                              className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setRevealTokenFor(prev => ({ ...prev, gdrive: !prev.gdrive }))}
+                              className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
+                              title={isRevealed ? 'Hide token' : 'Inspect token'}
+                            >
+                              {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-zinc-500">
+                            Redirect URI: <code className="text-zinc-400">{isElectronEnv ? 'http://localhost' : getExpectedWebRedirectUri()}</code>
+                          </p>
+                        </div>
+                      </details>
+                    </div>
+
+                    {/* Optional Firebase Google Authentication */}
+                    <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-white flex items-center gap-1.5">
+                          <UserCheck size={16} className="text-cyan-400" /> Optional: Firebase Google Session
+                        </span>
+                        {currentUser ? (
+                          <div className="flex items-center gap-2">
+                            {!hasDriveToken && (
+                              <button
+                                onClick={() => handleGoogleSignIn('backup')}
+                                className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium transition"
+                              >
+                                Grant Drive Backup Access
+                              </button>
+                            )}
+                            <button
+                              onClick={handleSignOut}
+                              className="bg-red-500/20 text-red-400 hover:bg-red-500/30 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
+                            >
+                              <LogOut size={13} /> Sign Out
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => handleGoogleSignIn('backup')}
+                            className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-2 transition"
+                          >
+                            Sign in with Firebase
+                          </button>
+                        )}
+                      </div>
+
+                      {currentUser && (
+                        <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2.5 rounded-lg border border-emerald-500/20">
+                          <span className="flex items-center gap-2">
+                            <CheckCircle2 size={15} /> Signed in as <strong>{currentUser.email}</strong>
+                          </span>
+                          <span className="text-[11px] text-cyan-300">
+                            {hasFullDriveToken ? 'Full Drive + Backup Ready' : hasDriveToken ? 'Backup Ready' : 'Token needed'}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Upload-Only Backup Panel */}
+                    <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-white flex items-center gap-1.5">
+                            <Upload size={15} className="text-cyan-400" /> Safe Upload-Only Backup (<span className="font-mono text-cyan-300">NoteNotes_Backup</span>)
+                          </div>
+                          <p className="text-[11px] text-zinc-400 mt-0.5">
+                            Updates existing backed-up `.md` files in-place inside <strong className="text-zinc-200">NoteNotes_Backup</strong> (with matching notebook subfolders).
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium border shrink-0 ${
+                            driveBackupStatus.state === 'up-to-date'
+                              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                              : driveBackupStatus.state === 'backing-up'
+                              ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+                              : driveBackupStatus.state === 'error'
+                              ? 'bg-red-500/10 border-red-500/30 text-red-400'
+                              : driveBackupStatus.state === 'pending'
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-300'
+                              : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                          }`}
+                        >
+                          {driveBackupStatus.label}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-zinc-400">
+                          Pending changes: <strong className="text-white">{driveBackupStatus.pendingCount}</strong> note{driveBackupStatus.pendingCount === 1 ? '' : 's'}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            onClick={handleCreateDatedSnapshot}
+                            disabled={isSyncing || driveBackupStatus.state === 'backing-up'}
+                            className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                          >
+                            <Folder size={14} className="text-cyan-400" />
+                            Save Full Snapshot Folder
+                          </button>
+                          <button
+                            onClick={handleBackupToGoogleDrive}
+                            disabled={isSyncing || driveBackupStatus.state === 'backing-up'}
+                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                          >
+                            {driveBackupStatus.state === 'backing-up' ? (
+                              <RefreshCw size={14} className="animate-spin" />
+                            ) : (
+                              <Upload size={14} />
+                            )}
+                            Backup to Google Drive Now
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/80">
+                        <div>
+                          <div className="font-medium text-zinc-200">Auto-Backup Edits to Drive</div>
+                          <div className="text-zinc-400">
+                            Silently back up new and edited .md notes to NoteNotes_Backup 15s after typing stops
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={Boolean(config.autoBackupDriveEdits)}
+                          onChange={next => {
+                            const updated = { ...config, autoBackupDriveEdits: next };
+                            setConfig(updated);
+                            onUpdateSyncConfig(updated);
+                          }}
+                          ariaLabel="Auto-Backup Edits to Drive"
+                        />
+                      </div>
                     </div>
                   </div>
-                  <ToggleSwitch
-                    checked={Boolean(config.autoBackupDriveEdits)}
-                    onChange={next => {
-                      const updated = { ...config, autoBackupDriveEdits: next };
-                      setConfig(updated);
-                      onUpdateSyncConfig(updated);
+                );
+              }
+
+              if (providerTarget === 'onedrive') {
+                const oneDriveToken = config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || '';
+                const isRevealed = Boolean(revealTokenFor.onedrive);
+                return (
+                  <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-semibold text-white flex items-center gap-1.5">
+                          <KeyRound size={15} className="text-cyan-400" /> OneDrive (Microsoft Graph) OAuth Finder
+                        </span>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Syncs `.md` notes to <code className="text-cyan-300">/NoteNotes</code> via Microsoft Graph API v1.0.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleGrabOAuthToken('onedrive')}
+                          disabled={oauthLoadingProvider === 'onedrive'}
+                          className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                        >
+                          {oauthLoadingProvider === 'onedrive' ? (
+                            <RefreshCw size={13} className="animate-spin" />
+                          ) : (
+                            <KeyRound size={13} />
+                          )}
+                          Sign In &amp; Grab OAuth Token
+                        </button>
+                        {oneDriveToken && (
+                          <button
+                            type="button"
+                            onClick={() => handleClearPersistedToken('onedrive')}
+                            className="p-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 transition"
+                            title="Clear saved OneDrive token"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Azure / Microsoft Entra Application (Client) ID
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                        value={config.oneDriveClientId || ''}
+                        onChange={e => setConfig({ ...config, oneDriveClientId: e.target.value })}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    {oneDriveToken && (
+                      <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20 text-[11px]">
+                        <span className="flex items-center gap-1.5 font-medium">
+                          <CheckCircle2 size={14} /> Persistent OneDrive OAuth token saved
+                        </span>
+                        <span className="font-mono text-emerald-300/80">
+                          {oneDriveToken.slice(0, 8)}...{oneDriveToken.slice(-4)}
+                        </span>
+                      </div>
+                    )}
+
+                    <details>
+                      <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
+                        Paste / Inspect Access Token
+                      </summary>
+                      <div className="mt-2 space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type={isRevealed ? 'text' : 'password'}
+                            placeholder="Paste Microsoft Graph access token or callback URL..."
+                            value={config.oneDriveAccessToken || ''}
+                            onChange={e => handleManualTokenPasteChange('onedrive', e.target.value)}
+                            className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setRevealTokenFor(prev => ({ ...prev, onedrive: !prev.onedrive }))}
+                            className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
+                            title={isRevealed ? 'Hide token' : 'Inspect token'}
+                          >
+                            {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-zinc-500">
+                          Register redirect URI: <code className="text-zinc-400">{isElectronEnv ? 'http://localhost' : getExpectedWebRedirectUri()}</code>
+                        </p>
+                      </div>
+                    </details>
+
+                    <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="OneDrive folder to scan (default: NoteNotes)"
+                        value={oneDriveImportPath}
+                        onChange={e => setOneDriveImportPath(e.target.value)}
+                        className="flex-1 min-w-[180px] bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-white text-[11px] focus:outline-none focus:border-cyan-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleImportExternalCloudProvider('onedrive')}
+                        disabled={isSyncing || !oneDriveToken}
+                        className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                      >
+                        <Download size={13} className="text-cyan-400" /> Import OneDrive Folder
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (providerTarget === 'dropbox') {
+                const dropboxToken = config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || '';
+                const isRevealed = Boolean(revealTokenFor.dropbox);
+                return (
+                  <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-semibold text-white flex items-center gap-1.5">
+                          <KeyRound size={15} className="text-cyan-400" /> Dropbox (API v2) OAuth Finder
+                        </span>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Syncs `.md` notes with Dropbox using PKCE OAuth2 and persists tokens across restarts.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleGrabOAuthToken('dropbox')}
+                          disabled={oauthLoadingProvider === 'dropbox'}
+                          className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
+                        >
+                          {oauthLoadingProvider === 'dropbox' ? (
+                            <RefreshCw size={13} className="animate-spin" />
+                          ) : (
+                            <KeyRound size={13} />
+                          )}
+                          Sign In &amp; Grab OAuth Token
+                        </button>
+                        {dropboxToken && (
+                          <button
+                            type="button"
+                            onClick={() => handleClearPersistedToken('dropbox')}
+                            className="p-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 transition"
+                            title="Clear saved Dropbox token"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Dropbox App Key (Client ID)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. abc123xyz456789"
+                        value={config.dropboxClientId || ''}
+                        onChange={e => setConfig({ ...config, dropboxClientId: e.target.value })}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+
+                    {dropboxToken && (
+                      <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20 text-[11px]">
+                        <span className="flex items-center gap-1.5 font-medium">
+                          <CheckCircle2 size={14} /> Persistent Dropbox OAuth token saved
+                        </span>
+                        <span className="font-mono text-emerald-300/80">
+                          {dropboxToken.slice(0, 8)}...{dropboxToken.slice(-4)}
+                        </span>
+                      </div>
+                    )}
+
+                    <details>
+                      <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
+                        Paste / Inspect Access Token
+                      </summary>
+                      <div className="mt-2 space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type={isRevealed ? 'text' : 'password'}
+                            placeholder="Paste Dropbox sl.... token or callback URL..."
+                            value={config.dropboxAccessToken || ''}
+                            onChange={e => handleManualTokenPasteChange('dropbox', e.target.value)}
+                            className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setRevealTokenFor(prev => ({ ...prev, dropbox: !prev.dropbox }))}
+                            className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
+                            title={isRevealed ? 'Hide token' : 'Inspect token'}
+                          >
+                            {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-zinc-500">
+                          Dropbox App Console Redirect URI: <code className="text-zinc-400">{isElectronEnv ? 'http://localhost:53682' : getExpectedWebRedirectUri()}</code>
+                        </p>
+                      </div>
+                    </details>
+
+                    <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Dropbox folder path (blank = App Root)"
+                        value={dropboxImportPath}
+                        onChange={e => setDropboxImportPath(e.target.value)}
+                        className="flex-1 min-w-[180px] bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-white text-[11px] focus:outline-none focus:border-cyan-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleImportExternalCloudProvider('dropbox')}
+                        disabled={isSyncing || !dropboxToken}
+                        className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                      >
+                        <Download size={13} className="text-cyan-400" /> Import Dropbox Folder
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (providerTarget === 'webdav') {
+                return (
+                  <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Cloud size={15} className="text-cyan-400" /> WebDAV / Nextcloud / ownCloud
+                    </div>
+                    <div className="space-y-2">
+                      <div>
+                        <label className="text-[11px] font-medium text-zinc-300">WebDAV Server URL</label>
+                        <input
+                          type="url"
+                          placeholder="https://cloud.example.com/remote.php/dav/files/user/NoteNotes"
+                          value={config.webdavUrl || ''}
+                          onChange={e => setConfig({ ...config, webdavUrl: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="text-[11px] font-medium text-zinc-300">Username</label>
+                          <input
+                            type="text"
+                            placeholder="username"
+                            value={config.webdavUser || ''}
+                            onChange={e => setConfig({ ...config, webdavUser: e.target.value })}
+                            className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                          />
+                        </div>
+                        <div>
+                          <label className="text-[11px] font-medium text-zinc-300">App Password</label>
+                          <input
+                            type="password"
+                            placeholder="••••••••••••"
+                            value={config.webdavPass || ''}
+                            onChange={e => setConfig({ ...config, webdavPass: e.target.value })}
+                            className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              if (providerTarget === 's3') {
+                return (
+                  <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Cloud size={15} className="text-cyan-400" /> S3-Compatible (AWS / Cloudflare R2 / Backblaze B2)
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <div className="sm:col-span-2">
+                        <label className="text-[11px] font-medium text-zinc-300">Endpoint URL</label>
+                        <input
+                          type="url"
+                          placeholder="https://s3.us-west-002.backblazeb2.com"
+                          value={config.s3Endpoint || ''}
+                          onChange={e => setConfig({ ...config, s3Endpoint: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-medium text-zinc-300">Bucket Name</label>
+                        <input
+                          type="text"
+                          placeholder="notenotes-vault"
+                          value={config.s3Bucket || ''}
+                          onChange={e => setConfig({ ...config, s3Bucket: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-medium text-zinc-300">Region</label>
+                        <input
+                          type="text"
+                          placeholder="us-east-1 / auto"
+                          value={config.s3Region || ''}
+                          onChange={e => setConfig({ ...config, s3Region: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-medium text-zinc-300">Access Key ID</label>
+                        <input
+                          type="text"
+                          placeholder="Access Key"
+                          value={config.s3AccessKey || ''}
+                          onChange={e => setConfig({ ...config, s3AccessKey: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[11px] font-medium text-zinc-300">Secret Access Key</label>
+                        <input
+                          type="password"
+                          placeholder="Secret Key"
+                          value={config.s3SecretKey || ''}
+                          onChange={e => setConfig({ ...config, s3SecretKey: e.target.value })}
+                          className="w-full mt-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
+
+              return null;
+            };
+
+            const secondaryTarget = config.secondaryTarget || (config.target === 'local' ? 'gdrive' : 'local');
+            const showSecondaryConfig =
+              Boolean(config.secondaryMirrorEnabled) &&
+              secondaryTarget !== 'none' &&
+              secondaryTarget !== config.target;
+
+            return (
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <label className="font-semibold text-white flex items-center gap-1.5">
+                    <Cloud size={14} className="text-cyan-400" /> Primary Sync Provider
+                  </label>
+                  <select
+                    value={config.target === 'none' ? 'local' : config.target}
+                    onChange={e => {
+                      setConfig({ ...config, target: e.target.value as SyncTargetType });
+                      setTestStatus('idle');
+                      setTestDetailMessage(null);
+                      setDriveError(null);
                     }}
-                    ariaLabel="Auto-Backup Edits to Drive"
-                  />
+                    className="w-full bg-zinc-950 border border-zinc-700 rounded-lg p-2.5 text-white focus:outline-none focus:border-cyan-500"
+                  >
+                    <option value="gdrive">Google Drive (NoteNotes_Backup)</option>
+                    <option value="onedrive">OneDrive (Microsoft Graph)</option>
+                    <option value="dropbox">Dropbox (API v2)</option>
+                    <option value="webdav">WebDAV / Nextcloud / ownCloud</option>
+                    <option value="s3">S3-Compatible (AWS / Cloudflare R2 / Backblaze B2)</option>
+                    <option value="local">Local Folder (FS Access / Electron)</option>
+                    {config.target === 'firebase' && <option value="firebase">Firebase Cloud Sync</option>}
+                  </select>
+                </div>
+
+                {renderProviderPanel(config.target)}
+
+                {/* Dual-Backup / Secondary Mirror Backup Toggle */}
+                <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-white flex items-center gap-1.5">
+                        <Layers size={15} className="text-cyan-400" /> Enable Secondary Mirror Backup
+                      </div>
+                      <p className="text-[11px] text-zinc-400 mt-0.5">
+                        Back up your vault to two targets simultaneously (e.g., Google Drive + Local Folder or OneDrive).
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={Boolean(config.secondaryMirrorEnabled)}
+                      onChange={next => {
+                        const defaultMirror: SyncTargetType =
+                          config.target === 'local' ? 'gdrive' : 'local';
+                        const updated: SyncConfig = {
+                          ...config,
+                          secondaryMirrorEnabled: next,
+                          secondaryTarget:
+                            config.secondaryTarget && config.secondaryTarget !== 'none'
+                              ? config.secondaryTarget
+                              : defaultMirror,
+                        };
+                        setConfig(updated);
+                        setTestStatus('idle');
+                        setTestDetailMessage(null);
+                      }}
+                      ariaLabel="Enable Secondary Mirror Backup"
+                    />
+                  </div>
+
+                  {config.secondaryMirrorEnabled && (
+                    <div className="pt-2 border-t border-zinc-800/80 space-y-3">
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] font-medium text-zinc-300">
+                          Secondary Mirror Target
+                        </label>
+                        <select
+                          value={secondaryTarget}
+                          onChange={e => {
+                            setConfig({ ...config, secondaryTarget: e.target.value as SyncTargetType });
+                            setTestStatus('idle');
+                            setTestDetailMessage(null);
+                          }}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white focus:outline-none focus:border-cyan-500"
+                        >
+                          <option value="local">Local Folder (FS Access / Electron)</option>
+                          <option value="gdrive">Google Drive (NoteNotes_Backup)</option>
+                          <option value="onedrive">OneDrive (Microsoft Graph)</option>
+                          <option value="dropbox">Dropbox (API v2)</option>
+                          <option value="webdav">WebDAV / Nextcloud / ownCloud</option>
+                          <option value="s3">S3-Compatible (AWS / Cloudflare R2 / Backblaze B2)</option>
+                        </select>
+                        {secondaryTarget === config.target && (
+                          <p className="text-[11px] text-amber-400">
+                            Choose a different target from your primary provider to mirror backups across two locations.
+                          </p>
+                        )}
+                      </div>
+
+                      {showSecondaryConfig && (
+                        <div className="space-y-2">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                            Secondary Mirror Target Settings
+                          </div>
+                          {renderProviderPanel(secondaryTarget, true)}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Manual Import Folder Panel (Any My Drive / Shared Folder or Specific .md Files) */}
           {activeTab === 'import' && (
             <div className="space-y-4">
-              {!currentUser && (
+              {!currentUser && !hasFullDriveToken && (
                 <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-zinc-300 flex items-center gap-2">
                     <UserCheck size={15} className="text-cyan-400" />
-                    Sign in with Google to browse and import folders from your Drive.
+                    Connect Google Drive via Direct OAuth or Google Sign-In to browse and import folders.
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => handleGoogleSignIn('full')}
-                    className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-medium transition"
-                  >
-                    Sign in with Google
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleGrabOAuthToken('gdrive')}
+                      disabled={oauthLoadingProvider === 'gdrive'}
+                      className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                    >
+                      <KeyRound size={12} /> Grab Drive Token
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleGoogleSignIn('full')}
+                      className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1.5 rounded-lg font-medium transition"
+                    >
+                      Firebase Sign-In
+                    </button>
+                  </div>
                 </div>
               )}
               <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
@@ -1298,8 +2010,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           )}
 
           {/* Test Connection Button & Status */}
-          {activeTab === 'cloud' && !isLocalBackupTarget && (
-            <div className="flex items-center gap-3">
+          {activeTab === 'cloud' && (
+            <div className="flex flex-wrap items-center gap-3">
               <button
                 onClick={handleTestConnection}
                 disabled={testStatus === 'testing'}
@@ -1310,12 +2022,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               </button>
               {testStatus === 'success' && (
                 <span className="flex items-center gap-1 text-emerald-400 font-medium">
-                  <CheckCircle2 size={15} /> Connection successful!
+                  <CheckCircle2 size={15} /> {testDetailMessage || 'Connection successful!'}
                 </span>
               )}
               {testStatus === 'failed' && (
                 <span className="flex items-center gap-1 text-red-400 font-medium">
-                  <AlertCircle size={15} /> Connection failed. Check credentials or sign-in.
+                  <AlertCircle size={15} /> {testDetailMessage || 'Connection failed. Check credentials or token.'}
                 </span>
               )}
             </div>

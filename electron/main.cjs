@@ -277,8 +277,352 @@ function runGoogleOAuthFlow(rawScopes) {
   });
 }
 
+function buildGenericOAuthCallbackHtml(port, providerName) {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NoteNotes ${providerName} Sign-In</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #09090b;
+      color: #f4f4f5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .card {
+      background: #18181b;
+      border: 1px solid #27272a;
+      border-radius: 14px;
+      padding: 28px 32px;
+      max-width: 440px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+    h2 { margin: 0 0 10px; font-size: 20px; color: #22d3ee; }
+    p { margin: 0; font-size: 14px; line-height: 1.5; color: #a1a1aa; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2 id="title">Completing ${providerName} Authorization...</h2>
+    <p id="message">Capturing OAuth credentials and returning them to NoteNotes.</p>
+  </div>
+  <script>
+    (function () {
+      var titleEl = document.getElementById('title');
+      var msgEl = document.getElementById('message');
+      try {
+        var hashParams = new URLSearchParams(window.location.hash ? window.location.hash.slice(1) : '');
+        var queryParams = new URLSearchParams(window.location.search || '');
+        var payload = {
+          accessToken: hashParams.get('access_token') || queryParams.get('access_token') || '',
+          code: queryParams.get('code') || hashParams.get('code') || '',
+          state: hashParams.get('state') || queryParams.get('state') || '',
+          expiresIn: Number(hashParams.get('expires_in') || queryParams.get('expires_in')) || 0,
+          error: hashParams.get('error') || queryParams.get('error') || '',
+          errorDescription: hashParams.get('error_description') || queryParams.get('error_description') || ''
+        };
+        fetch('http://localhost:${port}/oauth-callback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        })
+          .then(function (res) { return res.json(); })
+          .then(function (data) {
+            if (!data || !data.ok) {
+              titleEl.textContent = '${providerName} Authorization Failed';
+              titleEl.style.color = '#f87171';
+              msgEl.textContent = (data && data.error) || payload.errorDescription || payload.error || 'Token capture failed.';
+            } else {
+              titleEl.textContent = '${providerName} Connected';
+              msgEl.textContent = 'Token saved securely to NoteNotes. You can close this tab now.';
+            }
+          })
+          .catch(function (err) {
+            titleEl.textContent = 'Authorization Callback Error';
+            titleEl.style.color = '#f87171';
+            msgEl.textContent = err && err.message ? err.message : 'Could not communicate with NoteNotes.';
+          });
+      } catch (err) {
+        titleEl.textContent = 'Authorization Error';
+        titleEl.style.color = '#f87171';
+        msgEl.textContent = err && err.message ? err.message : 'Unexpected browser callback error.';
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+function listenOnPreferredPort(server, preferredPorts) {
+  const ports = Array.isArray(preferredPorts) && preferredPorts.length > 0 ? [...preferredPorts] : [0];
+  return new Promise((resolve, reject) => {
+    const tryNext = () => {
+      const nextPort = ports.length > 0 ? ports.shift() : 0;
+      const onError = (err) => {
+        if (ports.length > 0 && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+          tryNext();
+          return;
+        }
+        reject(err);
+      };
+      server.once('error', onError);
+      server.listen(nextPort, '127.0.0.1', () => {
+        server.removeListener('error', onError);
+        resolve();
+      });
+    };
+    tryNext();
+  });
+}
+
+function runGenericOAuthCapture(options) {
+  const {
+    provider,
+    clientId,
+    state,
+    driveScopeMode = 'full',
+    codeChallenge,
+    codeVerifier,
+    preferredPorts = [0],
+  } = options || {};
+
+  const providerLabel =
+    provider === 'onedrive' ? 'OneDrive' : provider === 'dropbox' ? 'Dropbox' : 'Google Drive';
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timeoutId = null;
+    let activeRedirectUri = '';
+    let activeTokenUrl = '';
+
+    const server = http.createServer((req, res) => {
+      const requestUrl = req.url || '/';
+
+      if (req.method === 'GET' && (requestUrl === '/' || requestUrl.startsWith('/?'))) {
+        const address = server.address();
+        const activePort = typeof address === 'object' && address ? address.port : 0;
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(buildGenericOAuthCallbackHtml(activePort, providerLabel));
+        return;
+      }
+
+      if (req.method === 'POST' && requestUrl.startsWith('/oauth-callback')) {
+        let body = '';
+        let tooLarge = false;
+
+        req.on('data', (chunk) => {
+          body += chunk;
+          if (body.length > 65536) {
+            tooLarge = true;
+            req.destroy();
+          }
+        });
+
+        req.on('end', async () => {
+          if (tooLarge) {
+            res.writeHead(413, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Payload too large' }));
+            finishWithError(new Error('OAuth callback payload exceeded limit.'));
+            return;
+          }
+
+          let parsed = {};
+          try {
+            parsed = JSON.parse(body || '{}');
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: 'Invalid JSON payload' }));
+            finishWithError(new Error('Invalid JSON received from OAuth callback.'));
+            return;
+          }
+
+          if (parsed.error) {
+            const msg = parsed.errorDescription || parsed.error;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: msg }));
+            finishWithError(new Error(msg));
+            return;
+          }
+
+          let accessToken = parsed.accessToken || '';
+          let refreshToken = undefined;
+          let expiresIn = parsed.expiresIn || undefined;
+
+          if (!accessToken && parsed.code && activeTokenUrl && codeVerifier) {
+            try {
+              const tokenRes = await fetch(activeTokenUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: new URLSearchParams({
+                  client_id: clientId,
+                  grant_type: 'authorization_code',
+                  code: parsed.code,
+                  redirect_uri: activeRedirectUri,
+                  code_verifier: codeVerifier,
+                }).toString(),
+              });
+              const tokenData = await tokenRes.json().catch(() => ({}));
+              if (!tokenRes.ok || !tokenData.access_token) {
+                const errMsg =
+                  tokenData.error_description ||
+                  tokenData.error ||
+                  `Token exchange failed (HTTP ${tokenRes.status}).`;
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: false, error: errMsg }));
+                finishWithError(new Error(errMsg));
+                return;
+              }
+              accessToken = tokenData.access_token;
+              refreshToken = tokenData.refresh_token || undefined;
+              expiresIn = tokenData.expires_in || expiresIn;
+            } catch (exErr) {
+              const errMsg = exErr instanceof Error ? exErr.message : 'OAuth token exchange failed.';
+              res.writeHead(200, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: errMsg }));
+              finishWithError(new Error(errMsg));
+              return;
+            }
+          }
+
+          if (!accessToken) {
+            const errMsg = `No access token received from ${providerLabel}.`;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: errMsg }));
+            finishWithError(new Error(errMsg));
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          finishWithSuccess({
+            accessToken,
+            refreshToken,
+            expiresIn,
+            redirectUri: activeRedirectUri,
+          });
+        });
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found');
+    });
+
+    const cleanup = () => {
+      if (timeoutId) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      try {
+        server.close();
+      } catch {
+        // Ignore
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    };
+
+    const finishWithSuccess = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const finishWithError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err)));
+    };
+
+    listenOnPreferredPort(server, preferredPorts)
+      .then(() => {
+        const address = server.address();
+        if (!address || typeof address !== 'object') {
+          finishWithError(new Error('Failed to bind temporary localhost OAuth callback server.'));
+          return;
+        }
+
+        const port = address.port;
+        activeRedirectUri = `http://localhost:${port}`;
+
+        let authUrl;
+        if (provider === 'onedrive') {
+          authUrl = new URL('https://login.microsoftonline.com/common/oauth2/v2.0/authorize');
+          authUrl.searchParams.set('client_id', clientId);
+          authUrl.searchParams.set('redirect_uri', activeRedirectUri);
+          authUrl.searchParams.set('scope', 'Files.ReadWrite.All offline_access User.Read');
+          authUrl.searchParams.set('state', state || '');
+          if (codeChallenge) {
+            authUrl.searchParams.set('response_type', 'code');
+            authUrl.searchParams.set('response_mode', 'query');
+            authUrl.searchParams.set('code_challenge', codeChallenge);
+            authUrl.searchParams.set('code_challenge_method', 'S256');
+            activeTokenUrl = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+          } else {
+            authUrl.searchParams.set('response_type', 'token');
+          }
+        } else if (provider === 'dropbox') {
+          authUrl = new URL('https://www.dropbox.com/oauth2/authorize');
+          authUrl.searchParams.set('client_id', clientId);
+          authUrl.searchParams.set('redirect_uri', activeRedirectUri);
+          authUrl.searchParams.set('state', state || '');
+          if (codeChallenge) {
+            authUrl.searchParams.set('response_type', 'code');
+            authUrl.searchParams.set('token_access_type', 'offline');
+            authUrl.searchParams.set('code_challenge', codeChallenge);
+            authUrl.searchParams.set('code_challenge_method', 'S256');
+            activeTokenUrl = 'https://api.dropboxapi.com/oauth2/token';
+          } else {
+            authUrl.searchParams.set('response_type', 'token');
+          }
+        } else {
+          authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+          const scope =
+            driveScopeMode === 'backup'
+              ? 'https://www.googleapis.com/auth/drive.file'
+              : 'https://www.googleapis.com/auth/drive';
+          authUrl.searchParams.set('client_id', clientId || GOOGLE_OAUTH_CLIENT_ID);
+          authUrl.searchParams.set('redirect_uri', activeRedirectUri);
+          authUrl.searchParams.set('response_type', 'token');
+          authUrl.searchParams.set('scope', scope);
+          authUrl.searchParams.set('include_granted_scopes', 'true');
+          authUrl.searchParams.set('prompt', 'consent');
+          if (state) authUrl.searchParams.set('state', state);
+        }
+
+        timeoutId = setTimeout(() => {
+          finishWithError(new Error(`${providerLabel} sign-in timed out after 3 minutes. Please try again.`));
+        }, 3 * 60 * 1000);
+
+        shell.openExternal(authUrl.toString()).catch((err) => {
+          finishWithError(err);
+        });
+      })
+      .catch((err) => {
+        finishWithError(err);
+      });
+  });
+}
+
 ipcMain.handle('auth:google-sign-in', async (_event, scopes) => {
   return runGoogleOAuthFlow(scopes);
+});
+
+ipcMain.handle('auth:oauth-capture', async (_event, options) => {
+  return runGenericOAuthCapture(options);
 });
 
 ipcMain.handle('shell:open-external', async (_event, url) => {

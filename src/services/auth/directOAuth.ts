@@ -1,0 +1,530 @@
+export type OAuthSyncProvider = 'gdrive' | 'onedrive' | 'dropbox';
+
+export interface PersistedOAuthRecord {
+  provider: OAuthSyncProvider;
+  accessToken: string;
+  refreshToken?: string;
+  clientId?: string;
+  scopeMode?: 'backup' | 'full';
+  expiresAt?: number;
+  updatedAt: number;
+}
+
+export interface DirectOAuthResult {
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  clientId: string;
+  redirectUri: string;
+}
+
+export interface OAuthCallbackPayload {
+  type: 'NOTENOTES_OAUTH_CALLBACK';
+  state?: string;
+  accessToken?: string;
+  code?: string;
+  expiresIn?: number;
+  error?: string;
+  errorDescription?: string;
+}
+
+export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID =
+  '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+
+const STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
+const OAUTH_STATE_PREFIX = 'notenotes_oauth_';
+
+type OAuthTokenStore = Partial<Record<OAuthSyncProvider, PersistedOAuthRecord>>;
+
+function readStore(): OAuthTokenStore {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as OAuthTokenStore;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStore(store: OAuthTokenStore): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getPersistedOAuthRecord(provider: OAuthSyncProvider): PersistedOAuthRecord | null {
+  const store = readStore();
+  return store[provider] || null;
+}
+
+export function getPersistedOAuthToken(provider: OAuthSyncProvider): string | null {
+  const rec = getPersistedOAuthRecord(provider);
+  return rec?.accessToken?.trim() || null;
+}
+
+export function savePersistedOAuthToken(
+  provider: OAuthSyncProvider,
+  accessToken: string,
+  options?: {
+    refreshToken?: string;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
+    expiresIn?: number;
+  }
+): PersistedOAuthRecord {
+  const store = readStore();
+  const prev = store[provider];
+  const cleanToken = extractOAuthTokenFromInput(accessToken);
+  const record: PersistedOAuthRecord = {
+    provider,
+    accessToken: cleanToken,
+    refreshToken: options?.refreshToken ?? prev?.refreshToken,
+    clientId: options?.clientId ?? prev?.clientId,
+    scopeMode: options?.scopeMode ?? prev?.scopeMode,
+    expiresAt:
+      options?.expiresIn && options.expiresIn > 0
+        ? Date.now() + options.expiresIn * 1000
+        : prev?.expiresAt,
+    updatedAt: Date.now(),
+  };
+  store[provider] = record;
+  writeStore(store);
+  return record;
+}
+
+export function clearPersistedOAuthToken(provider: OAuthSyncProvider): void {
+  const store = readStore();
+  delete store[provider];
+  writeStore(store);
+}
+
+/**
+ * Extracts a clean OAuth access_token if the user pastes a full redirect callback URL
+ * (e.g. `http://localhost:53682/#access_token=ya29...&token_type=Bearer`) or raw token string.
+ */
+export function extractOAuthTokenFromInput(rawInput: string): string {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) return '';
+
+  if (trimmed.includes('access_token=')) {
+    const hashIdx = trimmed.indexOf('#');
+    const queryIdx = trimmed.indexOf('?');
+    const fragment =
+      hashIdx >= 0
+        ? trimmed.slice(hashIdx + 1)
+        : queryIdx >= 0
+        ? trimmed.slice(queryIdx + 1)
+        : trimmed;
+    const params = new URLSearchParams(fragment);
+    const extracted = params.get('access_token');
+    if (extracted) return extracted.trim();
+  }
+
+  return trimmed.replace(/^Bearer\s+/i, '').trim();
+}
+
+function base64UrlEncode(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function createPkcePair(): Promise<{ verifier: string; challenge: string }> {
+  const randomBytes = new Uint8Array(32);
+  crypto.getRandomValues(randomBytes);
+  const verifier = base64UrlEncode(randomBytes);
+  const encoded = new TextEncoder().encode(verifier);
+  const digest = await crypto.subtle.digest('SHA-256', encoded);
+  const challenge = base64UrlEncode(new Uint8Array(digest));
+  return { verifier, challenge };
+}
+
+function buildProviderAuthorizeConfig(params: {
+  provider: OAuthSyncProvider;
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  driveScopeMode?: 'backup' | 'full';
+  pkceChallenge?: string;
+}): {
+  authUrl: string;
+  tokenUrl?: string;
+  usePkce: boolean;
+} {
+  const { provider, clientId, redirectUri, state, driveScopeMode = 'full', pkceChallenge } = params;
+
+  if (provider === 'gdrive') {
+    const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    const scope =
+      driveScopeMode === 'full'
+        ? 'https://www.googleapis.com/auth/drive'
+        : 'https://www.googleapis.com/auth/drive.file';
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set('response_type', 'token');
+    url.searchParams.set('scope', scope);
+    url.searchParams.set('include_granted_scopes', 'true');
+    url.searchParams.set('prompt', 'consent');
+    url.searchParams.set('state', state);
+    return { authUrl: url.toString(), usePkce: false };
+  }
+
+  if (provider === 'onedrive') {
+    const url = new URL('https://login.microsoftonline.com/common/oauth2/v2.0/authorize');
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set('scope', 'Files.ReadWrite.All offline_access User.Read');
+    url.searchParams.set('state', state);
+    if (pkceChallenge) {
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('response_mode', 'query');
+      url.searchParams.set('code_challenge', pkceChallenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      return {
+        authUrl: url.toString(),
+        tokenUrl: 'https://login.microsoftonline.com/common/oauth2/v2.0/token',
+        usePkce: true,
+      };
+    }
+    url.searchParams.set('response_type', 'token');
+    return { authUrl: url.toString(), usePkce: false };
+  }
+
+  // Dropbox
+  const url = new URL('https://www.dropbox.com/oauth2/authorize');
+  url.searchParams.set('client_id', clientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('state', state);
+  if (pkceChallenge) {
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('token_access_type', 'offline');
+    url.searchParams.set('code_challenge', pkceChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    return {
+      authUrl: url.toString(),
+      tokenUrl: 'https://api.dropboxapi.com/oauth2/token',
+      usePkce: true,
+    };
+  }
+  url.searchParams.set('response_type', 'token');
+  return { authUrl: url.toString(), usePkce: false };
+}
+
+async function exchangePkceCodeInBrowser(params: {
+  tokenUrl: string;
+  clientId: string;
+  code: string;
+  redirectUri: string;
+  codeVerifier: string;
+}): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number }> {
+  const body = new URLSearchParams({
+    client_id: params.clientId,
+    grant_type: 'authorization_code',
+    code: params.code,
+    redirect_uri: params.redirectUri,
+    code_verifier: params.codeVerifier,
+  });
+
+  const res = await fetch(params.tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    error?: string;
+    error_description?: string;
+  };
+  if (!res.ok || !data.access_token) {
+    throw new Error(
+      data.error_description || data.error || `OAuth token exchange failed (HTTP ${res.status}).`
+    );
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expiresIn: data.expires_in,
+  };
+}
+
+/**
+ * If the current window is a web OAuth popup returning to the app origin with
+ * `#access_token=...` or `?code=...&state=notenotes_oauth_...`, forwards the
+ * credentials to `window.opener` and closes the popup cleanly.
+ */
+export function handleWebOAuthPopupReturnIfPresent(): boolean {
+  if (typeof window === 'undefined' || !window.opener) return false;
+
+  const hashParams = new URLSearchParams(
+    window.location.hash ? window.location.hash.replace(/^#/, '') : ''
+  );
+  const queryParams = new URLSearchParams(window.location.search || '');
+  const state = hashParams.get('state') || queryParams.get('state') || '';
+  if (!state.startsWith(OAUTH_STATE_PREFIX)) return false;
+
+  const payload: OAuthCallbackPayload = {
+    type: 'NOTENOTES_OAUTH_CALLBACK',
+    state,
+    accessToken: hashParams.get('access_token') || queryParams.get('access_token') || undefined,
+    code: queryParams.get('code') || hashParams.get('code') || undefined,
+    expiresIn: Number(hashParams.get('expires_in') || queryParams.get('expires_in')) || undefined,
+    error: hashParams.get('error') || queryParams.get('error') || undefined,
+    errorDescription:
+      hashParams.get('error_description') || queryParams.get('error_description') || undefined,
+  };
+
+  try {
+    window.opener.postMessage(payload, window.location.origin);
+  } catch {
+    // Opener may already be closed
+  }
+  try {
+    window.close();
+  } catch {
+    // Ignore close restriction
+  }
+  return true;
+}
+
+export function getExpectedWebRedirectUri(): string {
+  if (typeof window === 'undefined') return 'http://localhost:3000/';
+  return `${window.location.origin}${window.location.pathname}`;
+}
+
+interface ElectronOAuthBridge {
+  isElectron?: boolean;
+  oauthCapture?: (options: {
+    provider: OAuthSyncProvider;
+    clientId: string;
+    state: string;
+    driveScopeMode?: 'backup' | 'full';
+    codeChallenge?: string;
+    codeVerifier?: string;
+    preferredPorts?: number[];
+  }) => Promise<{
+    accessToken: string;
+    refreshToken?: string;
+    expiresIn?: number;
+    redirectUri: string;
+  }>;
+}
+
+export async function launchDirectOAuthFlow(options: {
+  provider: OAuthSyncProvider;
+  clientId?: string;
+  driveScopeMode?: 'backup' | 'full';
+}): Promise<DirectOAuthResult> {
+  const { provider, driveScopeMode = 'full' } = options;
+  const resolvedClientId =
+    options.clientId?.trim() ||
+    (provider === 'gdrive' ? DEFAULT_GDRIVE_OAUTH_CLIENT_ID : '');
+
+  if (!resolvedClientId) {
+    const providerLabel = provider === 'onedrive' ? 'OneDrive' : 'Dropbox';
+    throw new Error(
+      `Enter your ${providerLabel} App Client ID first, or paste an existing access token below.`
+    );
+  }
+
+  const state = `${OAUTH_STATE_PREFIX}${provider}_${Math.random().toString(36).slice(2, 10)}`;
+  const usePkce = provider !== 'gdrive';
+  const pkce = usePkce ? await createPkcePair() : null;
+
+  // 1. Desktop Electron flow via temporary localhost callback listener
+  const electronBridge =
+    typeof window !== 'undefined'
+      ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
+      : undefined;
+
+  if (electronBridge?.oauthCapture) {
+    const preferredPorts = provider === 'dropbox' ? [53682, 0] : [0];
+    const electronResult = await electronBridge.oauthCapture({
+      provider,
+      clientId: resolvedClientId,
+      state,
+      driveScopeMode,
+      codeChallenge: pkce?.challenge,
+      codeVerifier: pkce?.verifier,
+      preferredPorts,
+    });
+
+    if (!electronResult.accessToken) {
+      throw new Error(`No access token was returned by ${provider}.`);
+    }
+
+    savePersistedOAuthToken(provider, electronResult.accessToken, {
+      refreshToken: electronResult.refreshToken,
+      clientId: resolvedClientId,
+      scopeMode: provider === 'gdrive' ? driveScopeMode : undefined,
+      expiresIn: electronResult.expiresIn,
+    });
+
+    return {
+      accessToken: electronResult.accessToken,
+      refreshToken: electronResult.refreshToken,
+      expiresIn: electronResult.expiresIn,
+      clientId: resolvedClientId,
+      redirectUri: electronResult.redirectUri,
+    };
+  }
+
+  // 2. Web Browser popup flow
+  const redirectUri = getExpectedWebRedirectUri();
+  const { authUrl, tokenUrl } = buildProviderAuthorizeConfig({
+    provider,
+    clientId: resolvedClientId,
+    redirectUri,
+    state,
+    driveScopeMode,
+    pkceChallenge: pkce?.challenge,
+  });
+
+  const width = 560;
+  const height = 680;
+  const left = Math.max(0, Math.round((window.screen.width - width) / 2));
+  const top = Math.max(0, Math.round((window.screen.height - height) / 2));
+  const popup = window.open(
+    authUrl,
+    `notenotes_oauth_${provider}`,
+    `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`
+  );
+
+  if (!popup) {
+    throw new Error(
+      'Popup window was blocked by the browser. Please allow popups for this site or paste your OAuth token manually.'
+    );
+  }
+
+  const callbackPayload = await new Promise<OAuthCallbackPayload>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      window.removeEventListener('message', onMessage);
+      window.clearInterval(pollTimer);
+      window.clearTimeout(timeoutTimer);
+    };
+
+    const finishSuccess = (payload: OAuthCallbackPayload) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        popup.close();
+      } catch {
+        // Ignore
+      }
+      resolve(payload);
+    };
+
+    const finishError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        popup.close();
+      } catch {
+        // Ignore
+      }
+      reject(err);
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as OAuthCallbackPayload | null;
+      if (!data || data.type !== 'NOTENOTES_OAUTH_CALLBACK' || data.state !== state) return;
+      if (data.error) {
+        finishError(new Error(data.errorDescription || data.error));
+        return;
+      }
+      finishSuccess(data);
+    };
+
+    window.addEventListener('message', onMessage);
+
+    const pollTimer = window.setInterval(() => {
+      if (popup.closed) {
+        finishError(new Error('OAuth sign-in window was closed before completing authorization.'));
+        return;
+      }
+      try {
+        // Accessible only once popup redirects back to same origin
+        if (popup.location.origin === window.location.origin) {
+          const hashParams = new URLSearchParams(
+            popup.location.hash ? popup.location.hash.replace(/^#/, '') : ''
+          );
+          const queryParams = new URLSearchParams(popup.location.search || '');
+          const accessToken = hashParams.get('access_token') || queryParams.get('access_token') || undefined;
+          const code = queryParams.get('code') || hashParams.get('code') || undefined;
+          const error = hashParams.get('error') || queryParams.get('error') || undefined;
+          const errorDescription =
+            hashParams.get('error_description') || queryParams.get('error_description') || undefined;
+          const expiresIn =
+            Number(hashParams.get('expires_in') || queryParams.get('expires_in')) || undefined;
+
+          if (error) {
+            finishError(new Error(errorDescription || error));
+          } else if (accessToken || code) {
+            finishSuccess({
+              type: 'NOTENOTES_OAUTH_CALLBACK',
+              state,
+              accessToken,
+              code,
+              expiresIn,
+            });
+          }
+        }
+      } catch {
+        // Expected Cross-Origin while user is on Google / Microsoft / Dropbox login page
+      }
+    }, 300);
+
+    const timeoutTimer = window.setTimeout(() => {
+      finishError(new Error('OAuth sign-in timed out after 3 minutes. Please try again.'));
+    }, 3 * 60 * 1000);
+  });
+
+  let finalAccessToken = callbackPayload.accessToken || '';
+  let finalRefreshToken: string | undefined;
+  let finalExpiresIn = callbackPayload.expiresIn;
+
+  if (!finalAccessToken && callbackPayload.code && tokenUrl && pkce) {
+    const exchanged = await exchangePkceCodeInBrowser({
+      tokenUrl,
+      clientId: resolvedClientId,
+      code: callbackPayload.code,
+      redirectUri,
+      codeVerifier: pkce.verifier,
+    });
+    finalAccessToken = exchanged.accessToken;
+    finalRefreshToken = exchanged.refreshToken;
+    finalExpiresIn = exchanged.expiresIn;
+  }
+
+  if (!finalAccessToken) {
+    throw new Error('Authorization completed, but no access token was received.');
+  }
+
+  savePersistedOAuthToken(provider, finalAccessToken, {
+    refreshToken: finalRefreshToken,
+    clientId: resolvedClientId,
+    scopeMode: provider === 'gdrive' ? driveScopeMode : undefined,
+    expiresIn: finalExpiresIn,
+  });
+
+  return {
+    accessToken: finalAccessToken,
+    refreshToken: finalRefreshToken,
+    expiresIn: finalExpiresIn,
+    clientId: resolvedClientId,
+    redirectUri,
+  };
+}

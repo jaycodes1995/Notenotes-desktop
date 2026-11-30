@@ -64,9 +64,13 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
   showFindReplace,
   onToggleFindReplace,
 }) => {
-  const [popover, setPopover] = useState<'link' | 'image' | 'more' | null>(null);
+  const [popover, setPopover] = useState<'link' | 'image' | 'table' | 'more' | null>(null);
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('https://');
+  const [tableHover, setTableHover] = useState<{ rows: number; cols: number }>({ rows: 3, cols: 3 });
+  const [showCustomTable, setShowCustomTable] = useState(false);
+  const [customTableCols, setCustomTableCols] = useState(4);
+  const [customTableRows, setCustomTableRows] = useState(4);
 
   const tip = (label: string, shortcutId?: ShortcutActionId) => {
     if (!shortcutId) return label;
@@ -187,11 +191,12 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           type="button"
           disabled={disabled}
           onClick={() => {
-            setPopover(null);
-            onCommand('table', { rows: 3, cols: 3 });
+            setTableHover({ rows: 3, cols: 3 });
+            setShowCustomTable(false);
+            setPopover(popover === 'table' ? null : 'table');
           }}
-          className={btnCls}
-          title={tip('Insert 3×3 Table', 'md.table')}
+          className={`${btnCls} ${popover === 'table' ? 'bg-zinc-800 text-cyan-400' : ''}`}
+          title={tip('Insert Table (choose dimensions)', 'md.table')}
         >
           <Table size={14} />
         </button>
@@ -342,6 +347,111 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           <button onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white">
             <X size={14} />
           </button>
+        </div>
+      )}
+      {popover === 'table' && (
+        <div
+          className="mt-1.5 p-3 bg-zinc-950 border border-zinc-800 rounded-xl shadow-2xl w-fit text-xs space-y-2.5 z-40"
+          onMouseLeave={() => setTableHover({ rows: 0, cols: 0 })}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <span className="font-semibold text-zinc-200 flex items-center gap-1.5">
+              <Table size={13} className="text-cyan-400" /> Insert Table
+            </span>
+            <button
+              type="button"
+              onClick={() => setPopover(null)}
+              className="p-0.5 text-zinc-400 hover:text-white rounded"
+              aria-label="Close table picker"
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          <div
+            className="grid gap-1 p-1.5 bg-zinc-900/90 border border-zinc-800 rounded-lg"
+            style={{ gridTemplateColumns: 'repeat(10, minmax(0, 1fr))' }}
+          >
+            {Array.from({ length: 10 }, (_, rIdx) =>
+              Array.from({ length: 10 }, (_, cIdx) => {
+                const r = rIdx + 1;
+                const c = cIdx + 1;
+                const active = r <= tableHover.rows && c <= tableHover.cols;
+                return (
+                  <button
+                    key={`${r}_${c}`}
+                    type="button"
+                    onMouseEnter={() => setTableHover({ rows: r, cols: c })}
+                    onFocus={() => setTableHover({ rows: r, cols: c })}
+                    onClick={() => {
+                      onCommand('table', { rows: r, cols: c });
+                      setPopover(null);
+                    }}
+                    className={`w-4 h-4 rounded-[3px] border transition ${
+                      active
+                        ? 'bg-cyan-500/45 border-cyan-400 shadow-[0_0_6px_rgba(34,211,238,0.28)]'
+                        : 'bg-zinc-950 border-zinc-700/80 hover:border-zinc-500'
+                    }`}
+                    title={`${c} × ${r} table`}
+                    aria-label={`Insert ${c} by ${r} table`}
+                  />
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-0.5">
+            <span className="font-mono text-[11px] font-semibold text-cyan-300">
+              {tableHover.cols > 0 && tableHover.rows > 0
+                ? `${tableHover.cols} × ${tableHover.rows}`
+                : 'Select size'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowCustomTable(prev => !prev)}
+              className="text-[11px] text-zinc-400 hover:text-cyan-300 underline-offset-2 hover:underline"
+            >
+              {showCustomTable ? 'Hide Custom' : 'Custom...'}
+            </button>
+          </div>
+
+          {showCustomTable && (
+            <div className="pt-2 border-t border-zinc-800 flex items-center gap-2">
+              <label className="flex items-center gap-1 text-[11px] text-zinc-400">
+                Cols
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={customTableCols}
+                  onChange={e => setCustomTableCols(Math.max(1, Math.min(25, Number(e.target.value) || 1)))}
+                  className="w-12 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-white text-center"
+                />
+              </label>
+              <span className="text-zinc-500">×</span>
+              <label className="flex items-center gap-1 text-[11px] text-zinc-400">
+                Rows
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={customTableRows}
+                  onChange={e => setCustomTableRows(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+                  className="w-12 bg-zinc-900 border border-zinc-700 rounded px-1.5 py-0.5 text-white text-center"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  onCommand('table', { rows: customTableRows, cols: customTableCols });
+                  setPopover(null);
+                }}
+                className="ml-auto bg-cyan-600 hover:bg-cyan-500 text-white px-2.5 py-1 rounded font-medium text-[11px]"
+              >
+                Insert
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

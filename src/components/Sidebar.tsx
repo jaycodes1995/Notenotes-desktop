@@ -362,6 +362,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   // Live sync status indicator dot derived from active sync / backup state
+  const hasActiveCloudTarget =
+    Boolean(syncConfig && syncConfig.target !== 'local' && syncConfig.target !== 'none') ||
+    Boolean(
+      syncConfig?.secondaryMirrorEnabled &&
+        syncConfig.secondaryTarget &&
+        syncConfig.secondaryTarget !== 'local' &&
+        syncConfig.secondaryTarget !== 'none'
+    );
+
   const syncDotClass =
     isSyncing || driveBackupStatus?.state === 'backing-up'
       ? 'bg-cyan-400 animate-pulse'
@@ -369,15 +378,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? 'bg-red-400'
       : driveBackupStatus?.state === 'pending'
       ? 'bg-amber-400'
-      : driveBackupStatus?.state === 'up-to-date' ||
-        (syncConfig && syncConfig.target !== 'local' && syncConfig.target !== 'none')
+      : driveBackupStatus?.state === 'up-to-date' || hasActiveCloudTarget
       ? 'bg-emerald-400'
       : 'bg-zinc-500';
+
+  const syncTargetLabel =
+    syncConfig?.secondaryMirrorEnabled &&
+    syncConfig.secondaryTarget &&
+    syncConfig.secondaryTarget !== 'none' &&
+    syncConfig.secondaryTarget !== syncConfig.target
+      ? `${syncConfig.target} + ${syncConfig.secondaryTarget}`
+      : syncConfig?.target || '';
 
   const syncDotTitle =
     isSyncing || driveBackupStatus?.state === 'backing-up'
       ? 'Syncing...'
-      : driveBackupStatus?.label || (syncConfig?.target ? `Sync target: ${syncConfig.target}` : 'Sync settings');
+      : driveBackupStatus?.label || (syncTargetLabel ? `Sync target: ${syncTargetLabel}` : 'Sync settings');
 
   return (
     <>

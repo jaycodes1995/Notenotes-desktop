@@ -226,6 +226,34 @@ class InteractiveTableWidget extends WidgetType {
     });
   }
 
+  private deleteTable(ctx: TableWidgetCtx) {
+    if (ctx.view.state.readOnly) return;
+    const doc = ctx.view.state.doc;
+    let delFrom = ctx.from;
+    let delTo = ctx.to;
+
+    if (delTo < doc.length && doc.sliceString(delTo, delTo + 1) === '\n') {
+      delTo += 1;
+      if (
+        delFrom >= 2 &&
+        doc.sliceString(delFrom - 2, delFrom) === '\n\n' &&
+        delTo < doc.length &&
+        doc.sliceString(delTo, delTo + 1) === '\n'
+      ) {
+        delTo += 1;
+      }
+    } else if (delFrom > 0 && doc.sliceString(delFrom - 1, delFrom) === '\n') {
+      delFrom -= 1;
+    }
+
+    ctx.view.focus();
+    ctx.view.dispatch({
+      effects: setRawTableEffect.of(null),
+      changes: { from: delFrom, to: delTo, insert: '' },
+      selection: { anchor: delFrom },
+    });
+  }
+
   private focusCell(dom: HTMLElement, row: number, col: number, placeAtEnd = true) {
     const target = dom.querySelector<HTMLElement>(
       `[data-nn-row="${row}"][data-nn-col="${col}"]`
@@ -292,6 +320,16 @@ class InteractiveTableWidget extends WidgetType {
     }
     editable.style.textAlign = align;
     editable.textContent = value;
+
+    const previewStrip = document.createElement('div');
+    previewStrip.className = 'cm-nn-cell-images';
+    previewStrip.style.display = 'none';
+    this.syncCellImagePreviews(previewStrip, value);
+    previewStrip.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      editable.focus();
+    });
 
     editable.addEventListener('focus', () => {
       ctx.activeRow = row;
@@ -412,7 +450,51 @@ class InteractiveTableWidget extends WidgetType {
     });
 
     wrapperCell.appendChild(editable);
+    wrapperCell.appendChild(previewStrip);
     return wrapperCell;
+  }
+
+  private syncCellImagePreviews(container: HTMLElement, cellValue: string) {
+    const matches = extractImageMatchesFromLine(cellValue);
+    const sig = matches.map(m => `${m.alt}|${m.src}`).join(';;');
+    if (container.getAttribute('data-img-sig') === sig) return;
+    container.setAttribute('data-img-sig', sig);
+    container.replaceChildren();
+    if (matches.length === 0) {
+      container.style.display = 'none';
+      return;
+    }
+    container.style.display = 'flex';
+    for (const match of matches) {
+      const thumb = document.createElement('img');
+      thumb.className = 'cm-nn-cell-thumb';
+      thumb.alt = match.alt || 'image';
+      thumb.loading = 'lazy';
+      const trimmed = match.src.trim();
+      const imageId = extractImageIdFromUri(trimmed);
+      if (imageId) {
+        const cached = getCachedImageObjectUrl(imageId);
+        if (cached) {
+          thumb.src = cached;
+        } else {
+          thumb.style.display = 'none';
+          void resolveImageUrl(trimmed).then(resolved => {
+            if (resolved) {
+              thumb.src = resolved;
+              thumb.style.display = 'block';
+            }
+          });
+        }
+      } else if (isAllowedDirectImageUri(trimmed)) {
+        thumb.src = trimmed;
+      } else {
+        continue;
+      }
+      container.appendChild(thumb);
+    }
+    if (container.childElementCount === 0) {
+      container.style.display = 'none';
+    }
   }
 
   private renderTableGrid(dom: HTMLElement, ctx: TableWidgetCtx) {
@@ -599,6 +681,17 @@ class InteractiveTableWidget extends WidgetType {
         });
       })
     );
+    const delTableBtn = mkBtn(
+      '',
+      'Delete entire table (Ctrl+Z to undo)',
+      () => {
+        this.deleteTable(ctx);
+      },
+      { 'data-action': 'del-table', 'data-danger': 'true' }
+    );
+    delTableBtn.innerHTML =
+      '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg><span>Del Table</span>';
+    rawGroup.appendChild(delTableBtn);
 
     toolbarEl.appendChild(leftGroup);
     toolbarEl.appendChild(alignGroup);
@@ -651,6 +744,10 @@ class InteractiveTableWidget extends WidgetType {
         } else if ((cell.textContent || '').replace(/\r?\n/g, ' ') !== expected) {
           // Sync external undo/redo changes into active cell
           cell.textContent = expected;
+        }
+        const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
+        if (previewEl) {
+          this.syncCellImagePreviews(previewEl, expected);
         }
       });
       this.updateToolbarState(ctx);
@@ -929,6 +1026,62 @@ class CodeFenceFooterWidget extends WidgetType {
   }
 }
 
+interface ExtractedImageMatch {
+  index: number;
+  length: number;
+  alt: string;
+  src: string;
+  title?: string;
+}
+
+function isAllowedDirectImageUri(src: string): boolean {
+  const trimmed = (src || '').trim();
+  return (
+    /^https?:\/\//i.test(trimmed) ||
+    /^data:image\//i.test(trimmed) ||
+    trimmed.startsWith('blob:') ||
+    /^file:\/\//i.test(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../')
+  );
+}
+
+function extractImageMatchesFromLine(text: string): ExtractedImageMatch[] {
+  const results: ExtractedImageMatch[] = [];
+  const combinedRe =
+    /!\[([^\]]*)\]\((?:<([^>\n]+)>|((?:[^()\s\n]|\([^()\s\n]*\))+))(?:\s+(?:"([^"]*)"|'([^']*)'))?\)|<img\s+([^>]*?)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = combinedRe.exec(text)) !== null) {
+    if (m[0].startsWith('![')) {
+      const src = (m[2] || m[3] || '').trim();
+      if (!src) continue;
+      results.push({
+        index: m.index,
+        length: m[0].length,
+        alt: m[1] || '',
+        src,
+        title: m[4] ?? m[5],
+      });
+    } else {
+      const attrs = m[6] || '';
+      const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+      const src = (srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || '').trim();
+      if (!src) continue;
+      const altMatch = attrs.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const titleMatch = attrs.match(/\btitle\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      results.push({
+        index: m.index,
+        length: m[0].length,
+        alt: altMatch?.[1] ?? altMatch?.[2] ?? '',
+        src,
+        title: titleMatch?.[1] ?? titleMatch?.[2],
+      });
+    }
+  }
+  return results;
+}
+
 interface ImageWidgetCtx {
   view: EditorView;
   alt: string;
@@ -937,6 +1090,8 @@ interface ImageWidgetCtx {
   from: number;
   to: number;
   isStandaloneLine: boolean;
+  isBelowActiveLine: boolean;
+  destroyed: boolean;
 }
 
 class InlineImageWidget extends WidgetType {
@@ -946,7 +1101,8 @@ class InlineImageWidget extends WidgetType {
     readonly title: string | undefined,
     readonly from: number,
     readonly to: number,
-    readonly isStandaloneLine: boolean
+    readonly isStandaloneLine: boolean,
+    readonly isBelowActiveLine = false
   ) {
     super();
   }
@@ -956,13 +1112,16 @@ class InlineImageWidget extends WidgetType {
       other.alt === this.alt &&
       other.src === this.src &&
       other.title === this.title &&
-      other.isStandaloneLine === this.isStandaloneLine
+      other.isStandaloneLine === this.isStandaloneLine &&
+      other.isBelowActiveLine === this.isBelowActiveLine
     );
   }
 
   toDOM(view: EditorView): HTMLElement {
     const card = document.createElement('span');
-    card.className = this.isStandaloneLine
+    card.className = this.isBelowActiveLine
+      ? 'cm-nn-image-card cm-nn-image-card-below'
+      : this.isStandaloneLine
       ? 'cm-nn-image-card cm-nn-image-card-block'
       : 'cm-nn-image-card cm-nn-image-card-inline';
 
@@ -974,6 +1133,8 @@ class InlineImageWidget extends WidgetType {
       from: this.from,
       to: this.to,
       isStandaloneLine: this.isStandaloneLine,
+      isBelowActiveLine: this.isBelowActiveLine,
+      destroyed: false,
     };
     (card as unknown as { __nnImgCtx?: ImageWidgetCtx }).__nnImgCtx = ctx;
 
@@ -1019,21 +1180,23 @@ class InlineImageWidget extends WidgetType {
     });
     btnWrap.appendChild(copyBtn);
 
-    const rawBtn = document.createElement('button');
-    rawBtn.type = 'button';
-    rawBtn.className = 'cm-nn-image-btn';
-    rawBtn.textContent = '</> Raw';
-    rawBtn.title = 'Show raw Markdown syntax';
-    rawBtn.addEventListener('mousedown', e => {
-      e.preventDefault();
-      e.stopPropagation();
-      const c = getCtx();
-      c.view.focus();
-      c.view.dispatch({
-        selection: { anchor: Math.min(c.from, c.view.state.doc.length) },
+    if (!this.isBelowActiveLine) {
+      const rawBtn = document.createElement('button');
+      rawBtn.type = 'button';
+      rawBtn.className = 'cm-nn-image-btn';
+      rawBtn.textContent = '</> Raw';
+      rawBtn.title = 'Show raw Markdown syntax';
+      rawBtn.addEventListener('mousedown', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        const c = getCtx();
+        c.view.focus();
+        c.view.dispatch({
+          selection: { anchor: Math.min(c.from, c.view.state.doc.length) },
+        });
       });
-    });
-    btnWrap.appendChild(rawBtn);
+      btnWrap.appendChild(rawBtn);
+    }
 
     if (!view.state.readOnly) {
       const removeBtn = document.createElement('button');
@@ -1077,15 +1240,19 @@ class InlineImageWidget extends WidgetType {
 
     img.addEventListener('load', () => {
       statusBadge.style.display = 'none';
-      img.style.display = '';
-      getCtx().view.requestMeasure();
+      img.style.display = 'block';
+      if (card.isConnected) {
+        getCtx().view.requestMeasure();
+      }
     });
 
     img.addEventListener('error', () => {
       img.style.display = 'none';
       statusBadge.style.display = 'inline-flex';
       statusBadge.textContent = `Missing image${this.alt ? ` (${this.alt})` : ''}`;
-      getCtx().view.requestMeasure();
+      if (card.isConnected) {
+        getCtx().view.requestMeasure();
+      }
     });
 
     card.appendChild(img);
@@ -1098,27 +1265,39 @@ class InlineImageWidget extends WidgetType {
       const cached = getCachedImageObjectUrl(imageId);
       if (cached) {
         img.src = cached;
+        img.style.display = 'block';
       } else {
+        img.style.display = 'none';
         statusBadge.style.display = 'inline-flex';
         statusBadge.textContent = 'Loading image…';
-        void resolveImageUrl(trimmedSrc).then(resolved => {
-          if (!card.isConnected) return;
-          if (resolved) {
-            img.src = resolved;
-          } else {
+        void resolveImageUrl(trimmedSrc)
+          .then(resolved => {
+            if (ctx.destroyed) return;
+            if (resolved) {
+              img.src = resolved;
+              img.style.display = 'block';
+            } else {
+              img.style.display = 'none';
+              statusBadge.style.display = 'inline-flex';
+              statusBadge.textContent = `Missing local image${this.alt ? ` (${this.alt})` : ''}`;
+              if (card.isConnected) {
+                getCtx().view.requestMeasure();
+              }
+            }
+          })
+          .catch(() => {
+            if (ctx.destroyed) return;
             img.style.display = 'none';
             statusBadge.style.display = 'inline-flex';
             statusBadge.textContent = `Missing local image${this.alt ? ` (${this.alt})` : ''}`;
-            getCtx().view.requestMeasure();
-          }
-        });
+            if (card.isConnected) {
+              getCtx().view.requestMeasure();
+            }
+          });
       }
-    } else if (
-      /^https?:\/\//i.test(trimmedSrc) ||
-      /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i.test(trimmedSrc) ||
-      trimmedSrc.startsWith('blob:')
-    ) {
+    } else if (isAllowedDirectImageUri(trimmedSrc)) {
       img.src = trimmedSrc;
+      img.style.display = 'block';
     } else {
       img.style.display = 'none';
       statusBadge.style.display = 'inline-flex';
@@ -1134,7 +1313,15 @@ class InlineImageWidget extends WidgetType {
     existing.view = view;
     existing.from = this.from;
     existing.to = this.to;
+    existing.destroyed = false;
     return true;
+  }
+
+  destroy(dom: HTMLElement): void {
+    const existing = (dom as unknown as { __nnImgCtx?: ImageWidgetCtx }).__nnImgCtx;
+    if (existing) {
+      existing.destroyed = true;
+    }
   }
 
   ignoreEvent(): boolean {
@@ -1185,17 +1372,16 @@ function addInlineDecorations(
     ranges.push(Decoration.replace({}).range(absTo - 1, absTo));
   }
 
-  // 2. Inline Images ![alt](url) mixed with text
-  const inlineImgRe = /!\[([^\]]*)\]\(([^)\n\s]+)(?:\s+"([^"]*)")?\)/g;
-  while ((m = inlineImgRe.exec(text)) !== null) {
-    if (m.index < startOffset) continue;
-    const absFrom = lineFrom + m.index;
-    const absTo = absFrom + m[0].length;
+  // 2. Inline Markdown & HTML Images mixed with text
+  for (const imgMatch of extractImageMatchesFromLine(text)) {
+    if (imgMatch.index < startOffset) continue;
+    const absFrom = lineFrom + imgMatch.index;
+    const absTo = absFrom + imgMatch.length;
     if (overlaps(occupied, absFrom, absTo)) continue;
     occupied.push({ from: absFrom, to: absTo });
     ranges.push(
       Decoration.replace({
-        widget: new InlineImageWidget(m[1] || '', m[2] || '', m[3], absFrom, absTo, false),
+        widget: new InlineImageWidget(imgMatch.alt, imgMatch.src, imgMatch.title, absFrom, absTo, false),
       }).range(absFrom, absTo)
     );
   }
@@ -1428,12 +1614,40 @@ function buildLiveMarkdownDecorations(view: EditorView): DecorationSet {
           );
         }
         addInlineDecorations(line.from, text, markerLen, ranges);
+      } else {
+        for (const imgMatch of extractImageMatchesFromLine(text)) {
+          const absFrom = line.from + imgMatch.index;
+          const absTo = absFrom + imgMatch.length;
+          ranges.push(
+            Decoration.widget({
+              widget: new InlineImageWidget(imgMatch.alt, imgMatch.src, imgMatch.title, absFrom, absTo, true, true),
+              side: 1,
+            }).range(line.to)
+          );
+        }
       }
       continue;
     }
 
-    // Active cursor line reveals raw Markdown syntax
-    if (activeLines.has(ln)) continue;
+    // Active cursor line reveals raw Markdown syntax, while still showing any image previews below the line
+    if (activeLines.has(ln)) {
+      const lineImgs = extractImageMatchesFromLine(text);
+      for (const imgMatch of lineImgs) {
+        const absFrom = line.from + imgMatch.index;
+        const absTo = absFrom + imgMatch.length;
+        const standalone =
+          lineImgs.length === 1 &&
+          text.slice(0, imgMatch.index).trim() === '' &&
+          text.slice(imgMatch.index + imgMatch.length).trim() === '';
+        ranges.push(
+          Decoration.widget({
+            widget: new InlineImageWidget(imgMatch.alt, imgMatch.src, imgMatch.title, absFrom, absTo, standalone, true),
+            side: 1,
+          }).range(line.to)
+        );
+      }
+      continue;
+    }
 
     // Horizontal rules (---, ***, ___)
     if (/^\s*(?:---|\*\*\*|___)\s*$/.test(text)) {
@@ -1445,15 +1659,20 @@ function buildLiveMarkdownDecorations(view: EditorView): DecorationSet {
       continue;
     }
 
-    // Standalone image line: ![alt](src)
-    const standaloneImgMatch = text.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)\s*$/);
-    if (standaloneImgMatch) {
+    // Standalone image line: ![alt](src) or <img src="..." />
+    const lineImgs = extractImageMatchesFromLine(text);
+    if (
+      lineImgs.length === 1 &&
+      text.slice(0, lineImgs[0].index).trim() === '' &&
+      text.slice(lineImgs[0].index + lineImgs[0].length).trim() === ''
+    ) {
+      const onlyImg = lineImgs[0];
       ranges.push(
         Decoration.replace({
           widget: new InlineImageWidget(
-            standaloneImgMatch[1] || '',
-            standaloneImgMatch[2] || '',
-            standaloneImgMatch[3],
+            onlyImg.alt,
+            onlyImg.src,
+            onlyImg.title,
             line.from,
             line.to,
             true
