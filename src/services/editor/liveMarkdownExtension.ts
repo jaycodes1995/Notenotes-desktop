@@ -176,6 +176,12 @@ interface TableWidgetCtx {
   pendingFocus: { row: number; col: number } | null;
   tableHost: HTMLDivElement;
   toolbarEl: HTMLDivElement;
+  commitTimer?: ReturnType<typeof setTimeout> | null;
+  pendingCommit?: {
+    headers: string[];
+    alignments: TableAlign[];
+    rows: string[][];
+  } | null;
 }
 
 class InteractiveTableWidget extends WidgetType {
@@ -200,6 +206,44 @@ class InteractiveTableWidget extends WidgetType {
 
   private setCtx(dom: HTMLElement, ctx: TableWidgetCtx) {
     (dom as unknown as { __nnTableCtx?: TableWidgetCtx }).__nnTableCtx = ctx;
+  }
+
+  private flushPendingTableCommit(ctx: TableWidgetCtx) {
+    if (ctx.commitTimer) {
+      clearTimeout(ctx.commitTimer);
+      ctx.commitTimer = null;
+    }
+    if (ctx.pendingCommit) {
+      const { headers, alignments, rows } = ctx.pendingCommit;
+      ctx.pendingCommit = null;
+      this.commitTable(ctx, headers, alignments, rows);
+    }
+  }
+
+  private queueCommitTable(
+    ctx: TableWidgetCtx,
+    nextHeaders: string[],
+    nextAlignments: TableAlign[],
+    nextRows: string[][],
+    delayMs = 350
+  ) {
+    if (ctx.view.state.readOnly) return;
+    ctx.pendingCommit = {
+      headers: nextHeaders,
+      alignments: nextAlignments,
+      rows: nextRows,
+    };
+    if (ctx.commitTimer) {
+      clearTimeout(ctx.commitTimer);
+    }
+    ctx.commitTimer = setTimeout(() => {
+      ctx.commitTimer = null;
+      if (ctx.pendingCommit) {
+        const { headers, alignments, rows } = ctx.pendingCommit;
+        ctx.pendingCommit = null;
+        this.commitTable(ctx, headers, alignments, rows);
+      }
+    }, delayMs);
   }
 
   private commitTable(
@@ -339,6 +383,7 @@ class InteractiveTableWidget extends WidgetType {
     });
 
     editable.addEventListener('blur', () => {
+      this.flushPendingTableCommit(ctx);
       requestAnimationFrame(() => {
         if (!dom.contains(document.activeElement)) {
           dom.removeAttribute('data-focused');
@@ -360,7 +405,7 @@ class InteractiveTableWidget extends WidgetType {
       } else if (nextRows[row]) {
         nextRows[row][col] = cleanVal;
       }
-      this.commitTable(ctx, nextHeaders, ctx.alignments, nextRows);
+      this.queueCommitTable(ctx, nextHeaders, ctx.alignments, nextRows, 350);
     });
 
     editable.addEventListener('paste', e => {
@@ -374,6 +419,7 @@ class InteractiveTableWidget extends WidgetType {
 
     editable.addEventListener('keydown', e => {
       if (e.key === 'Tab') {
+        this.flushPendingTableCommit(ctx);
         e.preventDefault();
         e.stopPropagation();
         const cols = ctx.headers.length;
@@ -410,6 +456,7 @@ class InteractiveTableWidget extends WidgetType {
       }
 
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        this.flushPendingTableCommit(ctx);
         e.preventDefault();
         e.stopPropagation();
         if (ctx.view.state.readOnly) return;
@@ -580,6 +627,7 @@ class InteractiveTableWidget extends WidgetType {
     leftGroup.className = 'cm-nn-table-btn-group';
     leftGroup.appendChild(
       mkBtn('+ Row', 'Add row below active row', () => {
+        this.flushPendingTableCommit(ctx);
         const insertIdx =
           ctx.activeRow < 0 ? 0 : Math.min(ctx.rows.length, ctx.activeRow + 1);
         const newRow = Array.from({ length: ctx.headers.length }, () => '');
@@ -591,6 +639,7 @@ class InteractiveTableWidget extends WidgetType {
     );
     leftGroup.appendChild(
       mkBtn('+ Col', 'Add column to the right', () => {
+        this.flushPendingTableCommit(ctx);
         const nextColIdx = ctx.headers.length;
         const nextHeaders = [...ctx.headers, `Header ${nextColIdx + 1}`];
         const nextAlignments: TableAlign[] = [...ctx.alignments, 'left'];
@@ -604,6 +653,7 @@ class InteractiveTableWidget extends WidgetType {
         'Del Row',
         'Delete active row',
         () => {
+          this.flushPendingTableCommit(ctx);
           if (ctx.rows.length <= 1) return;
           const targetIdx =
             ctx.activeRow >= 0 && ctx.activeRow < ctx.rows.length
@@ -625,6 +675,7 @@ class InteractiveTableWidget extends WidgetType {
         'Del Col',
         'Delete active column',
         () => {
+          this.flushPendingTableCommit(ctx);
           if (ctx.headers.length <= 1) return;
           const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
           const nextHeaders = ctx.headers.filter((_, idx) => idx !== targetCol);
@@ -660,6 +711,7 @@ class InteractiveTableWidget extends WidgetType {
     ];
     for (const def of alignDefs) {
       const btn = mkBtn('', def.title, () => {
+        this.flushPendingTableCommit(ctx);
         const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
         const nextAlignments = [...ctx.alignments];
         nextAlignments[targetCol] = def.align;
@@ -674,6 +726,7 @@ class InteractiveTableWidget extends WidgetType {
     rawGroup.className = 'cm-nn-table-btn-group';
     rawGroup.appendChild(
       mkBtn('</> Raw', 'Edit raw Markdown table pipes', () => {
+        this.flushPendingTableCommit(ctx);
         ctx.view.focus();
         ctx.view.dispatch({
           effects: setRawTableEffect.of({ from: ctx.from, to: ctx.to }),
@@ -685,6 +738,7 @@ class InteractiveTableWidget extends WidgetType {
       '',
       'Delete entire table (Ctrl+Z to undo)',
       () => {
+        this.flushPendingTableCommit(ctx);
         this.deleteTable(ctx);
       },
       { 'data-action': 'del-table', 'data-danger': 'true' }
@@ -765,6 +819,13 @@ class InteractiveTableWidget extends WidgetType {
 
   ignoreEvent(): boolean {
     return true;
+  }
+
+  destroy(dom: HTMLElement): void {
+    const ctx = this.getCtx(dom);
+    if (ctx) {
+      this.flushPendingTableCommit(ctx);
+    }
   }
 }
 

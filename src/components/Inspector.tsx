@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Link2, BookOpen, Clock, Hash, PanelRightClose } from 'lucide-react';
 import { Note, BacklinkInfo } from '../types/note';
 
@@ -23,9 +23,28 @@ export const Inspector: React.FC<InspectorProps> = ({
   onJumpToHeading,
   onOpenStatsModal,
 }) => {
+  // Throttle note text parsing by 250ms to keep typing buttery smooth
+  const [debouncedContent, setDebouncedContent] = useState<string>(() => activeNote?.content || '');
+  const prevNoteIdRef = useRef<string | undefined>(activeNote?.id);
+
+  useEffect(() => {
+    if (!isOpen || !activeNote) return;
+
+    if (activeNote.id !== prevNoteIdRef.current) {
+      prevNoteIdRef.current = activeNote.id;
+      setDebouncedContent(activeNote.content || '');
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      setDebouncedContent(activeNote.content || '');
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [activeNote?.content, activeNote?.id, isOpen]);
+
   // Word count, characters, lines, sentences, paragraphs & reading time
   const stats = useMemo(() => {
-    const text = activeNote?.content || '';
+    const text = debouncedContent;
     const trimmed = text.trim();
     const words = trimmed ? trimmed.split(/\s+/).length : 0;
     const chars = text.length;
@@ -35,11 +54,11 @@ export const Inspector: React.FC<InspectorProps> = ({
     const sentences = trimmed ? trimmed.split(/[.!?]+(?:\s|$)/).filter(s => s.trim().length > 0).length : 0;
     const readTime = words === 0 ? 0 : Math.max(1, Math.ceil(words / 200));
     return { words, chars, charsNoSpaces, lines, paragraphs, sentences, readTime };
-  }, [activeNote]);
+  }, [debouncedContent]);
 
   // Table of Contents with lineIndex tracking (skipping fenced code blocks)
   const toc = useMemo(() => {
-    const text = activeNote?.content || '';
+    const text = debouncedContent;
     const lines = text.split('\n');
     const headings: { level: number; text: string; lineIndex: number }[] = [];
     let inFence = false;
@@ -60,7 +79,7 @@ export const Inspector: React.FC<InspectorProps> = ({
       }
     });
     return headings;
-  }, [activeNote]);
+  }, [debouncedContent]);
 
   if (!isOpen || !activeNote) return null;
 

@@ -575,6 +575,10 @@ export async function ensureNoteNotesDriveFolder(
     token
   );
 
+  if (searchRes.status === 401) {
+    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+  }
+
   if (searchRes.ok) {
     const data = await searchRes.json();
     if (data.files && data.files.length > 0) {
@@ -596,8 +600,13 @@ export async function ensureNoteNotesDriveFolder(
     })
   );
 
+  if (createRes.status === 401) {
+    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+  }
+
   if (!createRes.ok) {
-    throw new Error(`Could not create "${folderName}" folder in Google Drive`);
+    const errText = await createRes.text().catch(() => '');
+    throw new Error(`Could not create "${folderName}" folder in Google Drive: ${errText || createRes.statusText}`);
   }
 
   const created = await createRes.json();
@@ -1298,6 +1307,11 @@ export async function backupNotesToGoogleDrive(
       );
       if (!createRes.ok) {
         const errText = await createRes.text();
+        if (createRes.status === 401 || createRes.status === 403) {
+          throw new Error(
+            'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+          );
+        }
         throw new Error(`Failed to create Drive subfolder "${cleanName}" (${createRes.status}): ${errText}`);
       }
       const created = await createRes.json();
@@ -1398,20 +1412,30 @@ export async function backupNotesToGoogleDrive(
   let failedCount = 0;
   let processed = 0;
   let authFatalError: Error | null = null;
+  let loggedErrors = 0;
 
   for (let i = 0; i < dirtyNotes.length; i += DOWNLOAD_BATCH_SIZE) {
     const batch = dirtyNotes.slice(i, i + DOWNLOAD_BATCH_SIZE);
+    let batchSuccess = 0;
+    let firstBatchErr: Error | null = null;
+
     await Promise.all(
       batch.map(async note => {
         try {
           const updatedMeta = await uploadOrUpdateSingle(note);
           backedUpNotes.push(updatedMeta);
+          batchSuccess++;
         } catch (err) {
           failedCount++;
-          if (err instanceof Error && err.message.includes('permission denied')) {
-            authFatalError = err;
+          const normalizedErr = err instanceof Error ? err : new Error(String(err));
+          if (!firstBatchErr) firstBatchErr = normalizedErr;
+          if (/permission denied|401|403|unauthorized|invalid.*token|expired/i.test(normalizedErr.message)) {
+            authFatalError = normalizedErr;
           }
-          console.error(`Failed backing up "${note.title}" to Google Drive:`, err);
+          if (loggedErrors < 2) {
+            loggedErrors++;
+            console.warn(`Failed backing up "${note.title}" to Google Drive:`, normalizedErr.message);
+          }
         } finally {
           processed++;
           const pct = Math.round((processed / dirtyNotes.length) * 100);
@@ -1430,6 +1454,9 @@ export async function backupNotesToGoogleDrive(
 
     if (authFatalError) {
       throw authFatalError;
+    }
+    if (batchSuccess === 0 && firstBatchErr) {
+      throw firstBatchErr;
     }
   }
 

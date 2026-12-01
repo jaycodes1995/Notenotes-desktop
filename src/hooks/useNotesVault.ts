@@ -152,8 +152,22 @@ function readQuickCache(): QuickCacheSnapshot | null {
 function writeQuickCache(snapshot: QuickCacheSnapshot): void {
   if (typeof window === 'undefined') return;
   try {
-    // Strip legacy inline history arrays from quick cache to keep startup reads sub-millisecond
-    const compactNotes = (snapshot.notes || []).map(({ history: _h, ...rest }) => rest);
+    // Keep quick cache compact (<= 100 recent notes + open tabs) so JSON.stringify stays <3ms
+    // and never overflows localStorage quota on 2,000+ note / 600k+ word vaults; IndexedDB is authoritative.
+    const allNotes = snapshot.notes || [];
+    const openSet = new Set(snapshot.openTabs || []);
+    if (snapshot.activeNoteId) openSet.add(snapshot.activeNoteId);
+
+    const openNotes = allNotes.filter(n => openSet.has(n.id));
+    const otherRecent =
+      allNotes.length <= 100
+        ? allNotes.filter(n => !openSet.has(n.id))
+        : [...allNotes]
+            .filter(n => !openSet.has(n.id))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .slice(0, Math.max(0, 100 - openNotes.length));
+
+    const compactNotes = [...openNotes, ...otherRecent].map(({ history: _h, ...rest }) => rest);
     window.localStorage.setItem(
       QUICK_CACHE_KEY,
       JSON.stringify({
@@ -280,6 +294,23 @@ export function useNotesVault() {
   const dirtyVersionNoteIdsRef = useRef<Set<string>>(new Set());
   const prevActiveNoteIdRef = useRef<string>(activeNoteId);
 
+  // Background backup typing lock, circuit breaker, and O(1) note-level caches
+  const lastKeystrokeTimeRef = useRef<number>(0);
+  const driveBackupFailureCountRef = useRef<number>(0);
+  const driveBackupBackoffUntilRef = useRef<number>(0);
+  const scheduleAutoDriveBackupRef = useRef<() => void>(() => {});
+  const wordCountCacheRef = useRef<Map<string, { rev: number; words: number }>>(new Map());
+  const wikilinkCacheRef = useRef<Map<string, { rev: number; lowerSet: Set<string>; snippet: string }>>(new Map());
+
+  // Capture keystrokes globally at the window level so background backups never run mid-keystroke
+  useEffect(() => {
+    const onKey = () => {
+      lastKeystrokeTimeRef.current = Date.now();
+    };
+    window.addEventListener('keydown', onKey, { passive: true, capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
+  }, []);
+
   // Clean up any pending timers on unmount
   useEffect(() => {
     const timers = versionTimersRef.current;
@@ -302,7 +333,7 @@ export function useNotesVault() {
     };
   }, []);
 
-  // Sync lightweight workspace snapshot to localStorage cache for <400ms cold starts
+  // Sync lightweight workspace snapshot to localStorage cache when typing has settled (2000ms debounce)
   useEffect(() => {
     const handle = setTimeout(() => {
       writeQuickCache({
@@ -312,7 +343,7 @@ export function useNotesVault() {
         customNotebooks,
         editorPrefs,
       });
-    }, 150);
+    }, 2000);
     return () => clearTimeout(handle);
   }, [notes, activeNoteId, openTabs, customNotebooks, editorPrefs]);
 
@@ -1048,6 +1079,19 @@ export function useNotesVault() {
       silent?: boolean;
       onProgress?: (progress: SyncProgress) => void;
     }): Promise<{ backedUpCount: number; failedCount: number }> => {
+      if (opts?.silent) {
+        // 1. Circuit breaker: if in backoff window, do not run silent auto-backup
+        if (Date.now() < driveBackupBackoffUntilRef.current) {
+          return { backedUpCount: 0, failedCount: 0 };
+        }
+        // 2. Typing lock: NEVER run mid-keystroke! Wait for 5 seconds idle
+        const typingIdle = Date.now() - lastKeystrokeTimeRef.current;
+        if (typingIdle < 5000) {
+          scheduleAutoDriveBackupRef.current();
+          return { backedUpCount: 0, failedCount: 0 };
+        }
+      }
+
       const cfg = syncConfigRef.current;
       let token =
         opts?.tokenOverride?.trim() ||
@@ -1126,6 +1170,10 @@ export function useNotesVault() {
           opts?.silent ? undefined : opts?.onProgress || (p => setSyncProgress(p))
         );
 
+        // On success, reset circuit breaker
+        driveBackupFailureCountRef.current = 0;
+        driveBackupBackoffUntilRef.current = 0;
+
         if (res.backedUpNotes.length > 0) {
           await applyDriveBackupUpdates(res.backedUpNotes);
           setLastDriveBackupAt(Date.now());
@@ -1159,6 +1207,14 @@ export function useNotesVault() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Google Drive backup failed.';
         setDriveBackupError(msg);
+
+        // Circuit breaker: exponential backoff (30s, 60s, 120s, 240s, 480s, 900s max)
+        driveBackupFailureCountRef.current += 1;
+        const failures = driveBackupFailureCountRef.current;
+        const isAuthError = /401|unauthorized|permission denied|expired/i.test(msg);
+        const backoffSec = isAuthError ? 1800 : Math.min(900, 30 * Math.pow(2, Math.min(failures - 1, 5)));
+        driveBackupBackoffUntilRef.current = Date.now() + backoffSec * 1000;
+
         if (!opts?.silent) {
           setSyncProgress({
             active: false,
@@ -1170,7 +1226,10 @@ export function useNotesVault() {
           });
           throw err;
         }
-        console.warn('Background Google Drive auto-backup failed:', err);
+
+        if (failures <= 3) {
+          console.warn(`[Drive Backup] Background backup failed (${failures} consecutive):`, msg);
+        }
         return { backedUpCount: 0, failedCount: dirtyNotes.length };
       } finally {
         setIsBackingUpDrive(false);
@@ -1184,6 +1243,8 @@ export function useNotesVault() {
 
   const backupToGoogleDrive = useCallback(
     async (tokenOverride?: string) => {
+      driveBackupFailureCountRef.current = 0;
+      driveBackupBackoffUntilRef.current = 0;
       return backupNotesToDrive({ tokenOverride, silent: false });
     },
     [backupNotesToDrive]
@@ -1271,6 +1332,10 @@ export function useNotesVault() {
 
   const scheduleAutoDriveBackup = useCallback(() => {
     if (!syncConfigRef.current.autoBackupDriveEdits) return;
+    // Halt auto-retries if circuit breaker backoff window is active
+    if (Date.now() < driveBackupBackoffUntilRef.current) {
+      return;
+    }
     if (autoDriveBackupTimerRef.current) {
       clearTimeout(autoDriveBackupTimerRef.current);
     }
@@ -1278,13 +1343,24 @@ export function useNotesVault() {
     autoDriveBackupTimerRef.current = setTimeout(() => {
       autoDriveBackupTimerRef.current = null;
       if (!syncConfigRef.current.autoBackupDriveEdits) return;
+
+      // Do not run if user typed within the last 5 seconds
+      const idleTime = Date.now() - lastKeystrokeTimeRef.current;
+      if (idleTime < 5000) {
+        scheduleAutoDriveBackupRef.current();
+        return;
+      }
+      if (Date.now() < driveBackupBackoffUntilRef.current) {
+        return;
+      }
       if (isSyncingRef.current || isBackingUpDriveRef.current) {
-        scheduleAutoDriveBackup();
+        scheduleAutoDriveBackupRef.current();
         return;
       }
       void backupNotesToDrive({ silent: true });
     }, 15_000);
   }, [backupNotesToDrive]);
+  scheduleAutoDriveBackupRef.current = scheduleAutoDriveBackup;
 
   const createNote = useCallback(async (title = 'Untitled Note', notebook?: string, content = '', isTodo = false) => {
     const targetNotebook = notebook ?? (selectedNotebook || '');
@@ -2084,6 +2160,10 @@ export function useNotesVault() {
       clearPersistedOAuthToken('dropbox');
     }
 
+    driveBackupFailureCountRef.current = 0;
+    driveBackupBackoffUntilRef.current = 0;
+    setDriveBackupError(null);
+
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', newConfig, 'syncConfig');
@@ -2665,7 +2745,15 @@ export function useNotesVault() {
     });
 
     const dir = editorPrefs.sortOrder === 'asc' ? 1 : -1;
-    const wordCountOf = (n: Note) => (n.content.trim() ? n.content.trim().split(/\s+/).length : 0);
+    const wcCache = wordCountCacheRef.current;
+    const wordCountOf = (n: Note) => {
+      const cached = wcCache.get(n.id);
+      if (cached && cached.rev === n.rev) return cached.words;
+      const t = n.content.trim();
+      const w = t ? t.split(/\s+/).length : 0;
+      wcCache.set(n.id, { rev: n.rev, words: w });
+      return w;
+    };
 
     return [...list].sort((a, b) => {
       if (editorPrefs.pinnedFirst && a.pinned !== b.pinned) {
@@ -2684,10 +2772,12 @@ export function useNotesVault() {
     });
   }, [notes, viewFilter, selectedNotebook, selectedTag, searchQuery, editorPrefs]);
 
-  // Global tasks aggregator
+  // Global tasks aggregator (lazy: only computed when Tasks modal is open)
   const allTasks = useMemo(() => {
+    if (!isTaskModalOpen) return [];
     const tasks: TaskItem[] = [];
     notes.filter(n => !n.trash).forEach(note => {
+      if (!note.content.includes('- [')) return;
       const lines = note.content.split('\n');
       lines.forEach((line, idx) => {
         const trimmed = line.trim();
@@ -2706,7 +2796,7 @@ export function useNotesVault() {
       });
     });
     return tasks;
-  }, [notes]);
+  }, [notes, isTaskModalOpen]);
 
   const toggleTaskInNote = useCallback(async (noteId: string, lineIndex: number) => {
     const note = notesRef.current.find(n => n.id === noteId);
@@ -2722,37 +2812,52 @@ export function useNotesVault() {
     }
   }, [updateNote]);
 
-  // Outgoing wikilinks and incoming backlinks for active note
+  // Outgoing wikilinks and incoming backlinks for active note (lazy & rev-cached)
   const outgoingWikilinks = useMemo(() => {
-    if (!activeNote) return [];
+    if (!isInspectorOpen || !activeNote || !activeNote.content.includes('[[')) return [];
     const matches = activeNote.content.matchAll(/\[\[([^\]]+)\]\]/g);
     const links = new Set<string>();
     for (const m of matches) {
       links.add(m[1]);
     }
     return Array.from(links);
-  }, [activeNote]);
+  }, [activeNote, isInspectorOpen]);
 
   const incomingBacklinks = useMemo(() => {
-    if (!activeNote) return [];
+    if (!isInspectorOpen || !activeNote) return [];
     const backlinks: BacklinkInfo[] = [];
     const targetTitle = activeNote.title.toLowerCase();
+    if (!targetTitle) return [];
+    const linkCache = wikilinkCacheRef.current;
 
-    notes.filter(n => !n.trash && n.id !== activeNote.id).forEach(note => {
-      const matches = note.content.matchAll(/\[\[([^\]]+)\]\]/g);
-      for (const m of matches) {
-        if (m[1].toLowerCase() === targetTitle) {
-          backlinks.push({
-            sourceNoteId: note.id,
-            sourceTitle: note.title,
-            snippet: note.content.substring(0, 100) + '...',
-          });
-          break;
+    for (const note of notes) {
+      if (note.trash || note.id === activeNote.id) continue;
+      let cached = linkCache.get(note.id);
+      if (!cached || cached.rev !== note.rev) {
+        const lowerSet = new Set<string>();
+        if (note.content.includes('[[')) {
+          const matches = note.content.matchAll(/\[\[([^\]]+)\]\]/g);
+          for (const m of matches) {
+            lowerSet.add(m[1].toLowerCase());
+          }
         }
+        cached = {
+          rev: note.rev,
+          lowerSet,
+          snippet: note.content.substring(0, 100) + '...',
+        };
+        linkCache.set(note.id, cached);
       }
-    });
+      if (cached.lowerSet.has(targetTitle)) {
+        backlinks.push({
+          sourceNoteId: note.id,
+          sourceTitle: note.title,
+          snippet: cached.snippet,
+        });
+      }
+    }
     return backlinks;
-  }, [activeNote, notes]);
+  }, [activeNote, notes, isInspectorOpen]);
 
   const driveBackupStatus = useMemo<DriveBackupStatus>(() => {
     const activeNotes = notes.filter(

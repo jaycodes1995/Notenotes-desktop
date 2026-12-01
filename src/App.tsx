@@ -32,6 +32,16 @@ export default function App() {
   } | null>(null);
 
   useEffect(() => {
+    const isElectron = Boolean(
+      (window as Window & { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron
+    );
+    if (isElectron) {
+      document.body.classList.add('is-electron');
+      document.documentElement.setAttribute('data-electron', 'true');
+    }
+  }, []);
+
+  useEffect(() => {
     const activeTheme = vault.editorPrefs.theme || 'dark';
     document.documentElement.setAttribute('data-theme', activeTheme);
   }, [vault.editorPrefs.theme]);

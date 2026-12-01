@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CodeMirror from '@uiw/react-codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { EditorView } from '@codemirror/view';
@@ -231,6 +231,92 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     selectedIndex: number;
   } | null>(null);
 
+  // Uncontrolled draft buffer: zero React re-renders or vault round-trips while typing
+  const draftRef = useRef<string>(value);
+  const lastFlushedRef = useRef<string>(value);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const noteIdRef = useRef<string>(noteId);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const flushChanges = useCallback(() => {
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    const currentDraft = draftRef.current;
+    if (currentDraft !== lastFlushedRef.current) {
+      lastFlushedRef.current = currentDraft;
+      onChangeRef.current(currentDraft);
+    }
+  }, []);
+  const flushChangesRef = useRef(flushChanges);
+  flushChangesRef.current = flushChanges;
+
+  // Flush pending changes before switching notes
+  useEffect(() => {
+    if (noteIdRef.current !== noteId) {
+      if (draftRef.current !== lastFlushedRef.current) {
+        onChangeRef.current(draftRef.current);
+      }
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      noteIdRef.current = noteId;
+      draftRef.current = value;
+      lastFlushedRef.current = value;
+    }
+  }, [noteId, value]);
+
+  // Flush pending changes on unmount
+  useEffect(() => {
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      if (draftRef.current !== lastFlushedRef.current) {
+        onChangeRef.current(draftRef.current);
+      }
+    };
+  }, []);
+
+  // Flush immediately on window blur
+  useEffect(() => {
+    const onWindowBlur = () => {
+      flushChangesRef.current();
+    };
+    window.addEventListener('blur', onWindowBlur);
+    return () => window.removeEventListener('blur', onWindowBlur);
+  }, []);
+
+  // Sync external changes (e.g. undo, search replace-all, cloud sync) when idle
+  useEffect(() => {
+    if (noteIdRef.current === noteId && !debounceTimerRef.current && value !== draftRef.current) {
+      draftRef.current = value;
+      lastFlushedRef.current = value;
+      const view = editorViewRef.current;
+      if (view && view.state.doc.toString() !== value) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: value },
+        });
+      }
+    }
+  }, [value, noteId, editorViewRef]);
+
+  const handleCmChange = useCallback(
+    (nextVal: string) => {
+      draftRef.current = nextVal;
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        flushChanges();
+      }, 1000);
+    },
+    [flushChanges]
+  );
+
   const slashImageInputRef = useRef<HTMLInputElement | null>(null);
   const slashMenuRef = useRef(slashMenu);
   slashMenuRef.current = slashMenu;
@@ -345,7 +431,18 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       }),
       Prec.highest(
         EditorView.domEventHandlers({
+          blur() {
+            flushChangesRef.current();
+            return false;
+          },
           keydown(e, view) {
+            // Immediate Ctrl+S / Cmd+S save flush
+            if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+              e.preventDefault();
+              flushChangesRef.current();
+              return true;
+            }
+
             // Allow interactive embedded widgets (e.g. table cells) to handle their own keys
             const targetEl = e.target as HTMLElement | null;
             if (targetEl?.closest('.cm-nn-table-widget')) {
@@ -633,6 +730,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       />
 
       <CodeMirror
+        key={noteId}
         value={value}
         height="100%"
         theme={editorPrefs.theme === 'light' ? 'light' : 'dark'}
@@ -642,7 +740,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         onCreateEditor={view => {
           editorViewRef.current = view;
         }}
-        onChange={onChange}
+        onChange={handleCmChange}
         className="h-full"
       />
 

@@ -54,7 +54,9 @@ import {
 
 function stripMarkdownPreview(raw: string): string {
   if (!raw) return '';
+  // Slice first 500 chars before running regexes so large notes stay O(1)
   return raw
+    .slice(0, 500)
     // Remove code fence delimiters while keeping concise inner text
     .replace(/```[a-zA-Z0-9_-]*\n?/g, '')
     .replace(/~~~[a-zA-Z0-9_-]*\n?/g, '')
@@ -73,6 +75,135 @@ function stripMarkdownPreview(raw: string): string {
     .replace(/\s+/g, ' ')
     .trim();
 }
+
+interface NoteListItemProps {
+  note: Note;
+  isActive: boolean;
+  wordCount: number;
+  onOpen: (id: string) => void;
+  onToggleTodoCompleted: (id: string) => void;
+  onRestoreNote: (id: string) => void;
+  onDeleteNote: (id: string, permanent?: boolean) => void;
+  onTogglePin: (id: string) => void;
+}
+
+const NoteListItem = React.memo<NoteListItemProps>(({
+  note,
+  isActive,
+  wordCount,
+  onOpen,
+  onToggleTodoCompleted,
+  onRestoreNote,
+  onDeleteNote,
+  onTogglePin,
+}) => {
+  const previewText = useMemo(() => stripMarkdownPreview(note.content), [note.content]);
+  const formattedDate = useMemo(
+    () => new Date(note.updatedAt).toLocaleDateString(),
+    [note.updatedAt]
+  );
+
+  return (
+    <div
+      onClick={() => onOpen(note.id)}
+      className={`p-3 cursor-pointer transition group hover:bg-zinc-800/50 ${
+        isActive ? 'bg-cyan-600/10 border-l-2 border-cyan-500' : ''
+      }`}
+    >
+      <div className="flex items-center justify-between mb-1 gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {note.isTodo && (
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                onToggleTodoCompleted(note.id);
+              }}
+              className="text-cyan-400 hover:text-cyan-300 shrink-0"
+              title={note.todoCompleted ? 'Mark To-do Open' : 'Complete To-do'}
+            >
+              {note.todoCompleted ? <CheckSquare size={13} /> : <Square size={13} />}
+            </button>
+          )}
+          {note.locked && <Lock size={11} className="text-amber-400 shrink-0" />}
+          <span
+            className={`text-xs font-semibold truncate ${
+              note.isTodo && note.todoCompleted
+                ? 'line-through text-zinc-500'
+                : isActive
+                ? 'text-cyan-400'
+                : 'text-zinc-200'
+            }`}
+          >
+            {note.title || 'Untitled'}
+          </span>
+        </div>
+        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition shrink-0">
+          {note.trash ? (
+            <>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  onRestoreNote(note.id);
+                }}
+                className="p-1 hover:text-emerald-400 text-zinc-400"
+                title="Restore Note"
+              >
+                <RotateCcw size={12} />
+              </button>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  onDeleteNote(note.id, true);
+                }}
+                className="p-1 hover:text-red-400 text-zinc-400"
+                title="Delete Permanently"
+              >
+                <Trash2 size={12} />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  onTogglePin(note.id);
+                }}
+                className="p-1 hover:text-cyan-400 text-zinc-400"
+                title="Pin Note"
+              >
+                <Pin size={12} className={note.pinned ? 'fill-cyan-400 text-cyan-400' : ''} />
+              </button>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  onDeleteNote(note.id);
+                }}
+                className="p-1 hover:text-red-400 text-zinc-400"
+                title="Move to Trash"
+              >
+                <Trash2 size={12} />
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+      <p className="text-[11px] text-zinc-400 line-clamp-2 mb-2">
+        {previewText || 'No additional text'}
+      </p>
+      <div className="flex items-center justify-between text-[10px] text-zinc-500 gap-2">
+        <span className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]">
+          {note.notebook || 'All Notes'}
+        </span>
+        <span className="flex items-center gap-2 shrink-0 tabular-nums">
+          <span>{wordCount}w</span>
+          <span className="flex items-center gap-1">
+            <Clock size={10} /> {formattedDate}
+          </span>
+        </span>
+      </div>
+    </div>
+  );
+});
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -304,6 +435,39 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     }
   }, [jumpToHeadingRequest, editorMode]);
 
+  const [localTitle, setLocalTitle] = useState(activeNote?.title || '');
+  const titleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setLocalTitle(activeNote?.title || '');
+    if (titleTimerRef.current) {
+      clearTimeout(titleTimerRef.current);
+      titleTimerRef.current = null;
+    }
+  }, [activeNote?.id, activeNote?.title]);
+
+  const flushTitle = (nextTitle: string) => {
+    if (titleTimerRef.current) {
+      clearTimeout(titleTimerRef.current);
+      titleTimerRef.current = null;
+    }
+    if (activeNote && nextTitle !== activeNote.title) {
+      onUpdateNote(activeNote.id, { title: nextTitle });
+    }
+  };
+
+  const handleTitleChange = (newTitle: string) => {
+    setLocalTitle(newTitle);
+    if (titleTimerRef.current) {
+      clearTimeout(titleTimerRef.current);
+    }
+    titleTimerRef.current = setTimeout(() => {
+      if (activeNote && newTitle !== activeNote.title) {
+        onUpdateNote(activeNote.id, { title: newTitle });
+      }
+    }, 400);
+  };
+
   const activeWordStats = useMemo(() => {
     const text = activeNote?.content || '';
     const trimmed = text.trim();
@@ -313,16 +477,26 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     const lines = text ? text.split('\n').length : 0;
     const readMin = words === 0 ? 0 : Math.max(1, Math.ceil(words / 200));
     return { words, chars, charsNoSpaces, lines, readMin };
-  }, [activeNote]);
+  }, [activeNote?.content]);
 
+  // Memoize word counts per note rev so vault stats are O(1) cached lookups
+  const noteWordCountMapRef = useRef<Map<string, { rev: number; words: number }>>(new Map());
   const vaultWordStats = useMemo(() => {
     const active = notes.filter(n => !n.trash);
-    let words = 0;
+    let totalWords = 0;
+    const cacheMap = noteWordCountMapRef.current;
     for (const n of active) {
-      const t = n.content.trim();
-      if (t) words += t.split(/\s+/).length;
+      const cached = cacheMap.get(n.id);
+      if (cached && cached.rev === n.rev) {
+        totalWords += cached.words;
+      } else {
+        const t = n.content.trim();
+        const w = t ? t.split(/\s+/).length : 0;
+        cacheMap.set(n.id, { rev: n.rev, words: w });
+        totalWords += w;
+      }
     }
-    return { notesCount: active.length, words };
+    return { notesCount: active.length, words: totalWords };
   }, [notes]);
 
   const openNoteTab = (id: string) => {
@@ -375,29 +549,59 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     });
   };
 
+  const [visibleNotesLimit, setVisibleNotesLimit] = useState<number>(100);
+  useEffect(() => {
+    setVisibleNotesLimit(100);
+  }, [viewFilter, searchQuery]);
+
+  const getWordCountCached = (n: Note): number => {
+    const cacheMap = noteWordCountMapRef.current;
+    const cached = cacheMap.get(n.id);
+    if (cached && cached.rev === n.rev) return cached.words;
+    const t = n.content.trim();
+    const w = t ? t.split(/\s+/).length : 0;
+    cacheMap.set(n.id, { rev: n.rev, words: w });
+    return w;
+  };
+
   const handleReplaceOne = () => {
     if (!activeNote || !findQuery || activeNote.locked) return;
-    const idx = activeNote.content.toLowerCase().indexOf(findQuery.toLowerCase());
+    const liveView = editorMode === 'edit' ? editorViewRef.current : null;
+    const sourceContent = liveView ? liveView.state.doc.toString() : activeNote.content;
+    const idx = sourceContent.toLowerCase().indexOf(findQuery.toLowerCase());
     if (idx === -1) return;
+    if (liveView) {
+      liveView.dispatch({
+        changes: { from: idx, to: idx + findQuery.length, insert: replaceQuery },
+        selection: { anchor: idx + replaceQuery.length },
+      });
+    }
     const next =
-      activeNote.content.slice(0, idx) +
+      sourceContent.slice(0, idx) +
       replaceQuery +
-      activeNote.content.slice(idx + findQuery.length);
+      sourceContent.slice(idx + findQuery.length);
     onUpdateNote(activeNote.id, { content: next });
   };
 
   const handleReplaceAll = () => {
     if (!activeNote || !findQuery || activeNote.locked) return;
+    const liveView = editorMode === 'edit' ? editorViewRef.current : null;
+    const sourceContent = liveView ? liveView.state.doc.toString() : activeNote.content;
     const escaped = findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const next = activeNote.content.replace(new RegExp(escaped, 'gi'), replaceQuery);
+    const next = sourceContent.replace(new RegExp(escaped, 'gi'), replaceQuery);
+    if (liveView && next !== sourceContent) {
+      liveView.dispatch({
+        changes: { from: 0, to: liveView.state.doc.length, insert: next },
+      });
+    }
     onUpdateNote(activeNote.id, { content: next });
   };
 
   const findMatchCount = useMemo(() => {
-    if (!activeNote || !findQuery) return 0;
+    if (!isFindReplaceOpen || !activeNote || !findQuery) return 0;
     const escaped = findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return (activeNote.content.match(new RegExp(escaped, 'gi')) || []).length;
-  }, [activeNote, findQuery]);
+  }, [isFindReplaceOpen, activeNote, findQuery]);
 
   let checkboxRenderIdx = 0;
 
@@ -533,7 +737,18 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto divide-y divide-zinc-800/40">
+          <div
+            className="flex-1 overflow-y-auto divide-y divide-zinc-800/40"
+            onScroll={e => {
+              const el = e.currentTarget;
+              if (
+                visibleNotesLimit < filteredNotes.length &&
+                el.scrollHeight - el.scrollTop - el.clientHeight < 240
+              ) {
+                setVisibleNotesLimit(prev => Math.min(filteredNotes.length, prev + 100));
+              }
+            }}
+          >
             {filteredNotes.length === 0 ? (
               <div className="p-8 text-center text-zinc-500 text-xs space-y-2">
                 <p>No notes in {listHeaderTitle}</p>
@@ -547,110 +762,33 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 )}
               </div>
             ) : (
-              filteredNotes.map(note => {
-                const isActive = activeNote?.id === note.id;
-                return (
-                  <div
+              <>
+                {filteredNotes.slice(0, visibleNotesLimit).map(note => (
+                  <NoteListItem
                     key={note.id}
-                    onClick={() => openNoteTab(note.id)}
-                    className={`p-3 cursor-pointer transition group hover:bg-zinc-800/50 ${
-                      isActive ? 'bg-cyan-600/10 border-l-2 border-cyan-500' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1 gap-1.5">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        {note.isTodo && (
-                          <button
-                            onClick={e => {
-                              e.stopPropagation();
-                              onToggleTodoCompleted(note.id);
-                            }}
-                            className="text-cyan-400 hover:text-cyan-300 shrink-0"
-                            title={note.todoCompleted ? 'Mark To-do Open' : 'Complete To-do'}
-                          >
-                            {note.todoCompleted ? <CheckSquare size={13} /> : <Square size={13} />}
-                          </button>
-                        )}
-                        {note.locked && <Lock size={11} className="text-amber-400 shrink-0" />}
-                        <span
-                          className={`text-xs font-semibold truncate ${
-                            note.isTodo && note.todoCompleted
-                              ? 'line-through text-zinc-500'
-                              : isActive
-                              ? 'text-cyan-400'
-                              : 'text-zinc-200'
-                          }`}
-                        >
-                          {note.title || 'Untitled'}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition shrink-0">
-                        {note.trash ? (
-                          <>
-                            <button
-                              onClick={e => {
-                                e.stopPropagation();
-                                onRestoreNote(note.id);
-                              }}
-                              className="p-1 hover:text-emerald-400 text-zinc-400"
-                              title="Restore Note"
-                            >
-                              <RotateCcw size={12} />
-                            </button>
-                            <button
-                              onClick={e => {
-                                e.stopPropagation();
-                                onDeleteNote(note.id, true);
-                              }}
-                              className="p-1 hover:text-red-400 text-zinc-400"
-                              title="Delete Permanently"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              onClick={e => {
-                                e.stopPropagation();
-                                onTogglePin(note.id);
-                              }}
-                              className="p-1 hover:text-cyan-400 text-zinc-400"
-                              title="Pin Note"
-                            >
-                              <Pin size={12} className={note.pinned ? 'fill-cyan-400 text-cyan-400' : ''} />
-                            </button>
-                            <button
-                              onClick={e => {
-                                e.stopPropagation();
-                                onDeleteNote(note.id);
-                              }}
-                              className="p-1 hover:text-red-400 text-zinc-400"
-                              title="Move to Trash"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-zinc-400 line-clamp-2 mb-2">
-                      {stripMarkdownPreview(note.content) || 'No additional text'}
-                    </p>
-                    <div className="flex items-center justify-between text-[10px] text-zinc-500 gap-2">
-                      <span className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]">
-                        {note.notebook || 'All Notes'}
-                      </span>
-                      <span className="flex items-center gap-2 shrink-0 tabular-nums">
-                        <span>{note.content.trim() ? note.content.trim().split(/\s+/).length : 0}w</span>
-                        <span className="flex items-center gap-1">
-                          <Clock size={10} /> {new Date(note.updatedAt).toLocaleDateString()}
-                        </span>
-                      </span>
-                    </div>
+                    note={note}
+                    isActive={activeNote?.id === note.id}
+                    wordCount={getWordCountCached(note)}
+                    onOpen={openNoteTab}
+                    onToggleTodoCompleted={onToggleTodoCompleted}
+                    onRestoreNote={onRestoreNote}
+                    onDeleteNote={onDeleteNote}
+                    onTogglePin={onTogglePin}
+                  />
+                ))}
+                {visibleNotesLimit < filteredNotes.length && (
+                  <div className="p-3 text-center">
+                    <button
+                      onClick={() =>
+                        setVisibleNotesLimit(prev => Math.min(filteredNotes.length, prev + 150))
+                      }
+                      className="text-[11px] text-cyan-400 hover:text-cyan-300 px-3 py-1.5 rounded-lg bg-zinc-800/70 hover:bg-zinc-800 transition"
+                    >
+                      Show more ({filteredNotes.length - visibleNotesLimit} remaining)
+                    </button>
                   </div>
-                );
-              })
+                )}
+              </>
             )}
           </div>
           </div>
@@ -734,10 +872,16 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 )}
                 <input
                   type="text"
-                  value={activeNote.title}
+                  value={localTitle}
                   disabled={Boolean(activeNote.locked)}
                   spellCheck={editorPrefs.spellCheck !== false}
-                  onChange={e => onUpdateNote(activeNote.id, { title: e.target.value })}
+                  onChange={e => handleTitleChange(e.target.value)}
+                  onBlur={() => flushTitle(localTitle)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      flushTitle(localTitle);
+                    }
+                  }}
                   placeholder="Note Title..."
                   className={`bg-transparent font-bold text-base sm:text-lg text-white focus:outline-none flex-1 min-w-0 placeholder-zinc-600 ${
                     activeNote.isTodo && activeNote.todoCompleted ? 'line-through text-zinc-400' : ''
