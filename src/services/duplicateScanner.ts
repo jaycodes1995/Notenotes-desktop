@@ -59,9 +59,38 @@ export async function sha256Hex(text: string): Promise<string> {
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+export function cleanNoteContentForDuplicateCheck(content: string): { cleanedText: string; hasImageEmbed: boolean } {
+  let text = content || '';
+  if (text.startsWith('---')) {
+    const endIdx = text.indexOf('---', 3);
+    if (endIdx !== -1) {
+      text = text.slice(endIdx + 3);
+    }
+  }
+  const hasMarkdownImg = /!\[[^\]]*\]\([^)]+\)/.test(text);
+  const hasHtmlImg = /<img\s+[^>]*\/?>/i.test(text);
+  const hasImageEmbed = hasMarkdownImg || hasHtmlImg;
+
+  const strippedText = text
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+    .replace(/<img\s+[^>]*\/?>/gi, '')
+    .trim();
+
+  return { cleanedText: strippedText, hasImageEmbed };
+}
+
+export function shouldSkipNoteForDuplicateScan(note: Note): boolean {
+  if (note.trash || isIgnoredDuplicateFolder(note.notebook)) return true;
+  const { cleanedText, hasImageEmbed } = cleanNoteContentForDuplicateCheck(note.content);
+  if (hasImageEmbed && cleanedText.length < 20) {
+    return true;
+  }
+  return false;
+}
+
 export async function computeNoteContentHash(content: string): Promise<string> {
-  const trimmedBody = (content || '').trim();
-  return trimmedBody ? sha256Hex(trimmedBody) : '';
+  const { cleanedText } = cleanNoteContentForDuplicateCheck(content);
+  return cleanedText ? sha256Hex(cleanedText) : '';
 }
 
 async function resolveHashesFast(notes: Note[]): Promise<Record<string, string>> {
@@ -76,7 +105,6 @@ async function resolveHashesFast(notes: Note[]): Promise<Record<string, string>>
     }
   }
 
-  // Compute missing hashes in small chunks only if any note lacks cached contentHash
   for (let i = 0; i < missing.length; i += 40) {
     const chunk = missing.slice(i, i + 40);
     await Promise.all(
@@ -89,12 +117,12 @@ async function resolveHashesFast(notes: Note[]): Promise<Record<string, string>>
   return hashesById;
 }
 
-export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateScanResult> {
+export async function scanVaultForDuplicates(notes: Note[], matchByHashOnly = true): Promise<DuplicateScanResult> {
   const eligible: Note[] = [];
   let ignoredCount = 0;
 
   for (const n of notes) {
-    if (n.trash || isIgnoredDuplicateFolder(n.notebook)) {
+    if (shouldSkipNoteForDuplicateScan(n)) {
       ignoredCount++;
       continue;
     }
@@ -122,11 +150,13 @@ export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateSc
   const byHash = new Map<string, number[]>();
 
   eligible.forEach((note, idx) => {
-    const normTitle = normalizeDuplicateTitle(note.title);
-    if (normTitle) {
-      const list = byTitle.get(normTitle) || [];
-      list.push(idx);
-      byTitle.set(normTitle, list);
+    if (!matchByHashOnly) {
+      const normTitle = normalizeDuplicateTitle(note.title);
+      if (normTitle) {
+        const list = byTitle.get(normTitle) || [];
+        list.push(idx);
+        byTitle.set(normTitle, list);
+      }
     }
     const hash = hashesById[note.id];
     if (hash) {
@@ -139,9 +169,11 @@ export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateSc
   const titleMatchedRoots = new Set<number>();
   const hashMatchedRoots = new Set<number>();
 
-  for (const idxs of byTitle.values()) {
-    if (idxs.length > 1) {
-      for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+  if (!matchByHashOnly) {
+    for (const idxs of byTitle.values()) {
+      if (idxs.length > 1) {
+        for (let i = 1; i < idxs.length; i++) union(idxs[0], idxs[i]);
+      }
     }
   }
   for (const idxs of byHash.values()) {
@@ -150,8 +182,10 @@ export async function scanVaultForDuplicates(notes: Note[]): Promise<DuplicateSc
     }
   }
 
-  for (const idxs of byTitle.values()) {
-    if (idxs.length > 1) titleMatchedRoots.add(find(idxs[0]));
+  if (!matchByHashOnly) {
+    for (const idxs of byTitle.values()) {
+      if (idxs.length > 1) titleMatchedRoots.add(find(idxs[0]));
+    }
   }
   for (const idxs of byHash.values()) {
     if (idxs.length > 1) hashMatchedRoots.add(find(idxs[0]));
@@ -217,8 +251,8 @@ export interface AutoCleanDuplicatePlan {
  *   2. Identical normalized title AND normalized folder path
  * Keeps the newest copy (updatedAt desc, rev desc) in each group and marks older copies for removal.
  */
-export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCleanDuplicatePlan> {
-  const eligible = notes.filter(n => !n.trash && !isIgnoredDuplicateFolder(n.notebook));
+export async function findAutoCleanDuplicatePlan(notes: Note[], matchByHashOnly = true): Promise<AutoCleanDuplicatePlan> {
+  const eligible = notes.filter(n => !shouldSkipNoteForDuplicateScan(n));
   const hashesById = await resolveHashesFast(eligible);
 
   const parent = eligible.map((_, idx) => idx);
@@ -258,12 +292,14 @@ export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCle
       byHash.set(hash, list);
     }
 
-    const normTitle = normalizeDuplicateTitle(note.title);
-    if (normTitle) {
-      const tfKey = `${normTitle}:::${normalizeNotebookPathKey(note.notebook)}`;
-      const list = byTitleAndFolder.get(tfKey) || [];
-      list.push(idx);
-      byTitleAndFolder.set(tfKey, list);
+    if (!matchByHashOnly) {
+      const normTitle = normalizeDuplicateTitle(note.title);
+      if (normTitle) {
+        const tfKey = `${normTitle}:::${normalizeNotebookPathKey(note.notebook)}`;
+        const list = byTitleAndFolder.get(tfKey) || [];
+        list.push(idx);
+        byTitleAndFolder.set(tfKey, list);
+      }
     }
   });
 
@@ -274,10 +310,12 @@ export async function findAutoCleanDuplicatePlan(notes: Note[]): Promise<AutoCle
       }
     }
   }
-  for (const idxs of byTitleAndFolder.values()) {
-    if (idxs.length > 1) {
-      for (let i = 1; i < idxs.length; i++) {
-        for (let j = 0; j < i; j++) union(idxs[j], idxs[i]);
+  if (!matchByHashOnly) {
+    for (const idxs of byTitleAndFolder.values()) {
+      if (idxs.length > 1) {
+        for (let i = 1; i < idxs.length; i++) {
+          for (let j = 0; j < i; j++) union(idxs[j], idxs[i]);
+        }
       }
     }
   }

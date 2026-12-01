@@ -339,6 +339,10 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     const exts = [
       markdown(),
       liveMarkdownExtension,
+      EditorView.contentAttributes.of({
+        spellcheck: editorPrefs.spellCheck !== false ? 'true' : 'false',
+        autocorrect: 'on',
+      }),
       Prec.highest(
         EditorView.domEventHandlers({
           keydown(e, view) {

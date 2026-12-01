@@ -11,6 +11,7 @@ import {
   FileDiff,
 } from 'lucide-react';
 import { Note } from '../types/note';
+import { ToggleSwitch } from './ToggleSwitch';
 import {
   buildMergedNoteUpdates,
   DuplicateGroup,
@@ -45,16 +46,17 @@ export const DuplicateScannerPanel: React.FC<DuplicateScannerPanelProps> = ({
   const [busyGroupId, setBusyGroupId] = useState<string | null>(null);
   const [selectedRightByGroup, setSelectedRightByGroup] = useState<Record<string, string>>({});
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [matchByHashOnly, setMatchByHashOnly] = useState<boolean>(true);
 
   const runScan = useCallback(async () => {
     setIsScanning(true);
     try {
-      const res = await scanVaultForDuplicates(notes);
+      const res = await scanVaultForDuplicates(notes, matchByHashOnly);
       setScanResult(res);
     } finally {
       setIsScanning(false);
     }
-  }, [notes]);
+  }, [notes, matchByHashOnly]);
 
   useEffect(() => {
     void runScan();
@@ -132,10 +134,17 @@ export const DuplicateScannerPanel: React.FC<DuplicateScannerPanelProps> = ({
             <span>Duplicate Note Scanner (Title & SHA-256 Content Hash)</span>
           </div>
           <p className="text-[11px] text-zinc-400">
-            Groups active notes sharing the same normalized title or identical SHA-256 trimmed Markdown body.
-            Ignores <span className="font-mono text-zinc-300">.obsidian</span> and{' '}
-            <span className="font-mono text-zinc-300">.trash</span> folders.
+            Groups active notes sharing identical SHA-256 trimmed Markdown body.
+            Ignores <span className="font-mono text-zinc-300">.obsidian</span>, <span className="font-mono text-zinc-300">.trash</span>, and screenshot-only notes.
           </p>
+          <div className="flex items-center gap-2 pt-1.5">
+            <ToggleSwitch
+              checked={matchByHashOnly}
+              onChange={setMatchByHashOnly}
+              ariaLabel="Match by Exact Content Hash Only"
+            />
+            <span className="text-[11px] text-zinc-300 font-medium">Match by Exact Content Hash Only (Recommended)</span>
+          </div>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

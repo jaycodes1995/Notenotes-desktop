@@ -685,7 +685,7 @@ function getFileRelativePath(file: File): string {
 }
 
 async function expandEntries(
-  files: FileList | File[],
+  files: FileList | File[] | RawImportEntry[] | any[],
   onProgress?: (p: SyncProgress) => void
 ): Promise<{ entries: RawImportEntry[]; explicitDirs: string[]; hasZipArchive: boolean }> {
   const expanded: RawImportEntry[] = [];
@@ -694,7 +694,11 @@ async function expandEntries(
   let hasZipArchive = false;
 
   for (let fileIdx = 0; fileIdx < arr.length; fileIdx++) {
-    const file = arr[fileIdx];
+    const file = arr[fileIdx] as any;
+    if (typeof file.readText === 'function') {
+      expanded.push(file as RawImportEntry);
+      continue;
+    }
     const lower = file.name.toLowerCase();
     const relPath = getFileRelativePath(file);
 
@@ -800,7 +804,7 @@ interface LocalImageEntry extends LocalImageCandidate {
 }
 
 export async function importNotesFromOtherApps(
-  files: FileList | File[],
+  files: FileList | File[] | RawImportEntry[] | any[],
   sourceApp: ImportSourceApp = 'auto',
   rootNotebook?: string,
   onProgress?: (p: SyncProgress) => void,

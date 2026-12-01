@@ -736,6 +736,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                   type="text"
                   value={activeNote.title}
                   disabled={Boolean(activeNote.locked)}
+                  spellCheck={editorPrefs.spellCheck !== false}
                   onChange={e => onUpdateNote(activeNote.id, { title: e.target.value })}
                   placeholder="Note Title..."
                   className={`bg-transparent font-bold text-base sm:text-lg text-white focus:outline-none flex-1 min-w-0 placeholder-zinc-600 ${

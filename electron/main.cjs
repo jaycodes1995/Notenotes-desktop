@@ -1,7 +1,8 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const path = require('node:path');
+const fs = require('node:fs/promises');
 
 const GOOGLE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
@@ -31,7 +32,38 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      spellcheck: true,
     },
+  });
+
+  mainWindow.webContents.on('context-menu', (_event, params) => {
+    const { editFlags, dictionarySuggestions, misspelledWord } = params;
+    const { Menu, MenuItem } = require('electron');
+    const menu = new Menu();
+
+    if (misspelledWord && dictionarySuggestions && dictionarySuggestions.length > 0) {
+      for (const suggestion of dictionarySuggestions) {
+        menu.append(new MenuItem({
+          label: suggestion,
+          click: () => mainWindow.webContents.replaceMisspelling(suggestion)
+        }));
+      }
+      menu.append(new MenuItem({ type: 'separator' }));
+      menu.append(new MenuItem({
+        label: `Add "${misspelledWord}" to Dictionary`,
+        click: () => mainWindow.webContents.session.addWordToSpellCheckerDictionary(misspelledWord)
+      }));
+      menu.append(new MenuItem({ type: 'separator' }));
+    }
+
+    if (editFlags.canCut) menu.append(new MenuItem({ role: 'cut' }));
+    if (editFlags.canCopy) menu.append(new MenuItem({ role: 'copy' }));
+    if (editFlags.canPaste) menu.append(new MenuItem({ role: 'paste' }));
+    if (editFlags.canSelectAll) menu.append(new MenuItem({ role: 'selectAll' }));
+
+    if (menu.items.length > 0) {
+      menu.popup();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -630,6 +662,47 @@ ipcMain.handle('shell:open-external', async (_event, url) => {
     throw new Error('Blocked unsafe external URL.');
   }
   await shell.openExternal(url);
+});
+
+ipcMain.handle('dialog:import-local-folder', async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory'],
+  });
+  if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+    return null;
+  }
+  const rootDir = result.filePaths[0];
+  const entries = [];
+
+  async function walk(dir, relPrefix = '') {
+    const list = await fs.readdir(dir, { withFileTypes: true });
+    for (const item of list) {
+      const fullPath = path.join(dir, item.name);
+      const relPath = relPrefix ? path.posix.join(relPrefix, item.name) : item.name;
+      if (item.isDirectory()) {
+        if (item.name.startsWith('.')) continue;
+        await walk(fullPath, relPath);
+      } else if (item.isFile()) {
+        if (item.name.startsWith('.')) continue;
+        const ext = path.extname(item.name).toLowerCase();
+        if (['.md', '.markdown', '.txt', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'].includes(ext)) {
+          const isText = ['.md', '.markdown', '.txt'].includes(ext);
+          if (isText) {
+            const content = await fs.readFile(fullPath, 'utf8');
+            entries.push({ relativePath: relPath, name: item.name, type: 'text', content });
+          } else {
+            const buf = await fs.readFile(fullPath);
+            const base64 = buf.toString('base64');
+            const mimeType = ext === '.png' ? 'image/png' : ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.gif' ? 'image/gif' : ext === '.webp' ? 'image/webp' : ext === '.svg' ? 'image/svg+xml' : 'image/png';
+            entries.push({ relativePath: relPath, name: item.name, type: 'image', mimeType, base64 });
+          }
+        }
+      }
+    }
+  }
+
+  await walk(rootDir);
+  return { rootName: path.basename(rootDir), entries };
 });
 
 ipcMain.handle('app:get-version', () => app.getVersion());

@@ -23,7 +23,7 @@ interface ImportAppsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onImportFiles: (
-    files: FileList | File[],
+    files: FileList | File[] | any[],
     sourceApp: ImportSourceApp,
     rootNotebook?: string,
     options?: ImportAppsOptions
@@ -313,20 +313,79 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
                 />
               </label>
 
-              <label className={`bg-zinc-800 hover:bg-zinc-700 text-zinc-100 px-4 py-2 rounded-lg font-medium flex items-center gap-2 cursor-pointer transition ${isSyncing ? 'opacity-50 pointer-events-none' : ''}`}>
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={async () => {
+                  setError(null);
+                  setResult(null);
+                  setHasRunInSession(true);
+                  try {
+                    const electronAPI = (window as Window & { electronAPI?: { importLocalFolder?: () => Promise<{ rootName: string; entries: any[] } | null> } }).electronAPI;
+                    if (electronAPI?.importLocalFolder) {
+                      const res = await electronAPI.importLocalFolder();
+                      if (!res) return;
+                      const rawEntries = res.entries.map((entry: any) => ({
+                        path: entry.relativePath,
+                        name: entry.name,
+                        readText: async () => entry.content || '',
+                        readBuffer: async () => {
+                          if (entry.base64) {
+                            const binString = atob(entry.base64);
+                            const bytes = new Uint8Array(binString.length);
+                            for (let i = 0; i < binString.length; i++) {
+                              bytes[i] = binString.charCodeAt(i);
+                            }
+                            return bytes.buffer;
+                          }
+                          return new ArrayBuffer(0);
+                        },
+                      }));
+                      const importRes = await onImportFiles(rawEntries, selectedApp, rootNotebook.trim() || res.rootName, { includeTxt });
+                      setResult(importRes);
+                      return;
+                    }
+
+                    if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
+                      const dirHandle = await (window as any).showDirectoryPicker();
+                      const files: File[] = [];
+                      async function readDirHandle(handle: any, pathPrefix = '') {
+                        for await (const entry of handle.values()) {
+                          if (entry.name.startsWith('.')) continue;
+                          const subPath = pathPrefix ? `${pathPrefix}/${entry.name}` : entry.name;
+                          if (entry.kind === 'file') {
+                            const file = await entry.getFile();
+                            Object.defineProperty(file, 'webkitRelativePath', { value: subPath, writable: true });
+                            files.push(file);
+                          } else if (entry.kind === 'directory') {
+                            await readDirHandle(entry, subPath);
+                          }
+                        }
+                      }
+                      await readDirHandle(dirHandle);
+                      if (files.length > 0) {
+                        const importRes = await onImportFiles(files, selectedApp, rootNotebook.trim() || dirHandle.name, { includeTxt });
+                        setResult(importRes);
+                      }
+                      return;
+                    }
+
+                    const input = document.createElement('input');
+                    input.type = 'file';
+                    input.multiple = true;
+                    (input as any).webkitdirectory = true;
+                    input.onchange = (e: any) => {
+                      if (e.target.files?.length) void handleFiles(e.target.files);
+                    };
+                    input.click();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'Failed to import local folder.');
+                  }
+                }}
+                className={`bg-zinc-800 hover:bg-zinc-700 text-zinc-100 px-4 py-2 rounded-lg font-medium flex items-center gap-2 cursor-pointer transition ${isSyncing ? 'opacity-50 pointer-events-none' : ''}`}
+              >
                 <FolderOpen size={15} className="text-cyan-400" /> Choose Vault / Folder
-                <input
-                  type="file"
-                  multiple
-                  disabled={isSyncing}
-                  {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
-                  onChange={e => {
-                    if (e.target.files?.length) void handleFiles(e.target.files);
-                    e.target.value = '';
-                  }}
-                  className="hidden"
-                />
-              </label>
+              </button>
             </div>
           </div>
 
