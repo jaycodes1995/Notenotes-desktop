@@ -1,5 +1,5 @@
 import React, { useEffect, useCallback, useState } from 'react';
-import { AlertTriangle, CheckCircle2, CloudDownload, Download, Info, Lock, PauseCircle, Unlock, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CloudDownload, Download, Info, Lock, PauseCircle, RefreshCw, Unlock, X } from 'lucide-react';
 import { useNotesVault } from './hooks/useNotesVault';
 import { Sidebar } from './components/Sidebar';
 import { EditorArea } from './components/EditorArea';
@@ -281,6 +281,8 @@ export default function App() {
         onCreateDatedSnapshot={vault.createDatedDriveSnapshot}
         syncPaused={vault.syncPaused}
         onToggleSyncPaused={vault.toggleSyncPaused}
+        driveSessionExpired={vault.driveSessionExpired}
+        onReconnectGoogleDrive={vault.reconnectGoogleDrive}
       />
       <ProfileSwitcherModal
         isOpen={vault.isProfileModalOpen}
@@ -355,6 +357,48 @@ export default function App() {
               <Download size={12} />
               Download Update
             </a>
+          </div>
+        </div>
+      )}
+
+      {vault.driveSessionExpired && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-4 right-4 z-[65] max-w-md bg-zinc-900/95 border border-amber-500/50 text-amber-100 p-3.5 rounded-xl shadow-2xl space-y-2.5 text-xs backdrop-blur-sm"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+              <div className="leading-snug">
+                Google Drive session expired after 1 hour &mdash; click Reconnect Google Drive to resume sync
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={vault.dismissDriveSessionExpired}
+              className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+              aria-label="Dismiss Drive reconnect prompt"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={vault.dismissDriveSessionExpired}
+              className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 transition"
+            >
+              Later
+            </button>
+            <button
+              type="button"
+              onClick={() => void vault.reconnectGoogleDrive()}
+              className="bg-amber-600 hover:bg-amber-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              <RefreshCw size={12} />
+              Reconnect Google Drive
+            </button>
           </div>
         </div>
       )}

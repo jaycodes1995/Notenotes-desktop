@@ -1,6 +1,11 @@
 import { DriveFolder, ImportSkippedItem, Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
-import { getGoogleDriveAccessToken } from '../../auth/firebaseAuth';
+import {
+  GDRIVE_EXPIRED_MESSAGE,
+  getGoogleDriveAccessToken,
+  isGoogleDriveTokenExpired,
+  markGoogleDriveTokenExpired,
+} from '../../auth/firebaseAuth';
 import { parseMarkdownToNote } from '../markdownParser';
 import {
   buildNoteImageUri,
@@ -64,8 +69,32 @@ const FOLDER_QUERY_BATCH_SIZE = 15;
 const DOWNLOAD_BATCH_SIZE = 5;
 const MAX_SKIPPED_DETAILS = 150;
 
+export class DriveAuthExpiredError extends Error {
+  readonly status = 401;
+  readonly isDriveAuthExpired = true;
+
+  constructor(message = GDRIVE_EXPIRED_MESSAGE) {
+    super(message);
+    this.name = 'DriveAuthExpiredError';
+  }
+}
+
+export function isDriveAuthExpiredError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof DriveAuthExpiredError) return true;
+  if ((err as { isDriveAuthExpired?: boolean; status?: number }).isDriveAuthExpired) return true;
+  if ((err as { status?: number }).status === 401) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /session expired after 1 hour|token is invalid or expired \(401\)|Google Drive API error \(401\)|unauthorized/i.test(
+    msg
+  );
+}
+
 function resolveDriveToken(config?: SyncConfig): string | null {
-  return config?.gdriveAccessToken?.trim() || getGoogleDriveAccessToken();
+  const activeToken = getGoogleDriveAccessToken('backup');
+  if (activeToken) return activeToken;
+  if (isGoogleDriveTokenExpired()) return null;
+  return config?.gdriveAccessToken?.trim() || null;
 }
 
 function isHiddenDotName(name: string): boolean {
@@ -107,6 +136,11 @@ async function fetchDriveWithRetry(
     ...customInit,
     headers,
   });
+
+  if (res.status === 401) {
+    markGoogleDriveTokenExpired();
+    return res;
+  }
 
   if ((res.status === 429 || res.status === 403 || res.status === 503) && attempt < 4) {
     // Do not sleep/retry on permanent OAuth scope insufficiency errors
@@ -414,6 +448,11 @@ async function fetchDriveFilesPaginated(token: string, q: string): Promise<Drive
       token
     );
 
+    if (res.status === 401) {
+      markGoogleDriveTokenExpired();
+      throw new DriveAuthExpiredError();
+    }
+
     if (!res.ok) {
       const errorText = await res.text();
       throw new Error(`Google Drive API error (${res.status}): ${errorText}`);
@@ -583,7 +622,8 @@ export async function ensureNoteNotesDriveFolder(
   );
 
   if (searchRes.status === 401) {
-    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
   }
 
   if (searchRes.ok) {
@@ -608,7 +648,8 @@ export async function ensureNoteNotesDriveFolder(
   );
 
   if (createRes.status === 401) {
-    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
   }
 
   if (!createRes.ok) {
@@ -644,7 +685,8 @@ async function ensureDriveChildFolder(
     token
   );
   if (searchRes.status === 401) {
-    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
   }
   if (searchRes.ok) {
     const data = await searchRes.json();
@@ -670,7 +712,8 @@ async function ensureDriveChildFolder(
   );
 
   if (createRes.status === 401) {
-    throw new Error('Google Drive authorization token is invalid or expired (401). Please sign in again in Sync Settings.');
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
   }
   if (!createRes.ok) {
     const errText = await createRes.text().catch(() => '');
@@ -1423,6 +1466,10 @@ export async function backupNotesToGoogleDrive(
         `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
         token
       );
+      if (searchRes.status === 401) {
+        markGoogleDriveTokenExpired();
+        throw new DriveAuthExpiredError();
+      }
       if (searchRes.ok) {
         const searchData = await searchRes.json();
         if (searchData.files && searchData.files.length > 0) {
@@ -1445,9 +1492,13 @@ export async function backupNotesToGoogleDrive(
       );
       if (!createRes.ok) {
         const errText = await createRes.text();
-        if (createRes.status === 401 || createRes.status === 403) {
+        if (createRes.status === 401) {
+          markGoogleDriveTokenExpired();
+          throw new DriveAuthExpiredError();
+        }
+        if (createRes.status === 403) {
           throw new Error(
-            'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+            'Google Drive write permission denied. Click Refresh Session or sign in with Google again to authorize Drive backup access.'
           );
         }
         throw new Error(`Failed to create Drive subfolder "${cleanName}" (${createRes.status}): ${errText}`);
@@ -1505,9 +1556,13 @@ export async function backupNotesToGoogleDrive(
 
       if (patchRes.status !== 404) {
         const errText = await patchRes.text();
-        if (patchRes.status === 403 || patchRes.status === 401) {
+        if (patchRes.status === 401) {
+          markGoogleDriveTokenExpired();
+          throw new DriveAuthExpiredError();
+        }
+        if (patchRes.status === 403) {
           throw new Error(
-            'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+            'Google Drive write permission denied. Click Refresh Session or sign in with Google again to authorize Drive backup access.'
           );
         }
         throw new Error(`Drive backup update failed for "${note.title}" (${patchRes.status}): ${errText}`);
@@ -1529,9 +1584,13 @@ export async function backupNotesToGoogleDrive(
 
     if (!postRes.ok) {
       const errText = await postRes.text();
-      if (postRes.status === 403 || postRes.status === 401) {
+      if (postRes.status === 401) {
+        markGoogleDriveTokenExpired();
+        throw new DriveAuthExpiredError();
+      }
+      if (postRes.status === 403) {
         throw new Error(
-          'Google Drive write permission denied. Sign out and sign in with Google again to authorize Drive backup access.'
+          'Google Drive write permission denied. Click Refresh Session or sign in with Google again to authorize Drive backup access.'
         );
       }
       throw new Error(`Drive backup upload failed for "${note.title}" (${postRes.status}): ${errText}`);
@@ -1951,6 +2010,10 @@ export const googleDriveAdapter: SyncTargetAdapter = {
       const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
         headers: { Authorization: `Bearer ${token}` },
       });
+      if (res.status === 401) {
+        markGoogleDriveTokenExpired();
+        return false;
+      }
       return res.ok;
     } catch {
       return false;
@@ -2031,6 +2094,10 @@ export const googleDriveAdapter: SyncTargetAdapter = {
             `https://www.googleapis.com/drive/v3/files?${params.toString()}`,
             token
           );
+          if (res.status === 401) {
+            markGoogleDriveTokenExpired();
+            throw new DriveAuthExpiredError();
+          }
           if (!res.ok) break;
           const data = await res.json();
           if (Array.isArray(data.files)) {
@@ -2100,7 +2167,10 @@ export const googleDriveAdapter: SyncTargetAdapter = {
         files.push(...downloaded);
       }
       return files;
-    } catch {
+    } catch (err) {
+      if (isDriveAuthExpiredError(err)) {
+        throw err;
+      }
       return [];
     }
   },
@@ -2108,6 +2178,9 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
     const token = resolveDriveToken(config);
     if (!token) {
+      if (isGoogleDriveTokenExpired()) {
+        throw new DriveAuthExpiredError();
+      }
       throw new Error('Missing Google Drive access token. Sign in with Google first.');
     }
 
@@ -2157,6 +2230,10 @@ export const googleDriveAdapter: SyncTargetAdapter = {
         }
       );
       if (!patchRes.ok) {
+        if (patchRes.status === 401) {
+          markGoogleDriveTokenExpired();
+          throw new DriveAuthExpiredError();
+        }
         const errText = await patchRes.text();
         throw new Error(`Google Drive update failed (${patchRes.status}): ${errText}`);
       }
@@ -2181,6 +2258,10 @@ export const googleDriveAdapter: SyncTargetAdapter = {
     );
 
     if (!uploadRes.ok) {
+      if (uploadRes.status === 401) {
+        markGoogleDriveTokenExpired();
+        throw new DriveAuthExpiredError();
+      }
       const errText = await uploadRes.text();
       throw new Error(`Google Drive upload failed: ${errText}`);
     }
@@ -2188,7 +2269,12 @@ export const googleDriveAdapter: SyncTargetAdapter = {
 
   async deleteFile(config: SyncConfig, path: string): Promise<void> {
     const token = resolveDriveToken(config);
-    if (!token) return;
+    if (!token) {
+      if (isGoogleDriveTokenExpired()) {
+        throw new DriveAuthExpiredError();
+      }
+      return;
+    }
     const profileFolderId = await resolveProfileFolderIdForConfig(token, config);
     const cleanRelPath = path.replace(/\\/g, '/').replace(/^\/+/, '');
     const parts = cleanRelPath.split('/').filter(Boolean);

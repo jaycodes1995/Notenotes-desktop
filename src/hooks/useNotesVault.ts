@@ -50,6 +50,7 @@ import {
   DriveBackupUpdate,
   DriveBrowseFile,
   RemoteDriveBackupEntry,
+  isDriveAuthExpiredError,
 } from '../services/sync/adapters/googleDriveAdapter';
 import { oneDriveAdapter, scanOneDriveFolderForImport } from '../services/sync/adapters/oneDriveAdapter';
 import { dropboxAdapter, scanDropboxFolderForImport } from '../services/sync/adapters/dropboxAdapter';
@@ -92,10 +93,16 @@ import {
   setBackgroundSyncPaused,
 } from '../services/sync/syncGuardrails';
 import {
+  GDRIVE_EXPIRED_MESSAGE,
   fetchGoogleDriveToken,
   getGoogleDriveAccessToken,
   getCurrentUser,
+  isGoogleDriveTokenExpired,
+  markGoogleDriveTokenExpired,
+  reconnectGoogleDriveSession,
   scheduleLazyFirestoreInit,
+  subscribeToAuthState,
+  subscribeToDriveAuthChanges,
 } from '../services/auth/firebaseAuth';
 import {
   clearPersistedOAuthToken,
@@ -261,6 +268,9 @@ export function useNotesVault() {
   const isBackingUpDriveRef = useRef<boolean>(isBackingUpDrive);
   isBackingUpDriveRef.current = isBackingUpDrive;
   const [driveBackupError, setDriveBackupError] = useState<string | null>(null);
+  const [driveSessionExpired, setDriveSessionExpired] = useState<boolean>(() =>
+    isGoogleDriveTokenExpired(activeProfileId)
+  );
   const [lastDriveBackupAt, setLastDriveBackupAt] = useState<number | null>(null);
   const [syncPaused, setSyncPausedState] = useState<boolean>(() => isBackgroundSyncPaused(getActiveProfileId()));
   const syncPausedRef = useRef<boolean>(syncPaused);
@@ -468,13 +478,12 @@ export function useNotesVault() {
     syncPausedRef.current = nextPaused;
     setSyncPausedState(nextPaused);
 
-    // Load config and hydrate persisted direct OAuth tokens/clientIds scoped to this profile
+    // Load config and hydrate persisted OAuth tokens scoped to this profile
     const cfg = await database.get('config', 'syncConfig');
     const baseCfg: SyncConfig =
       cfg && !Array.isArray(cfg) && 'target' in cfg
         ? cfg
         : { ...DEFAULT_SYNC_CONFIG, profileSlug: targetProfile.slug };
-    const gdriveRec = getPersistedOAuthRecord('gdrive', targetProfile.id);
     const oneDriveRec = getPersistedOAuthRecord('onedrive', targetProfile.id);
     const dropboxRec = getPersistedOAuthRecord('dropbox', targetProfile.id);
     const hydratedCfg: SyncConfig = {
@@ -482,8 +491,7 @@ export function useNotesVault() {
       ...baseCfg,
       rootBackupFolder: baseCfg.rootBackupFolder || DEFAULT_DRIVE_BACKUP_FOLDER,
       profileSlug: targetProfile.slug,
-      gdriveAccessToken: baseCfg.gdriveAccessToken || gdriveRec?.accessToken,
-      gdriveClientId: baseCfg.gdriveClientId || gdriveRec?.clientId,
+      gdriveAccessToken: getGoogleDriveAccessToken('backup', targetProfile.id) || undefined,
       oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
       oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
       dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
@@ -491,6 +499,7 @@ export function useNotesVault() {
     };
     syncConfigRef.current = hydratedCfg;
     setSyncConfig(hydratedCfg);
+    setDriveSessionExpired(isGoogleDriveTokenExpired(targetProfile.id));
 
     // Load custom notebooks (migrate/strip legacy 'Inbox' entry)
     const savedNbs = await database.get('config', 'customNotebooks');
@@ -1214,17 +1223,20 @@ export function useNotesVault() {
 
       let token =
         opts?.tokenOverride?.trim() ||
-        cfg.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive', profileId) ||
-        getGoogleDriveAccessToken('backup');
+        getGoogleDriveAccessToken('backup', profileId);
 
       if (!token) {
         if (opts?.silent) {
+          if (isGoogleDriveTokenExpired(profileId)) {
+            setDriveSessionExpired(true);
+            setDriveBackupError(GDRIVE_EXPIRED_MESSAGE);
+          }
           // Background debounced auto-backup must never pop up OAuth UI spontaneously
           return { backedUpCount: 0, failedCount: 0 };
         }
         const currentUser = getCurrentUser();
-        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+        token = await fetchGoogleDriveToken(!currentUser, 'backup', profileId);
+        setDriveSessionExpired(false);
       }
 
       const dirtyNotes = notesRef.current.filter(
@@ -1329,13 +1341,22 @@ export function useNotesVault() {
 
         return { backedUpCount: res.backedUpNotes.length, failedCount: res.failedCount };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Google Drive backup failed.';
+        const expired = isDriveAuthExpiredError(err);
+        if (expired) {
+          markGoogleDriveTokenExpired(profileId);
+          setDriveSessionExpired(true);
+        }
+        const msg = expired
+          ? GDRIVE_EXPIRED_MESSAGE
+          : err instanceof Error
+          ? err.message
+          : 'Google Drive backup failed.';
         setDriveBackupError(msg);
 
         // Circuit breaker: exponential backoff (30s, 60s, 120s, 240s, 480s, 900s max)
         driveBackupFailureCountRef.current += 1;
         const failures = driveBackupFailureCountRef.current;
-        const isAuthError = /401|unauthorized|permission denied|expired/i.test(msg);
+        const isAuthError = expired || /401|unauthorized|permission denied|expired/i.test(msg);
         const backoffSec = isAuthError ? 1800 : Math.min(900, 30 * Math.pow(2, Math.min(failures - 1, 5)));
         driveBackupBackoffUntilRef.current = Date.now() + backoffSec * 1000;
 
@@ -1384,13 +1405,12 @@ export function useNotesVault() {
 
       let token =
         tokenOverride?.trim() ||
-        cfg.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive', profileId) ||
-        getGoogleDriveAccessToken('backup');
+        getGoogleDriveAccessToken('backup', profileId);
 
       if (!token) {
         const currentUser = getCurrentUser();
-        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+        token = await fetchGoogleDriveToken(!currentUser, 'backup', profileId);
+        setDriveSessionExpired(false);
       }
 
       setIsBackingUpDrive(true);
@@ -2320,16 +2340,7 @@ export function useNotesVault() {
     syncConfigRef.current = normalizedConfig;
     setSyncConfig(normalizedConfig);
 
-    // Keep direct OAuth localStorage mirror synchronized per-profile so tokens survive .exe restarts
-    if (normalizedConfig.gdriveAccessToken?.trim()) {
-      savePersistedOAuthToken('gdrive', normalizedConfig.gdriveAccessToken, {
-        clientId: normalizedConfig.gdriveClientId,
-        profileId,
-      });
-    } else if ('gdriveAccessToken' in normalizedConfig && normalizedConfig.gdriveAccessToken === '') {
-      clearPersistedOAuthToken('gdrive', profileId);
-    }
-
+    // Keep direct OAuth localStorage mirror synchronized for OneDrive / Dropbox per-profile
     if (normalizedConfig.oneDriveAccessToken?.trim()) {
       savePersistedOAuthToken('onedrive', normalizedConfig.oneDriveAccessToken, {
         clientId: normalizedConfig.oneDriveClientId,
@@ -2351,6 +2362,9 @@ export function useNotesVault() {
     driveBackupFailureCountRef.current = 0;
     driveBackupBackoffUntilRef.current = 0;
     setDriveBackupError(null);
+    if (getGoogleDriveAccessToken('backup', profileId)) {
+      setDriveSessionExpired(false);
+    }
 
     const activeDb = dbRef.current || db;
     if (activeDb) {
@@ -2417,10 +2431,10 @@ export function useNotesVault() {
       const currentUser = getCurrentUser();
       let token =
         effectiveConfig.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive', profileId) ||
-        getGoogleDriveAccessToken('backup');
+        getGoogleDriveAccessToken('backup', profileId);
       if (!token) {
-        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+        token = await fetchGoogleDriveToken(!currentUser, 'backup', profileId);
+        setDriveSessionExpired(false);
       }
 
       const activeDb = dbRef.current || db;
@@ -2915,8 +2929,7 @@ export function useNotesVault() {
       ...cfg,
       rootBackupFolder: resolveBackupRootFolderName(cfg),
       profileSlug: activeProfileRef.current.slug,
-      gdriveAccessToken:
-        cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', profileId) || undefined,
+      gdriveAccessToken: getGoogleDriveAccessToken('backup', profileId) || undefined,
     };
     setIsSyncing(true);
     setIsBackingUpDrive(true);
@@ -2968,8 +2981,7 @@ export function useNotesVault() {
       rootBackupFolder: resolveBackupRootFolderName(cfg),
       profileSlug,
       syncMode,
-      gdriveAccessToken:
-        cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', profileId) || undefined,
+      gdriveAccessToken: getGoogleDriveAccessToken('backup', profileId) || undefined,
       oneDriveAccessToken:
         cfg.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', profileId) || undefined,
       dropboxAccessToken:
@@ -3052,8 +3064,9 @@ export function useNotesVault() {
           adapter = googleDriveAdapter;
           const token =
             effectiveConfig.gdriveAccessToken?.trim() ||
-            getGoogleDriveAccessToken('backup') ||
-            (await fetchGoogleDriveToken(false, 'backup'));
+            getGoogleDriveAccessToken('backup', profileId) ||
+            (await fetchGoogleDriveToken(false, 'backup', profileId));
+          setDriveSessionExpired(false);
           runConfig = { ...effectiveConfig, gdriveAccessToken: token };
         } else if (target === 'onedrive') {
           if (!effectiveConfig.oneDriveAccessToken?.trim()) {
@@ -3198,11 +3211,21 @@ export function useNotesVault() {
       showToast(summary);
     } catch (err) {
       console.error('Sync failed:', err);
-      const msg = err instanceof Error ? err.message : 'Sync failed.';
+      const expired = isDriveAuthExpiredError(err);
+      if (expired) {
+        markGoogleDriveTokenExpired(profileId);
+        setDriveSessionExpired(true);
+        setDriveBackupError(GDRIVE_EXPIRED_MESSAGE);
+      }
+      const msg = expired
+        ? GDRIVE_EXPIRED_MESSAGE
+        : err instanceof Error
+        ? err.message
+        : 'Sync failed.';
       setSyncProgress({
         active: false,
         phase: 'error',
-        stage: 'Sync failed',
+        stage: expired ? 'Drive session expired' : 'Sync failed',
         current: 0,
         total,
         percentage: 0,
@@ -3321,12 +3344,12 @@ export function useNotesVault() {
 
         if (provider === 'gdrive') {
           const currentUser = getCurrentUser();
-          let token =
+          const profileId = activeProfileIdRef.current;
+          const token =
             tokenOverride?.trim() ||
-            syncConfig.gdriveAccessToken?.trim() ||
-            getPersistedOAuthToken('gdrive', activeProfileIdRef.current) ||
-            getGoogleDriveAccessToken('full') ||
-            (await fetchGoogleDriveToken(!currentUser, 'full'));
+            getGoogleDriveAccessToken('full', profileId) ||
+            (await fetchGoogleDriveToken(!currentUser, 'full', profileId));
+          setDriveSessionExpired(false);
 
           const isRoot = !folderRef || folderRef === 'root';
           targetLabel = isRoot
@@ -3502,12 +3525,12 @@ export function useNotesVault() {
 
       try {
         const currentUser = getCurrentUser();
+        const profileId = activeProfileIdRef.current;
         const token =
           tokenOverride?.trim() ||
-          syncConfig.gdriveAccessToken?.trim() ||
-          getPersistedOAuthToken('gdrive') ||
-          getGoogleDriveAccessToken('full') ||
-          (await fetchGoogleDriveToken(!currentUser, 'full'));
+          getGoogleDriveAccessToken('full', profileId) ||
+          (await fetchGoogleDriveToken(!currentUser, 'full', profileId));
+        setDriveSessionExpired(false);
 
         const result = await importSpecificDriveFiles(token, files, notebookName, (p) => setSyncProgress(p));
         if (result.folders.length > 0) {
@@ -3777,6 +3800,15 @@ export function useNotesVault() {
         state: 'paused',
         pendingCount,
         label: pendingCount > 0 ? `Sync Paused (${pendingCount} local)` : 'Sync Paused',
+        lastRunAt: lastDriveBackupAt ?? undefined,
+      };
+    }
+
+    if (driveSessionExpired) {
+      return {
+        state: 'error',
+        pendingCount,
+        label: 'Drive session expired — reconnect',
         lastRunAt: lastDriveBackupAt ?? undefined,
       };
     }
@@ -4114,6 +4146,80 @@ export function useNotesVault() {
     []
   );
 
+  const reconnectGoogleDrive = useCallback(async () => {
+    const profileId = activeProfileIdRef.current;
+    const profileSlug = activeProfileRef.current.slug;
+    const cfg = syncConfigRef.current;
+    const rootBackupFolder = resolveBackupRootFolderName(cfg);
+    const profileRemotePath = resolveProfileRemoteBasePath(cfg, profileSlug);
+
+    const session = await reconnectGoogleDriveSession(profileId, 'backup');
+    setDriveSessionExpired(false);
+    setDriveBackupError(null);
+    driveBackupFailureCountRef.current = 0;
+    driveBackupBackoffUntilRef.current = 0;
+
+    if (session.driveAccessToken) {
+      try {
+        const resolved = await ensureProfileDriveBackupFolder(
+          session.driveAccessToken,
+          rootBackupFolder,
+          profileSlug
+        );
+        const nextCfg: SyncConfig = {
+          ...syncConfigRef.current,
+          target: syncConfigRef.current.target === 'none' ? 'gdrive' : syncConfigRef.current.target,
+          rootBackupFolder,
+          profileSlug,
+          driveBackupFolderId: resolved.profileFolderId,
+          driveBackupProfileKey: profileRemotePath,
+          gdriveAccessToken: session.driveAccessToken,
+        };
+        syncConfigRef.current = nextCfg;
+        setSyncConfig(nextCfg);
+        const activeDb = dbRef.current || db;
+        if (activeDb) {
+          await activeDb.put('config', nextCfg, 'syncConfig');
+        }
+      } catch (err) {
+        console.warn('Could not verify NoteNotes_Backup folder immediately after reconnect:', err);
+      }
+    }
+
+    showToast(`Google Drive reconnected (${profileRemotePath})`);
+  }, [db, showToast]);
+
+  const dismissDriveSessionExpired = useCallback(() => {
+    setDriveSessionExpired(false);
+  }, []);
+
+  useEffect(() => {
+    const syncExpiryFlag = () => {
+      const pid = activeProfileIdRef.current;
+      const expired = isGoogleDriveTokenExpired(pid);
+      setDriveSessionExpired(expired);
+      if (expired) {
+        setDriveBackupError(GDRIVE_EXPIRED_MESSAGE);
+      } else if (getGoogleDriveAccessToken('backup', pid)) {
+        setDriveBackupError(prev => (prev === GDRIVE_EXPIRED_MESSAGE ? null : prev));
+      }
+    };
+
+    const unsubDrive = subscribeToDriveAuthChanges(syncExpiryFlag);
+    const unsubAuth = subscribeToAuthState(user => {
+      if (!user) {
+        setDriveSessionExpired(false);
+      } else {
+        syncExpiryFlag();
+      }
+    });
+
+    return () => {
+      unsubDrive();
+      unsubAuth();
+    };
+  }, []);
+
   useEffect(() => {
     const api = getElectronDesktopBridge();
     const unsubTraySync = api?.onTraySyncNow?.(() => {
@@ -4186,6 +4292,9 @@ export function useNotesVault() {
     backupToGoogleDrive,
     createDatedDriveSnapshot,
     driveBackupStatus,
+    driveSessionExpired,
+    reconnectGoogleDrive,
+    dismissDriveSessionExpired,
     scanAndImportGoogleDrive,
     importCloudDriveDirectory,
     importSpecificGoogleDriveFiles,

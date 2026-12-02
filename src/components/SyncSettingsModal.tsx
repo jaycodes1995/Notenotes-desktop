@@ -56,7 +56,9 @@ import { exportVaultZip, importVaultZip } from '../services/sync/zipBackup';
 import {
   DriveBrowseFile,
   DriveFolderSearchResult,
+  ensureProfileDriveBackupFolder,
   googleDriveAdapter,
+  isDriveAuthExpiredError,
   listAllDriveFolders,
   listDriveFolderContents,
 } from '../services/sync/adapters/googleDriveAdapter';
@@ -67,17 +69,20 @@ import { s3Adapter } from '../services/sync/adapters/s3Adapter';
 import { localFolderAdapter } from '../services/sync/adapters/localFolderAdapter';
 import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
 import {
+  GDRIVE_EXPIRED_MESSAGE,
   signInWithGoogle,
+  reconnectGoogleDriveSession,
   signOutFirebase,
   subscribeToAuthState,
+  subscribeToDriveAuthChanges,
   getCurrentUser,
   getGoogleDriveAccessToken,
   getGoogleDriveTokenScope,
   fetchGoogleDriveToken,
+  isGoogleDriveTokenExpired,
 } from '../services/auth/firebaseAuth';
 import {
   clearPersistedOAuthToken,
-  DEFAULT_GDRIVE_OAUTH_CLIENT_ID,
   extractOAuthTokenFromInput,
   getExpectedWebRedirectUri,
   getPersistedOAuthToken,
@@ -127,6 +132,8 @@ interface SyncSettingsModalProps {
   onCreateDatedSnapshot?: (tokenOverride?: string) => Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }>;
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
+  driveSessionExpired?: boolean;
+  onReconnectGoogleDrive?: () => Promise<void>;
 }
 
 export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
@@ -153,13 +160,23 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onCreateDatedSnapshot,
   syncPaused = false,
   onToggleSyncPaused,
+  driveSessionExpired = false,
+  onReconnectGoogleDrive,
 }) => {
+  const activeProfileId = activeProfile?.id;
   const [config, setConfig] = useState<SyncConfig>(syncConfig);
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [currentUser, setCurrentUser] = useState<User | null>(getCurrentUser());
-  const [hasDriveToken, setHasDriveToken] = useState<boolean>(Boolean(getGoogleDriveAccessToken()));
-  const [hasFullDriveToken, setHasFullDriveToken] = useState<boolean>(getGoogleDriveTokenScope() === 'full');
-  const [manualTokenInput, setManualTokenInput] = useState<string>('');
+  const [hasDriveToken, setHasDriveToken] = useState<boolean>(
+    Boolean(getGoogleDriveAccessToken('backup', activeProfileId))
+  );
+  const [hasFullDriveToken, setHasFullDriveToken] = useState<boolean>(
+    getGoogleDriveTokenScope(activeProfileId) === 'full'
+  );
+  const [isTokenExpiredState, setIsTokenExpiredState] = useState<boolean>(
+    () => driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId)
+  );
+  const [isGoogleAuthBusy, setIsGoogleAuthBusy] = useState<boolean>(false);
   const [driveFolders, setDriveFolders] = useState<DriveFolder[]>([]);
   const [driveFiles, setDriveFiles] = useState<DriveBrowseFile[]>([]);
   const [selectedDriveFileIds, setSelectedDriveFileIds] = useState<Set<string>>(new Set());
@@ -191,31 +208,30 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setConfig(syncConfig);
   }, [syncConfig]);
 
-  const activeProfileId = activeProfile?.id;
   const activeProfileSlug = activeProfile?.slug || config.profileSlug || 'main';
   const profileRemotePath = resolveProfileRemoteBasePath(config, activeProfileSlug);
 
   useEffect(() => {
-    if (isOpen) {
-      const hasDirectGdrive = Boolean(
-        syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)
-      );
-      setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
-      setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
-    }
-  }, [isOpen, syncConfig.gdriveAccessToken, activeProfileId]);
+    const syncLocalAuthState = () => {
+      setHasDriveToken(Boolean(getGoogleDriveAccessToken('backup', activeProfileId)));
+      setHasFullDriveToken(getGoogleDriveTokenScope(activeProfileId) === 'full');
+      setIsTokenExpiredState(driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId));
+    };
 
-  useEffect(() => {
-    const unsub = subscribeToAuthState((user) => {
+    if (isOpen) {
+      syncLocalAuthState();
+    }
+
+    const unsubAuth = subscribeToAuthState((user) => {
       setCurrentUser(user);
-      const hasDirectGdrive = Boolean(
-        syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)
-      );
-      setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
-      setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
+      syncLocalAuthState();
     });
-    return () => unsub();
-  }, [syncConfig.gdriveAccessToken, activeProfileId]);
+    const unsubDrive = subscribeToDriveAuthChanges(syncLocalAuthState);
+    return () => {
+      unsubAuth();
+      unsubDrive();
+    };
+  }, [isOpen, activeProfileId, driveSessionExpired]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'import') return;
@@ -234,11 +250,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       return;
     }
 
-    const token =
-      manualTokenInput.trim() ||
-      config.gdriveAccessToken?.trim() ||
-      getPersistedOAuthToken('gdrive', activeProfileId) ||
-      getGoogleDriveAccessToken('full');
+    const token = getGoogleDriveAccessToken('full', activeProfileId);
     if (!token) {
       return;
     }
@@ -273,7 +285,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [folderSearchQuery, allDriveFoldersCache, isOpen, activeTab, manualTokenInput, hasFullDriveToken]);
+  }, [folderSearchQuery, allDriveFoldersCache, isOpen, activeTab, activeProfileId, hasFullDriveToken]);
 
   if (!isOpen) return null;
 
@@ -304,11 +316,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       ...cfgToTest,
       rootBackupFolder: resolveBackupRootFolderName(cfgToTest),
       profileSlug: activeProfileSlug,
-      gdriveAccessToken:
-        cfgToTest.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive', activeProfileId) ||
-        getGoogleDriveAccessToken() ||
-        undefined,
+      gdriveAccessToken: getGoogleDriveAccessToken('backup', activeProfileId) || undefined,
       oneDriveAccessToken:
         cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined,
       dropboxAccessToken:
@@ -350,42 +358,32 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  const handleGrabOAuthToken = async (provider: OAuthSyncProvider) => {
+  const handleGrabOAuthToken = async (provider: Exclude<OAuthSyncProvider, 'gdrive'>) => {
     setDriveError(null);
     setImportSummary(null);
     setOauthLoadingProvider(provider);
     try {
       const clientId =
-        provider === 'gdrive'
-          ? config.gdriveClientId?.trim() || DEFAULT_GDRIVE_OAUTH_CLIENT_ID
-          : provider === 'onedrive'
+        provider === 'onedrive'
           ? config.oneDriveClientId?.trim()
           : config.dropboxClientId?.trim();
 
       const res = await launchDirectOAuthFlow({
         provider,
         clientId,
-        driveScopeMode: 'full',
       });
 
       const updated: SyncConfig =
-        provider === 'gdrive'
-          ? { ...config, gdriveAccessToken: res.accessToken, gdriveClientId: res.clientId }
-          : provider === 'onedrive'
+        provider === 'onedrive'
           ? { ...config, oneDriveAccessToken: res.accessToken, oneDriveClientId: res.clientId }
           : { ...config, dropboxAccessToken: res.accessToken, dropboxClientId: res.clientId };
 
       setConfig(updated);
       onUpdateSyncConfig(updated);
 
-      if (provider === 'gdrive') {
-        setHasDriveToken(true);
-        setHasFullDriveToken(true);
-      }
-
       setTestStatus('success');
       setTestDetailMessage(
-        `${provider === 'gdrive' ? 'Google Drive' : provider === 'onedrive' ? 'OneDrive' : 'Dropbox'} OAuth token captured and saved persistently.`
+        `${provider === 'onedrive' ? 'OneDrive' : 'Dropbox'} OAuth token captured and saved persistently.`
       );
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : `Failed to capture ${provider} OAuth token.`);
@@ -395,19 +393,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  const handleManualTokenPasteChange = (provider: OAuthSyncProvider, rawValue: string) => {
+  const handleManualTokenPasteChange = (
+    provider: Exclude<OAuthSyncProvider, 'gdrive'>,
+    rawValue: string
+  ) => {
     const clean = extractOAuthTokenFromInput(rawValue);
     let updated: SyncConfig;
-    if (provider === 'gdrive') {
-      updated = { ...config, gdriveAccessToken: clean };
-      if (clean) {
-        savePersistedOAuthToken('gdrive', clean, { clientId: config.gdriveClientId, profileId: activeProfileId });
-        setHasDriveToken(true);
-        setHasFullDriveToken(true);
-      } else {
-        clearPersistedOAuthToken('gdrive', activeProfileId);
-      }
-    } else if (provider === 'onedrive') {
+    if (provider === 'onedrive') {
       updated = { ...config, oneDriveAccessToken: clean };
       if (clean) {
         savePersistedOAuthToken('onedrive', clean, { clientId: config.oneDriveClientId, profileId: activeProfileId });
@@ -426,20 +418,14 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     onUpdateSyncConfig(updated);
   };
 
-  const handleClearPersistedToken = (provider: OAuthSyncProvider) => {
+  const handleClearPersistedToken = (provider: Exclude<OAuthSyncProvider, 'gdrive'>) => {
     clearPersistedOAuthToken(provider, activeProfileId);
     const updated: SyncConfig =
-      provider === 'gdrive'
-        ? { ...config, gdriveAccessToken: '' }
-        : provider === 'onedrive'
+      provider === 'onedrive'
         ? { ...config, oneDriveAccessToken: '' }
         : { ...config, dropboxAccessToken: '' };
     setConfig(updated);
     onUpdateSyncConfig(updated);
-    if (provider === 'gdrive') {
-      setHasDriveToken(Boolean(getGoogleDriveAccessToken()));
-      setHasFullDriveToken(getGoogleDriveTokenScope() === 'full');
-    }
   };
 
   const handleImportExternalCloudProvider = async (provider: 'onedrive' | 'dropbox') => {
@@ -464,42 +450,60 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   };
 
   const getFullDriveImportToken = async (forceConsent = false): Promise<string> => {
-    const manual = manualTokenInput.trim();
-    if (manual) return manual;
-
-    const persistedDirect = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId);
-    if (persistedDirect && !forceConsent) {
-      setHasDriveToken(true);
-      setHasFullDriveToken(true);
-      return persistedDirect;
-    }
-
-    const existingFull = getGoogleDriveAccessToken('full');
+    const existingFull = getGoogleDriveAccessToken('full', activeProfileId);
     if (existingFull && !forceConsent) {
       setHasDriveToken(true);
       setHasFullDriveToken(true);
+      setIsTokenExpiredState(false);
       return existingFull;
     }
 
-    const token = await fetchGoogleDriveToken(forceConsent, 'full');
+    const token = await fetchGoogleDriveToken(forceConsent, 'full', activeProfileId);
     setCurrentUser(getCurrentUser());
     setHasDriveToken(true);
     setHasFullDriveToken(true);
+    setIsTokenExpiredState(false);
     return token;
+  };
+
+  const connectDriveFolderImmediately = async (token: string) => {
+    const rootFolder = resolveBackupRootFolderName(config);
+    const resolved = await ensureProfileDriveBackupFolder(token, rootFolder, activeProfileSlug);
+    const nextCfg: SyncConfig = {
+      ...config,
+      rootBackupFolder: rootFolder,
+      profileSlug: activeProfileSlug,
+      driveBackupFolderId: resolved.profileFolderId,
+      driveBackupProfileKey: resolved.fullPathLabel,
+      gdriveAccessToken: token,
+    };
+    setConfig(nextCfg);
+    onUpdateSyncConfig(nextCfg);
   };
 
   const handleGoogleSignIn = async (scopeMode: 'backup' | 'full' = 'backup') => {
     setDriveError(null);
+    setIsGoogleAuthBusy(true);
     try {
-      const session = await signInWithGoogle(true, scopeMode);
+      const session = await signInWithGoogle(true, scopeMode, activeProfileId);
       setCurrentUser(session.user);
       if (session.driveAccessToken) {
         setHasDriveToken(true);
-        setHasFullDriveToken(getGoogleDriveTokenScope() === 'full' || scopeMode === 'full');
+        setHasFullDriveToken(
+          getGoogleDriveTokenScope(activeProfileId) === 'full' || scopeMode === 'full'
+        );
+        setIsTokenExpiredState(false);
+        await connectDriveFolderImmediately(session.driveAccessToken);
       }
       setTestStatus('success');
+      setTestDetailMessage(`Connected to ${profileRemotePath}/`);
       if (scopeMode === 'full') {
-        await handleBrowseDriveFolders('root', [{ id: 'root', name: 'My Drive' }], false, session.driveAccessToken || undefined);
+        await handleBrowseDriveFolders(
+          'root',
+          [{ id: 'root', name: 'My Drive' }],
+          false,
+          session.driveAccessToken || undefined
+        );
       }
     } catch (err) {
       const exactMessage =
@@ -510,15 +514,54 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           : (err as { message?: string } | null)?.message || String(err);
       setDriveError(exactMessage || 'Google Sign-In failed.');
       setTestStatus('failed');
+    } finally {
+      setIsGoogleAuthBusy(false);
+    }
+  };
+
+  const handleRefreshDriveSession = async (scopeMode: 'backup' | 'full' = 'backup') => {
+    setDriveError(null);
+    setIsGoogleAuthBusy(true);
+    try {
+      if (scopeMode === 'backup' && onReconnectGoogleDrive) {
+        await onReconnectGoogleDrive();
+        setCurrentUser(getCurrentUser());
+        setHasDriveToken(Boolean(getGoogleDriveAccessToken('backup', activeProfileId)));
+        setIsTokenExpiredState(false);
+      } else {
+        const session = await reconnectGoogleDriveSession(activeProfileId, scopeMode);
+        setCurrentUser(session.user);
+        if (session.driveAccessToken) {
+          setHasDriveToken(true);
+          setHasFullDriveToken(
+            getGoogleDriveTokenScope(activeProfileId) === 'full' || scopeMode === 'full'
+          );
+          setIsTokenExpiredState(false);
+          await connectDriveFolderImmediately(session.driveAccessToken);
+        }
+      }
+      setTestStatus('success');
+      setTestDetailMessage(`Session refreshed — connected to ${profileRemotePath}/`);
+    } catch (err) {
+      const exactMessage =
+        err instanceof Error
+          ? err.message
+          : typeof err === 'string'
+          ? err
+          : (err as { message?: string } | null)?.message || String(err);
+      setDriveError(exactMessage || 'Could not refresh Google Drive session.');
+      setTestStatus('failed');
+    } finally {
+      setIsGoogleAuthBusy(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOutFirebase();
+    await signOutFirebase(activeProfileId);
     setCurrentUser(null);
-    setHasDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)));
-    setHasFullDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)));
-    setManualTokenInput('');
+    setHasDriveToken(false);
+    setHasFullDriveToken(false);
+    setIsTokenExpiredState(false);
     setDriveFolders([]);
     setDriveFiles([]);
     setSelectedDriveFileIds(new Set());
@@ -527,6 +570,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setFolderStack([{ id: 'root', name: 'My Drive' }]);
     setSelectedImportFolder({ id: 'root', name: 'My Drive', path: 'My Drive' });
     setTestStatus('idle');
+    setTestDetailMessage(null);
+    const updated: SyncConfig = { ...config, gdriveAccessToken: undefined };
+    setConfig(updated);
+    onUpdateSyncConfig(updated);
   };
 
   const handleBrowseDriveFolders = async (
@@ -684,7 +731,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setImportDetails(null);
     try {
       onUpdateSyncConfig(config);
-      const res = await onBackupToGoogleDrive(manualTokenInput.trim() || undefined);
+      const res = await onBackupToGoogleDrive();
       setImportSummary(
         res.backedUpCount > 0
           ? `Backed up ${res.backedUpCount} note${res.backedUpCount === 1 ? '' : 's'} to ${profileRemotePath}${
@@ -693,7 +740,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           : `Drive Backup: Up to date — all notes are already backed up in ${profileRemotePath}.`
       );
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Google Drive backup failed.');
+      setDriveError(
+        isDriveAuthExpiredError(err)
+          ? GDRIVE_EXPIRED_MESSAGE
+          : err instanceof Error
+          ? err.message
+          : 'Google Drive backup failed.'
+      );
     }
   };
 
@@ -703,14 +756,20 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     try {
       onUpdateSyncConfig(config);
       if (!onCreateDatedSnapshot) return;
-      const res = await onCreateDatedSnapshot(manualTokenInput.trim() || undefined);
+      const res = await onCreateDatedSnapshot();
       setImportSummary(
         `Created dated snapshot folder "${res.snapshotFolderName}" inside ${profileRemotePath} containing ${res.backedUpCount} note(s)${
           res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''
         }.`
       );
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Google Drive dated snapshot failed.');
+      setDriveError(
+        isDriveAuthExpiredError(err)
+          ? GDRIVE_EXPIRED_MESSAGE
+          : err instanceof Error
+          ? err.message
+          : 'Google Drive dated snapshot failed.'
+      );
     }
   };
 
@@ -903,120 +962,36 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'gdrive') {
-                const gdriveToken =
-                  config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId) || '';
-                const isRevealed = Boolean(revealTokenFor.gdrive);
+                const showExpiredReconnect =
+                  Boolean(currentUser) && (isTokenExpiredState || !hasDriveToken);
                 return (
                   <div className="space-y-4">
-                    {/* Direct OAuth Token Finder (Independent of Firebase, Persistent Across .exe Restarts) */}
+                    {/* Single Unified Firebase Google Sign-In Card */}
                     <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <span className="font-semibold text-white flex items-center gap-1.5">
-                            <KeyRound size={15} className="text-cyan-400" /> Google Drive OAuth Token Finder
+                            <UserCheck size={16} className="text-cyan-400" /> Google Drive (Firebase Google Sign-In)
                           </span>
                           <p className="text-[11px] text-zinc-400 mt-0.5">
-                            Direct OAuth2 login independent of Firebase. Tokens persist locally across Windows `.exe` restarts.
+                            Unified sign-in with <code className="text-cyan-300">drive.file</code> scope connected to <strong className="text-zinc-200">{profileRemotePath}/</strong>.
                           </p>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleGrabOAuthToken('gdrive')}
-                            disabled={oauthLoadingProvider === 'gdrive'}
-                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-1.5 transition"
-                          >
-                            {oauthLoadingProvider === 'gdrive' ? (
-                              <RefreshCw size={13} className="animate-spin" />
-                            ) : (
-                              <KeyRound size={13} />
-                            )}
-                            Sign In &amp; Grab OAuth Token
-                          </button>
-                          {gdriveToken && (
-                            <button
-                              type="button"
-                              onClick={() => handleClearPersistedToken('gdrive')}
-                              className="p-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 transition"
-                              title="Clear saved Google Drive token"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
 
-                      <div className="space-y-1">
-                        <label className="text-[11px] font-medium text-zinc-300">
-                          Google OAuth Client ID (built-in desktop client preconfigured)
-                        </label>
-                        <input
-                          type="text"
-                          placeholder={DEFAULT_GDRIVE_OAUTH_CLIENT_ID}
-                          value={config.gdriveClientId ?? DEFAULT_GDRIVE_OAUTH_CLIENT_ID}
-                          onChange={e => setConfig({ ...config, gdriveClientId: e.target.value })}
-                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
-                        />
-                      </div>
-
-                      {gdriveToken && (
-                        <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20 text-[11px]">
-                          <span className="flex items-center gap-1.5 font-medium">
-                            <CheckCircle2 size={14} /> Persistent Google Drive OAuth token saved
-                          </span>
-                          <span className="font-mono text-emerald-300/80">
-                            {gdriveToken.slice(0, 8)}...{gdriveToken.slice(-4)}
-                          </span>
-                        </div>
-                      )}
-
-                      <details className="pt-0.5">
-                        <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
-                          Paste / Inspect Access Token
-                        </summary>
-                        <div className="mt-2 space-y-1.5">
-                          <div className="flex items-center gap-1.5">
-                            <input
-                              type={isRevealed ? 'text' : 'password'}
-                              placeholder="Paste ya29... token or full OAuth callback URL (#access_token=...)"
-                              value={config.gdriveAccessToken || ''}
-                              onChange={e => handleManualTokenPasteChange('gdrive', e.target.value)}
-                              className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setRevealTokenFor(prev => ({ ...prev, gdrive: !prev.gdrive }))}
-                              className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
-                              title={isRevealed ? 'Hide token' : 'Inspect token'}
-                            >
-                              {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
-                            </button>
-                          </div>
-                          <p className="text-[10px] text-zinc-500">
-                            Redirect URI: <code className="text-zinc-400">{isElectronEnv ? 'http://localhost' : getExpectedWebRedirectUri()}</code>
-                          </p>
-                        </div>
-                      </details>
-                    </div>
-
-                    {/* Optional Firebase Google Authentication */}
-                    <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-white flex items-center gap-1.5">
-                          <UserCheck size={16} className="text-cyan-400" /> Optional: Firebase Google Session
-                        </span>
                         {currentUser ? (
-                          <div className="flex items-center gap-2">
-                            {!hasDriveToken && (
-                              <button
-                                onClick={() => handleGoogleSignIn('backup')}
-                                className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium transition"
-                              >
-                                Grant Drive Backup Access
-                              </button>
-                            )}
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
-                              onClick={handleSignOut}
+                              type="button"
+                              onClick={() => void handleRefreshDriveSession('backup')}
+                              disabled={isGoogleAuthBusy}
+                              className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                            >
+                              <RefreshCw size={13} className={isGoogleAuthBusy ? 'animate-spin text-cyan-400' : 'text-cyan-400'} />
+                              Refresh Session
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleSignOut()}
                               className="bg-red-500/20 text-red-400 hover:bg-red-500/30 px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
                             >
                               <LogOut size={13} /> Sign Out
@@ -1024,22 +999,58 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                           </div>
                         ) : (
                           <button
-                            onClick={() => handleGoogleSignIn('backup')}
-                            className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-2 transition"
+                            type="button"
+                            onClick={() => void handleGoogleSignIn('backup')}
+                            disabled={isGoogleAuthBusy}
+                            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2 rounded-lg font-semibold flex items-center gap-2 transition"
                           >
-                            Sign in with Firebase
+                            {isGoogleAuthBusy ? (
+                              <RefreshCw size={14} className="animate-spin" />
+                            ) : (
+                              <UserCheck size={14} />
+                            )}
+                            Sign in with Google
                           </button>
                         )}
                       </div>
 
-                      {currentUser && (
-                        <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2.5 rounded-lg border border-emerald-500/20">
+                      {currentUser && !showExpiredReconnect && (
+                        <div className="text-emerald-400 flex flex-wrap items-center justify-between gap-2 bg-emerald-500/10 p-3 rounded-lg border border-emerald-500/20 text-xs">
                           <span className="flex items-center gap-2">
-                            <CheckCircle2 size={15} /> Signed in as <strong>{currentUser.email}</strong>
+                            <CheckCircle2 size={15} className="shrink-0" />
+                            <span>
+                              Signed in as <strong>{currentUser.email}</strong> — Connected to{' '}
+                              <code className="font-mono text-cyan-300">{profileRemotePath}/</code>
+                            </span>
                           </span>
-                          <span className="text-[11px] text-cyan-300">
-                            {hasFullDriveToken ? 'Full Drive + Backup Ready' : hasDriveToken ? 'Backup Ready' : 'Token needed'}
+                          <span className="text-[11px] text-emerald-300/90 font-medium">
+                            {hasFullDriveToken ? 'Full Drive + Backup Ready' : 'Backup Ready'}
                           </span>
+                        </div>
+                      )}
+
+                      {showExpiredReconnect && (
+                        <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="flex items-start gap-2 text-amber-200">
+                            <AlertCircle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+                            <div>
+                              <div className="font-medium">
+                                {GDRIVE_EXPIRED_MESSAGE}
+                              </div>
+                              <div className="text-[11px] text-amber-300/80 mt-0.5">
+                                Signed in as <strong>{currentUser?.email}</strong> · Local notes are completely untouched.
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void handleRefreshDriveSession('backup')}
+                            disabled={isGoogleAuthBusy}
+                            className="bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-zinc-950 font-semibold px-3.5 py-1.5 rounded-lg flex items-center gap-1.5 transition shrink-0"
+                          >
+                            <RefreshCw size={13} className={isGoogleAuthBusy ? 'animate-spin' : ''} />
+                            Reconnect Google Drive
+                          </button>
                         </div>
                       )}
                     </div>
@@ -1739,29 +1750,37 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           {/* Manual Import Folder Panel (Any My Drive / Shared Folder or Specific .md Files) */}
           {activeTab === 'import' && (
             <div className="space-y-4">
-              {!currentUser && !hasFullDriveToken && (
+              {!currentUser && !hasFullDriveToken && !hasDriveToken && (
                 <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-zinc-300 flex items-center gap-2">
                     <UserCheck size={15} className="text-cyan-400" />
-                    Connect Google Drive via Direct OAuth or Google Sign-In to browse and import folders.
+                    Sign in with Google to browse and import folders from Google Drive.
                   </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleGrabOAuthToken('gdrive')}
-                      disabled={oauthLoadingProvider === 'gdrive'}
-                      className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-                    >
-                      <KeyRound size={12} /> Grab Drive Token
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleGoogleSignIn('full')}
-                      className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1.5 rounded-lg font-medium transition"
-                    >
-                      Firebase Sign-In
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleSignIn('full')}
+                    disabled={isGoogleAuthBusy}
+                    className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  >
+                    <UserCheck size={13} /> Sign in with Google
+                  </button>
+                </div>
+              )}
+              {currentUser && isTokenExpiredState && !hasFullDriveToken && (
+                <div className="bg-amber-950/35 p-3.5 rounded-xl border border-amber-500/40 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-amber-200 flex items-center gap-2">
+                    <AlertCircle size={15} className="text-amber-400 shrink-0" />
+                    {GDRIVE_EXPIRED_MESSAGE}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshDriveSession('full')}
+                    disabled={isGoogleAuthBusy}
+                    className="bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  >
+                    <RefreshCw size={12} className={isGoogleAuthBusy ? 'animate-spin' : ''} />
+                    Reconnect Google Drive
+                  </button>
                 </div>
               )}
               <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
@@ -2129,20 +2148,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   </div>
                 </div>
 
-                <details className="pt-1">
-                  <summary className="text-[11px] text-zinc-500 cursor-pointer hover:text-zinc-300">
-                    Advanced: Manual OAuth Access Token Override
-                  </summary>
-                  <div className="mt-2 space-y-1">
-                    <input
-                      type="password"
-                      placeholder="Optional manual ya29... token"
-                      value={manualTokenInput}
-                      onChange={(e) => setManualTokenInput(e.target.value)}
-                      className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white"
-                    />
-                  </div>
-                </details>
               </div>
             </div>
           )}
