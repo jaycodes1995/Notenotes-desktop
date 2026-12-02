@@ -139,9 +139,9 @@ export async function seedEmptyProfileVault(
     await tx.store.put(
       {
         target: 'local',
-        syncMode: 'merge',
-        autoSync: false,
-        syncIntervalMinutes: 15,
+        syncMode: 'pull',
+        autoSync: true,
+        syncIntervalMinutes: 10,
         e2eeEnabled: false,
         profileSlug: profile.slug,
       } satisfies SyncConfig,

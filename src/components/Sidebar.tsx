@@ -31,6 +31,8 @@ import {
 } from 'lucide-react';
 import { DriveBackupStatus, Note, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
 import { getProfileColorPreset } from '../services/profileManager';
+import { isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
+import { AutoSyncCountdown } from './AutoSyncCountdown';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -70,6 +72,8 @@ interface SidebarProps {
   onSelectProfile?: (profile: VaultProfile) => void;
   onOpenProfileModal?: () => void;
   onOpenQuickNote?: () => void;
+  nextAutoSyncAt?: number | null;
+  width?: number;
 }
 
 interface NotebookTreeNode {
@@ -157,6 +161,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelectProfile,
   onOpenProfileModal,
   onOpenQuickNote,
+  nextAutoSyncAt = null,
+  width = 240,
 }) => {
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
   const [creatingUnder, setCreatingUnder] = useState<string | null>(null); // '' for root, or parent path
@@ -443,7 +449,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
         className="md:hidden fixed inset-0 bg-black/60 z-30"
         aria-hidden="true"
       />
-      <div className="fixed inset-y-0 left-0 z-40 md:static md:z-auto w-64 max-w-[85vw] bg-zinc-900 border-r border-zinc-800 flex flex-col h-full text-zinc-300 select-none shrink-0 shadow-2xl md:shadow-none">
+      <div
+        style={{ '--sidebar-width': `${width}px` } as React.CSSProperties}
+        className="fixed inset-y-0 left-0 z-40 md:static md:z-auto w-64 md:w-[var(--sidebar-width)] max-w-[85vw] md:max-w-none overflow-hidden bg-zinc-900 border-r border-zinc-800 flex flex-col h-full text-zinc-300 select-none shrink-0 shadow-2xl md:shadow-none"
+      >
       {/* App Header — Exact 44px height matching Note List & Editor Tab Bar */}
       <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2 font-bold text-white text-sm">
@@ -451,7 +460,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>NoteNotes</span>
         </div>
         <div className="flex items-center gap-1">
-          <button onClick={onTriggerSync} disabled={isSyncing} className={`p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white ${isSyncing ? 'animate-spin text-cyan-400' : ''}`} title="Sync Now">
+          <button onClick={() => onTriggerSync()} disabled={isSyncing} className={`p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white ${isSyncing ? 'animate-spin text-cyan-400' : ''}`} title="Sync Now">
             <RefreshCw size={15} />
           </button>
           <button onClick={onToggleOpen} className="p-1.5 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white" title="Collapse Sidebar">
@@ -821,6 +830,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
             <span>{syncPaused ? 'Paused' : 'Sync'}</span>
+            {!syncPaused && (
+              <AutoSyncCountdown
+                compact
+                nextAutoSyncAt={nextAutoSyncAt}
+                intervalMinutes={normalizeSyncIntervalMinutes(
+                  syncConfig?.syncIntervalMinutes,
+                  syncConfig?.autoSync
+                )}
+                syncPaused={syncPaused}
+                isConfigured={isSyncTargetConfigured(syncConfig, activeProfile?.id)}
+              />
+            )}
           </button>
 
           <button

@@ -35,7 +35,9 @@ import {
   RefreshCw,
   PauseCircle,
   PlayCircle,
+  Columns2,
 } from 'lucide-react';
+import { ResizeHandle } from './ResizeHandle';
 import {
   CustomHotstring,
   DriveBackupStatus,
@@ -359,8 +361,8 @@ interface EditorAreaProps {
   driveBackupStatus?: DriveBackupStatus;
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
-  editorMode: 'edit' | 'preview';
-  setEditorMode: (m: 'edit' | 'preview') => void;
+  editorMode: 'edit' | 'split' | 'preview';
+  setEditorMode: (m: 'edit' | 'split' | 'preview') => void;
   jumpToHeadingRequest?: { text: string; lineIndex: number; nonce: number } | null;
   isFindReplaceOpen: boolean;
   setIsFindReplaceOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -370,6 +372,12 @@ interface EditorAreaProps {
   hotstrings: HotstringMap;
   customHotstrings: CustomHotstring[];
   onTriggerActionById: (id: ShortcutActionId) => void;
+  noteListWidth?: number;
+  onResizeNoteList?: (nextWidth: number) => void;
+  onResetNoteListWidth?: () => void;
+  splitRatio?: number;
+  onResizeSplitRatio?: (nextPct: number) => void;
+  onResetSplitRatio?: () => void;
 }
 
 export const EditorArea: React.FC<EditorAreaProps> = ({
@@ -428,6 +436,12 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   hotstrings,
   customHotstrings,
   onTriggerActionById,
+  noteListWidth = 300,
+  onResizeNoteList,
+  onResetNoteListWidth,
+  splitRatio = 50,
+  onResizeSplitRatio,
+  onResetSplitRatio,
 }) => {
   const [newTagInput, setNewTagInput] = useState<string>('');
   const [isAddingTag, setIsAddingTag] = useState<boolean>(false);
@@ -437,9 +451,13 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'trash' | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const noteListDragStartWidthRef = useRef<number>(noteListWidth);
+  const splitDragStartRatioRef = useRef<number>(splitRatio);
+  const splitDragContainerWidthRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!jumpToHeadingRequest || editorMode !== 'preview' || !previewContainerRef.current) return;
+    if (!jumpToHeadingRequest || (editorMode !== 'preview' && editorMode !== 'split') || !previewContainerRef.current) return;
     const targetNorm = jumpToHeadingRequest.text.trim().toLowerCase();
     const headings = Array.from(previewContainerRef.current.querySelectorAll('h1, h2, h3'));
     const matched = headings.find(el => (el.textContent || '').trim().toLowerCase() === targetNorm);
@@ -579,7 +597,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
   const handleReplaceOne = () => {
     if (!activeNote || !findQuery || activeNote.locked) return;
-    const liveView = editorMode === 'edit' ? editorViewRef.current : null;
+    const liveView = editorMode === 'edit' || editorMode === 'split' ? editorViewRef.current : null;
     const sourceContent = liveView ? liveView.state.doc.toString() : activeNote.content;
     const idx = sourceContent.toLowerCase().indexOf(findQuery.toLowerCase());
     if (idx === -1) return;
@@ -598,7 +616,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
   const handleReplaceAll = () => {
     if (!activeNote || !findQuery || activeNote.locked) return;
-    const liveView = editorMode === 'edit' ? editorViewRef.current : null;
+    const liveView = editorMode === 'edit' || editorMode === 'split' ? editorViewRef.current : null;
     const sourceContent = liveView ? liveView.state.doc.toString() : activeNote.content;
     const escaped = findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const next = sourceContent.replace(new RegExp(escaped, 'gi'), replaceQuery);
@@ -628,7 +646,10 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             className="md:hidden fixed inset-0 bg-black/60 z-20"
             aria-hidden="true"
           />
-          <div className="fixed inset-y-0 left-0 z-30 md:static md:z-auto w-80 max-w-[85vw] border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none">
+          <div
+            style={{ '--notelist-width': `${noteListWidth}px` } as React.CSSProperties}
+            className="fixed inset-y-0 left-0 z-30 md:static md:z-auto w-80 md:w-[var(--notelist-width)] max-w-[85vw] md:max-w-none overflow-hidden border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none"
+          >
             <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-1.5 min-w-0">
                 <Folder size={14} className="text-cyan-400 shrink-0" />
@@ -821,6 +842,19 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             )}
           </div>
           </div>
+          {onResizeNoteList && (
+            <ResizeHandle
+              ariaLabel="Resize note list pane"
+              title="Drag to resize note list · Double-click to reset (300px)"
+              onDragStart={() => {
+                noteListDragStartWidthRef.current = noteListWidth;
+              }}
+              onDrag={(deltaX) => {
+                onResizeNoteList(noteListDragStartWidthRef.current + deltaX);
+              }}
+              onDoubleClick={onResetNoteListWidth}
+            />
+          )}
         </>
       )}
 
@@ -966,6 +1000,15 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     title={`Live Markdown Edit Mode (${shortcuts['app.cycleLayout'] || 'Ctrl+L'})`}
                   >
                     <Edit3 size={13} /> Edit
+                  </button>
+                  <button
+                    onClick={() => setEditorMode('split')}
+                    className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition ${
+                      editorMode === 'split' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+                    }`}
+                    title={`Split Edit & Preview Mode (${shortcuts['app.cycleLayout'] || 'Ctrl+L'})`}
+                  >
+                    <Columns2 size={13} /> Split
                   </button>
                   <button
                     onClick={() => setEditorMode('preview')}
@@ -1179,7 +1222,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
         )}
 
         {/* Rich Markdown Toolbar */}
-        {activeNote && editorPrefs.showRichToolbar && editorMode === 'edit' && (
+        {activeNote && editorPrefs.showRichToolbar && (editorMode === 'edit' || editorMode === 'split') && (
           <RichMarkdownToolbar
             shortcuts={shortcuts}
             hotstrings={hotstrings}
@@ -1236,11 +1279,85 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           </div>
         )}
 
-        {/* Single-Pane Live Editor / Preview Area */}
+        {/* Single / Split Live Editor & Preview Area */}
         <div className="flex-1 flex flex-col overflow-hidden relative">
-          {activeNote ? (
-            <>
-              {editorMode === 'edit' ? (
+          {activeNote ? (() => {
+            const renderPreview = () => (
+              <div
+                ref={previewContainerRef}
+                className="w-full h-full overflow-y-auto p-4 sm:p-8 bg-zinc-950"
+              >
+                <div
+                  className={`${
+                    editorPrefs.theme === 'light' ? 'prose' : 'prose prose-invert'
+                  } ${
+                    editorPrefs.editorFont === 'mono' ? 'font-mono' : 'font-sans'
+                  } ${
+                    editorPrefs.editorWidth === 'full' ? 'max-w-none' : 'max-w-[720px] mx-auto'
+                  }`}
+                  style={{ fontSize: `${editorPrefs.fontSize}px` }}
+                >
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
+                    urlTransform={allowLocalImageUrlTransform}
+                    components={{
+                      img: MarkdownImage,
+                      a: ({ href, children, ...props }) => {
+                        if (href?.startsWith('#wikilink:')) {
+                          const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => onSelectNoteByTitle(targetTitle)}
+                              className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300 font-medium"
+                            >
+                              {children}
+                            </button>
+                          );
+                        }
+                        return (
+                          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                            {children}
+                          </a>
+                        );
+                      },
+                      input: ({ node, ...props }) => {
+                        if (props.type === 'checkbox') {
+                          const currentTaskIdx = checkboxRenderIdx++;
+                          return (
+                            <input
+                              type="checkbox"
+                              checked={Boolean(props.checked)}
+                              onChange={() => {
+                                const lines = activeNote.content.split('\n');
+                                let seen = 0;
+                                for (let i = 0; i < lines.length; i++) {
+                                  const t = lines[i].trim();
+                                  if (t.startsWith('- [ ]') || t.startsWith('- [x]')) {
+                                    if (seen === currentTaskIdx) {
+                                      onToggleTask(activeNote.id, i);
+                                      break;
+                                    }
+                                    seen++;
+                                  }
+                                }
+                              }}
+                              className="cursor-pointer accent-cyan-500 mr-2"
+                            />
+                          );
+                        }
+                        return <input {...props} />;
+                      },
+                    }}
+                  >
+                    {activeNote.content}
+                  </ReactMarkdown>
+                </div>
+              </div>
+            );
+
+            if (editorMode === 'edit') {
+              return (
                 <MarkdownEditor
                   key={`${profileId}:${activeNote.id}`}
                   noteId={activeNote.id}
@@ -1255,81 +1372,58 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                   onChange={val => onUpdateNote(activeNote.id, { content: val })}
                   onTriggerActionById={onTriggerActionById}
                 />
-              ) : (
-                <div
-                  ref={previewContainerRef}
-                  className="w-full h-full overflow-y-auto p-4 sm:p-8 bg-zinc-950"
-                >
-                  <div
-                    className={`${
-                      editorPrefs.theme === 'light' ? 'prose' : 'prose prose-invert'
-                    } ${
-                      editorPrefs.editorFont === 'mono' ? 'font-mono' : 'font-sans'
-                    } ${
-                      editorPrefs.editorWidth === 'full' ? 'max-w-none' : 'max-w-[720px] mx-auto'
-                    }`}
-                    style={{ fontSize: `${editorPrefs.fontSize}px` }}
-                  >
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
-                      urlTransform={allowLocalImageUrlTransform}
-                      components={{
-                        img: MarkdownImage,
-                        a: ({ href, children, ...props }) => {
-                          if (href?.startsWith('#wikilink:')) {
-                            const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => onSelectNoteByTitle(targetTitle)}
-                                className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300 font-medium"
-                              >
-                                {children}
-                              </button>
-                            );
-                          }
-                          return (
-                            <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                              {children}
-                            </a>
-                          );
-                        },
-                        input: ({ node, ...props }) => {
-                          if (props.type === 'checkbox') {
-                            const currentTaskIdx = checkboxRenderIdx++;
-                            return (
-                              <input
-                                type="checkbox"
-                                checked={Boolean(props.checked)}
-                                onChange={() => {
-                                  const lines = activeNote.content.split('\n');
-                                  let seen = 0;
-                                  for (let i = 0; i < lines.length; i++) {
-                                    const t = lines[i].trim();
-                                    if (t.startsWith('- [ ]') || t.startsWith('- [x]')) {
-                                      if (seen === currentTaskIdx) {
-                                        onToggleTask(activeNote.id, i);
-                                        break;
-                                      }
-                                      seen++;
-                                    }
-                                  }
-                                }}
-                                className="cursor-pointer accent-cyan-500 mr-2"
-                              />
-                            );
-                          }
-                          return <input {...props} />;
-                        },
-                      }}
-                    >
-                      {activeNote.content}
-                    </ReactMarkdown>
-                  </div>
+              );
+            }
+
+            if (editorMode === 'preview') {
+              return renderPreview();
+            }
+
+            return (
+              <div
+                ref={splitContainerRef}
+                style={{ '--split-ratio': `${splitRatio}%` } as React.CSSProperties}
+                className="flex-1 flex flex-col md:flex-row h-full w-full overflow-hidden"
+              >
+                <div className="w-full md:w-[var(--split-ratio)] h-1/2 md:h-full min-w-0 shrink-0 overflow-hidden border-b md:border-b-0 border-zinc-800 flex flex-col">
+                  <MarkdownEditor
+                    key={`${profileId}:${activeNote.id}`}
+                    noteId={activeNote.id}
+                    value={activeNote.content}
+                    locked={Boolean(activeNote.locked)}
+                    editorPrefs={editorPrefs}
+                    shortcuts={shortcuts}
+                    hotstrings={hotstrings}
+                    customHotstrings={customHotstrings}
+                    jumpToHeadingRequest={jumpToHeadingRequest}
+                    editorViewRef={editorViewRef}
+                    onChange={val => onUpdateNote(activeNote.id, { content: val })}
+                    onTriggerActionById={onTriggerActionById}
+                  />
                 </div>
-              )}
-            </>
-          ) : (
+                <ResizeHandle
+                  variant="divider"
+                  ariaLabel="Resize split editor and preview panes"
+                  title="Drag to resize split · Double-click to reset (50%)"
+                  onDragStart={() => {
+                    splitDragStartRatioRef.current = splitRatio;
+                    splitDragContainerWidthRef.current =
+                      splitContainerRef.current?.getBoundingClientRect().width || 0;
+                  }}
+                  onDrag={(deltaX) => {
+                    const totalWidth = splitDragContainerWidthRef.current;
+                    if (!onResizeSplitRatio || totalWidth <= 0) return;
+                    const deltaPct = (deltaX / totalWidth) * 100;
+                    onResizeSplitRatio(splitDragStartRatioRef.current + deltaPct);
+                  }}
+                  onDoubleClick={onResetSplitRatio}
+                />
+                <div className="flex-1 min-w-0 h-1/2 md:h-full overflow-hidden">
+                  {renderPreview()}
+                </div>
+              </div>
+            );
+          })() : (
             <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 gap-3">
               <p>No note selected</p>
               <button onClick={() => onCreateNote(false)} className="bg-cyan-600 hover:bg-cyan-500 text-white text-xs px-4 py-2 rounded-lg">

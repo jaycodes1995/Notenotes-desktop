@@ -50,6 +50,9 @@ import {
   listDriveBackupFolderFiles,
   downloadRemoteDriveBackupNotes,
   trashDriveFilesBatch,
+  readDriveProfileManifest,
+  snapshotRemoteDriveManifestBeforePush,
+  writeDriveProfileManifest,
   DEFAULT_DRIVE_BACKUP_FOLDER,
   DriveBackupUpdate,
   DriveBrowseFile,
@@ -61,8 +64,8 @@ import { dropboxAdapter, scanDropboxFolderForImport } from '../services/sync/ada
 import { webdavAdapter } from '../services/sync/adapters/webdavAdapter';
 import { s3Adapter } from '../services/sync/adapters/s3Adapter';
 import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
-import { encryptData } from '../services/sync/e2ee';
-import { exportVaultZip } from '../services/sync/zipBackup';
+import { decryptData, encryptData } from '../services/sync/e2ee';
+import { exportActiveVaultZip } from '../services/sync/zipBackup';
 import { clearAllStoredImages, setActiveImageStoreProfile } from '../services/storage/imageStore';
 import {
   createProfileRecord,
@@ -91,9 +94,12 @@ import {
 } from '../services/localVault';
 import {
   exceedsBulkDeleteThreshold,
+  formatManifestBackupFilename,
   getEffectiveSyncMode,
   isActiveLocalVaultEmpty,
   isBackgroundSyncPaused,
+  isSyncTargetConfigured,
+  normalizeSyncIntervalMinutes,
   setBackgroundSyncPaused,
 } from '../services/sync/syncGuardrails';
 import {
@@ -139,10 +145,10 @@ const AUTO_SNAPSHOT_CHAR_THRESHOLD = 30;
 
 const DEFAULT_SYNC_CONFIG: SyncConfig = {
   target: 'local',
-  syncMode: 'merge',
+  syncMode: 'pull',
   rootBackupFolder: DEFAULT_DRIVE_BACKUP_FOLDER,
-  autoSync: false,
-  syncIntervalMinutes: 15,
+  autoSync: true,
+  syncIntervalMinutes: 10,
   e2eeEnabled: false,
 };
 
@@ -282,7 +288,7 @@ export function useNotesVault() {
   const [isNotePropertiesOpen, setIsNotePropertiesOpen] = useState<boolean>(false);
   const [isImportAppsModalOpen, setIsImportAppsModalOpen] = useState<boolean>(false);
   const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
-  const [editorMode, setEditorMode] = useState<'edit' | 'preview'>('edit');
+  const [editorMode, setEditorMode] = useState<'edit' | 'split' | 'preview'>('edit');
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const isSyncingRef = useRef<boolean>(isSyncing);
@@ -301,6 +307,8 @@ export function useNotesVault() {
   const [bulkDeletePrompt, setBulkDeletePrompt] = useState<BulkDeletePromptState | null>(null);
   const pendingBulkDeleteActionRef = useRef<(() => Promise<void>) | null>(null);
   const [emptyVaultPrompt, setEmptyVaultPrompt] = useState<EmptyVaultSyncPromptState | null>(null);
+  const [nextAutoSyncAt, setNextAutoSyncAt] = useState<number | null>(null);
+  const [lastSyncCompletedAt, setLastSyncCompletedAt] = useState<number>(() => Date.now());
   const [syncProgress, setSyncProgress] = useState<SyncProgress>(IDLE_SYNC_PROGRESS);
   const [customNotebooks, setCustomNotebooks] = useState<string[]>(
     () =>
@@ -1329,12 +1337,20 @@ export function useNotesVault() {
           }
         }
 
+        const remoteManifest = await readDriveProfileManifest(token, backupRootId);
+        await snapshotRemoteDriveManifestBeforePush(token, backupRootId, undefined, {
+          profileId,
+          profileSlug,
+          rootBackupFolder,
+        });
+
         const res = await backupNotesToGoogleDrive(
           token,
           notesRef.current,
           backupRootId,
           profileRemotePath,
-          opts?.silent ? undefined : opts?.onProgress || (p => setSyncProgress(p))
+          opts?.silent ? undefined : opts?.onProgress || (p => setSyncProgress(p)),
+          remoteManifest?.parsed
         );
 
         // On success, reset circuit breaker
@@ -1343,6 +1359,22 @@ export function useNotesVault() {
 
         if (res.backedUpNotes.length > 0) {
           await applyDriveBackupUpdates(res.backedUpNotes);
+          const activeAfter = notesRef.current.filter(n => !n.trash);
+          await writeDriveProfileManifest(token, backupRootId, {
+            profileId,
+            profileSlug,
+            rootBackupFolder,
+            updatedAt: Date.now(),
+            noteCount: activeAfter.length,
+            files: activeAfter.map(n => ({
+              id: n.id,
+              title: n.title,
+              notebook: n.notebook,
+              updatedAt: n.updatedAt,
+              rev: n.rev,
+              driveBackupFileId: n.driveBackupFileId,
+            })),
+          });
           setLastDriveBackupAt(Date.now());
           showToast(
             `Backed up ${res.backedUpNotes.length} note${
@@ -2356,7 +2388,7 @@ export function useNotesVault() {
   }, [db]);
 
   const cycleEditorMode = useCallback(() => {
-    setEditorMode(prev => (prev === 'edit' ? 'preview' : 'edit'));
+    setEditorMode(prev => (prev === 'edit' ? 'split' : prev === 'split' ? 'preview' : 'edit'));
   }, []);
 
   const updateSyncConfig = useCallback(async (newConfig: SyncConfig) => {
@@ -2608,7 +2640,14 @@ export function useNotesVault() {
           return { summary: 'Awaiting confirmation before deleting stale Drive notes.', aborted: true };
         }
 
-        // Force update / upload all dirty local notes
+        const remoteManifest = await readDriveProfileManifest(token, backupRootId);
+        await snapshotRemoteDriveManifestBeforePush(token, backupRootId, remoteEntries, {
+          profileId,
+          profileSlug,
+          rootBackupFolder,
+        });
+
+        // Delta-only upload of locally modified/unbacked notes (using rev & updatedAt)
         const backupRes = await backupNotesToGoogleDrive(
           token,
           notesRef.current,
@@ -2620,7 +2659,8 @@ export function useNotesVault() {
               active: true,
               stage: `${prefix}${p.stage || 'Pushing notes to Drive…'}`,
               percentage: scalePct(15 + Math.round(p.percentage * 0.65)),
-            })
+            }),
+          remoteManifest?.parsed
         );
         if (backupRes.backedUpNotes.length > 0) {
           await applyDriveBackupUpdates(backupRes.backedUpNotes);
@@ -2641,6 +2681,23 @@ export function useNotesVault() {
           );
           trashedRemote = trashRes.trashedCount;
         }
+
+        const activeAfterPush = notesRef.current.filter(n => !n.trash);
+        await writeDriveProfileManifest(token, backupRootId, {
+          profileId,
+          profileSlug,
+          rootBackupFolder,
+          updatedAt: Date.now(),
+          noteCount: activeAfterPush.length,
+          files: activeAfterPush.map(n => ({
+            id: n.id,
+            title: n.title,
+            notebook: n.notebook,
+            updatedAt: n.updatedAt,
+            rev: n.rev,
+            driveBackupFileId: n.driveBackupFileId,
+          })),
+        });
 
         setLastDriveBackupAt(Date.now());
         setDriveBackupError(null);
@@ -2926,6 +2983,31 @@ export function useNotesVault() {
         setNotes(nextNotes);
       }
 
+      const remoteManifest = await readDriveProfileManifest(token, backupRootId);
+      const manifestMap = new Map<string, { rev: number; updatedAt: number }>();
+      if (remoteManifest?.parsed?.files) {
+        for (const f of remoteManifest.parsed.files) {
+          manifestMap.set(f.id, { rev: f.rev || 1, updatedAt: f.updatedAt || 0 });
+        }
+      }
+      const hasDirtyForMerge = notesRef.current.some(n => {
+        if (n.trash || /(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim())) {
+          return false;
+        }
+        if (!n.driveBackupFileId || !n.lastBackedUpAt) return true;
+        const m = manifestMap.get(n.id);
+        if (m) return (n.rev || 1) > m.rev || n.updatedAt > Math.max(n.lastBackedUpAt, m.updatedAt) + 1000;
+        return n.updatedAt > n.lastBackedUpAt + 1000;
+      });
+
+      if (hasDirtyForMerge) {
+        await snapshotRemoteDriveManifestBeforePush(token, backupRootId, remoteEntries, {
+          profileId,
+          profileSlug,
+          rootBackupFolder,
+        });
+      }
+
       const uploadRes = await backupNotesToGoogleDrive(
         token,
         notesRef.current,
@@ -2937,11 +3019,31 @@ export function useNotesVault() {
             active: true,
             stage: `${prefix}${p.stage || 'Uploading local changes…'}`,
             percentage: scalePct(55 + Math.round(p.percentage * 0.43)),
-          })
+          }),
+        remoteManifest?.parsed
       );
 
       if (uploadRes.backedUpNotes.length > 0) {
         await applyDriveBackupUpdates(uploadRes.backedUpNotes);
+      }
+
+      if (uploadRes.backedUpNotes.length > 0 || pulledCount > 0 || !remoteManifest) {
+        const activeAfterMerge = notesRef.current.filter(n => !n.trash);
+        await writeDriveProfileManifest(token, backupRootId, {
+          profileId,
+          profileSlug,
+          rootBackupFolder,
+          updatedAt: Date.now(),
+          noteCount: activeAfterMerge.length,
+          files: activeAfterMerge.map(n => ({
+            id: n.id,
+            title: n.title,
+            notebook: n.notebook,
+            updatedAt: n.updatedAt,
+            rev: n.rev,
+            driveBackupFileId: n.driveBackupFileId,
+          })),
+        });
       }
 
       setLastDriveBackupAt(Date.now());
@@ -3006,11 +3108,23 @@ export function useNotesVault() {
   }, [executeGoogleDriveSyncWithMode, setSyncPaused, showToast]);
 
   // Multi-cloud sync execution + optional Secondary Mirror Backup
-  const triggerSync = useCallback(async () => {
+  const triggerSync = useCallback(async (options?: { scheduled?: boolean; bypassBulkConfirm?: boolean }) => {
     const cfg = syncConfigRef.current;
     const profileId = activeProfileIdRef.current;
     const profileSlug = activeProfileRef.current.slug;
     const syncMode = getEffectiveSyncMode(cfg);
+
+    if (options?.scheduled) {
+      if (
+        syncPausedRef.current ||
+        isSyncingRef.current ||
+        isBackingUpDriveRef.current ||
+        !isSyncTargetConfigured(cfg, profileId)
+      ) {
+        return;
+      }
+    }
+
     const activeNotes = notesRef.current.filter(n => !n.trash);
     const total = activeNotes.length;
 
@@ -3080,6 +3194,7 @@ export function useNotesVault() {
           setIsBackingUpDrive(true);
           try {
             const gRes = await executeGoogleDriveSyncWithMode(syncMode, effectiveConfig, {
+              bypassBulkConfirm: options?.bypassBulkConfirm,
               spanBasePct: basePct,
               spanPct,
               labelPrefix: targets.length > 1 ? `[${tIdx + 1}/${targets.length}]` : '',
@@ -3134,50 +3249,244 @@ export function useNotesVault() {
           adapter = firebaseAdapter;
         }
 
-        // If syncing with Firestore (non-E2EE), check for newer remote notes
-        const skippedUploadIds = new Set<string>();
-        if (target === 'firebase' && !runConfig.e2eeEnabled) {
-          const remoteFiles = await adapter.listFiles(runConfig);
-          const notesToUpdateLocally: Note[] = [];
-          for (const rf of remoteFiles) {
-            if (!rf.content || rf.path.endsWith('.enc')) continue;
-            const parts = rf.path.split('/');
-            const rawTitle = (parts.pop() || rf.path).replace(/\.md$/i, '');
-            const rawNotebook = parts.join('/') || '';
-            const parsed = parseMarkdownToNote(rf.content, rawTitle, rawNotebook, 'firebase', rf.updatedAt);
-            const localMatch = activeNotes.find(
-              n =>
-                n.id === parsed.id ||
-                (n.title.trim().toLowerCase() === parsed.title.trim().toLowerCase() &&
-                  n.notebook.trim().toLowerCase() === parsed.notebook.trim().toLowerCase())
+        const remoteFiles = await adapter.listFiles(runConfig);
+        const manifestFile = remoteFiles.find(rf => rf.path === 'manifest.json');
+        let parsedRemoteManifest: {
+          files?: { id: string; title: string; notebook: string; updatedAt: number; rev: number }[];
+        } | null = null;
+        if (manifestFile?.content) {
+          try {
+            parsedRemoteManifest = JSON.parse(manifestFile.content);
+          } catch {
+            parsedRemoteManifest = null;
+          }
+        }
+
+        const remoteNoteFiles = remoteFiles.filter(rf => {
+          const clean = rf.path.replace(/\\/g, '/').toLowerCase();
+          if (clean === 'manifest.json' || /^manifest\.backup-.*\.json$/.test(clean)) return false;
+          return clean.endsWith('.md') || clean.endsWith('.enc');
+        });
+
+        const parsedRemoteNotes: { path: string; note: Note }[] = [];
+        for (const rf of remoteNoteFiles) {
+          let rawText = rf.content || '';
+          if (!rawText) continue;
+          if (rf.path.endsWith('.enc')) {
+            if (!runConfig.e2eeEnabled || !runConfig.e2eePassphrase) continue;
+            try {
+              rawText = await decryptData(rawText, runConfig.e2eePassphrase);
+            } catch {
+              continue;
+            }
+          }
+          const parts = rf.path.replace(/\\/g, '/').split('/');
+          const rawTitle = (parts.pop() || rf.path).replace(/\.(md|enc)$/i, '');
+          const rawNotebook = parts.join('/') || '';
+          const parsed = parseMarkdownToNote(rawText, rawTitle, rawNotebook, target, rf.updatedAt);
+          parsedRemoteNotes.push({ path: rf.path, note: parsed });
+        }
+
+        const makeNotePathKey = (nb: string, title: string) =>
+          `${(nb || '').trim().toLowerCase()}:::${(title || 'Untitled Note').trim().toLowerCase()}`;
+
+        if (syncMode === 'pull') {
+          const remoteKeySet = new Set(
+            parsedRemoteNotes.map(r => makeNotePathKey(r.note.notebook, r.note.title))
+          );
+          const remoteIdSet = new Set(parsedRemoteNotes.map(r => r.note.id));
+          const staleLocalNotes = activeNotes.filter(
+            n => !remoteIdSet.has(n.id) && !remoteKeySet.has(makeNotePathKey(n.notebook, n.title))
+          );
+
+          if (exceedsBulkDeleteThreshold(staleLocalNotes.length) && !options?.bypassBulkConfirm) {
+            setSyncPaused(true, { silent: true });
+            pendingBulkDeleteActionRef.current = async () => {
+              await triggerSync({ bypassBulkConfirm: true });
+            };
+            setBulkDeletePrompt({
+              id: `bulk_${Date.now()}`,
+              target: 'Local Vault',
+              deleteCount: staleLocalNotes.length,
+              mode: 'pull',
+              summary: `Pull from ${adapter.name} found ${parsedRemoteNotes.length} remote note(s) and is about to remove ${staleLocalNotes.length} local note(s).`,
+            });
+            setSyncProgress(IDLE_SYNC_PROGRESS);
+            return;
+          }
+
+          if (parsedRemoteNotes.length > 0) {
+            await importNotesBatch(
+              parsedRemoteNotes.map(r => r.note),
+              {
+                source:
+                  target === 'local' || target === 'gdrive' || target === 'firebase'
+                    ? target
+                    : 'cloud',
+              }
             );
-            if (localMatch && rf.updatedAt > localMatch.updatedAt + 5000) {
+          }
+
+          const activeDb = dbRef.current || db;
+          if (staleLocalNotes.length > 0 && activeDb) {
+            const staleIds = new Set(staleLocalNotes.map(s => s.id));
+            const tx = activeDb.transaction('notes', 'readwrite');
+            for (const stale of staleLocalNotes) {
+              await saveNoteVersionSnapshot(activeDb, stale, 'pre-sync', false);
+              await tx.store.delete(stale.id);
+            }
+            await tx.done;
+            const remaining = notesRef.current.filter(n => !staleIds.has(n.id));
+            notesRef.current = remaining;
+            setNotes(remaining);
+            setOpenTabs(prev => prev.filter(id => !staleIds.has(id)));
+          }
+
+          syncedLabels.push(`${adapter.name} (pulled ${parsedRemoteNotes.length})`);
+          continue;
+        }
+
+        // Merge & Push modes: check remote deletions & delta uploads
+        const localById = new Map<string, Note>(activeNotes.map(n => [n.id, n]));
+        const localByKey = new Map<string, Note>(
+          activeNotes.map(n => [makeNotePathKey(n.notebook, n.title), n])
+        );
+        const remoteMetaByKey = new Map<string, { rev: number; updatedAt: number }>();
+        const remoteMetaById = new Map<string, { rev: number; updatedAt: number }>();
+        for (const r of parsedRemoteNotes) {
+          remoteMetaById.set(r.note.id, { rev: r.note.rev || 1, updatedAt: r.note.updatedAt || 0 });
+          remoteMetaByKey.set(makeNotePathKey(r.note.notebook, r.note.title), {
+            rev: r.note.rev || 1,
+            updatedAt: r.note.updatedAt || 0,
+          });
+        }
+        if (parsedRemoteManifest?.files) {
+          for (const mf of parsedRemoteManifest.files) {
+            if (!remoteMetaById.has(mf.id)) {
+              remoteMetaById.set(mf.id, { rev: mf.rev || 1, updatedAt: mf.updatedAt || 0 });
+            }
+            const k = makeNotePathKey(mf.notebook, mf.title);
+            if (!remoteMetaByKey.has(k)) {
+              remoteMetaByKey.set(k, { rev: mf.rev || 1, updatedAt: mf.updatedAt || 0 });
+            }
+          }
+        }
+
+        const staleRemoteFiles =
+          syncMode === 'push'
+            ? remoteNoteFiles.filter(rf => {
+                const parsedEntry = parsedRemoteNotes.find(p => p.path === rf.path);
+                if (!parsedEntry) return false;
+                return (
+                  !localById.has(parsedEntry.note.id) &&
+                  !localByKey.has(makeNotePathKey(parsedEntry.note.notebook, parsedEntry.note.title))
+                );
+              })
+            : [];
+
+        if (syncMode === 'push' && staleRemoteFiles.length > 0 && !options?.bypassBulkConfirm) {
+          setSyncPaused(true, { silent: true });
+          pendingBulkDeleteActionRef.current = async () => {
+            await triggerSync({ bypassBulkConfirm: true });
+          };
+          setBulkDeletePrompt({
+            id: `bulk_${Date.now()}`,
+            target: adapter.name,
+            deleteCount: staleRemoteFiles.length,
+            mode: 'push',
+            summary: `Push Local → ${adapter.name} will remove ${staleRemoteFiles.length} stale remote note${
+              staleRemoteFiles.length === 1 ? '' : 's'
+            }.`,
+          });
+          setSyncProgress(IDLE_SYNC_PROGRESS);
+          return;
+        }
+
+        const skippedUploadIds = new Set<string>();
+        if (syncMode === 'merge' && parsedRemoteNotes.length > 0) {
+          const notesToUpdateLocally: Note[] = [];
+          for (const { note: parsed } of parsedRemoteNotes) {
+            const localMatch =
+              localById.get(parsed.id) || localByKey.get(makeNotePathKey(parsed.notebook, parsed.title));
+            if (!localMatch) {
+              notesToUpdateLocally.push(parsed);
+            } else if (
+              parsed.rev > localMatch.rev ||
+              (parsed.rev === localMatch.rev && parsed.updatedAt > localMatch.updatedAt + 2000)
+            ) {
               notesToUpdateLocally.push({
+                ...localMatch,
                 ...parsed,
                 id: localMatch.id,
-                rev: Math.max(localMatch.rev + 1, parsed.rev),
+                rev: Math.max(localMatch.rev, parsed.rev) + 1,
               });
               skippedUploadIds.add(localMatch.id);
             }
           }
           if (notesToUpdateLocally.length > 0) {
-            await importNotesBatch(notesToUpdateLocally, { source: 'firebase' });
+            await importNotesBatch(notesToUpdateLocally, {
+              source:
+                target === 'local' || target === 'gdrive' || target === 'firebase'
+                  ? target
+                  : 'cloud',
+            });
           }
         }
 
-        for (let i = 0; i < activeNotes.length; i++) {
-          const note = activeNotes[i];
-          if (skippedUploadIds.has(note.id)) continue;
-          const pct = basePct + Math.round(((i + 1) / Math.max(1, total)) * spanPct);
+        const deltaNotesToUpload = activeNotes.filter(note => {
+          if (skippedUploadIds.has(note.id)) return false;
+          const remoteMeta =
+            remoteMetaById.get(note.id) ||
+            remoteMetaByKey.get(makeNotePathKey(note.notebook, note.title));
+          if (!remoteMeta) return true;
+          const localRev = note.rev || 1;
+          return localRev > remoteMeta.rev || note.updatedAt > remoteMeta.updatedAt + 2000;
+        });
+
+        const willMutateRemote = deltaNotesToUpload.length > 0 || staleRemoteFiles.length > 0;
+
+        // Pre-Push Safeguard: save manifest.backup-<YYYYMMDD-HHMM>.json before modifying/deleting files
+        if (willMutateRemote && target !== 'firebase' && (manifestFile?.content || remoteNoteFiles.length > 0)) {
+          const snapshotContent =
+            manifestFile?.content ||
+            JSON.stringify(
+              {
+                profileId,
+                profileSlug,
+                rootBackupFolder: resolveBackupRootFolderName(runConfig),
+                updatedAt: Date.now(),
+                noteCount: parsedRemoteNotes.length,
+                files: parsedRemoteNotes.map(r => ({
+                  id: r.note.id,
+                  title: r.note.title,
+                  notebook: r.note.notebook,
+                  updatedAt: r.note.updatedAt,
+                  rev: r.note.rev,
+                })),
+              },
+              null,
+              2
+            );
+          await adapter.uploadFile(runConfig, {
+            path: formatManifestBackupFilename(),
+            content: snapshotContent,
+            updatedAt: Date.now(),
+            rev: '1',
+          });
+        }
+
+        for (let i = 0; i < deltaNotesToUpload.length; i++) {
+          const note = deltaNotesToUpload[i];
+          const pct = basePct + Math.round(((i + 1) / Math.max(1, deltaNotesToUpload.length)) * spanPct);
           setSyncProgress({
             active: true,
             phase: 'uploading',
             stage:
               targets.length > 1
-                ? `[${tIdx + 1}/${targets.length}] ${adapter.name} (${i + 1}/${total})…`
-                : `Syncing to ${adapter.name} (${i + 1}/${total})…`,
+                ? `[${tIdx + 1}/${targets.length}] ${adapter.name} (${i + 1}/${deltaNotesToUpload.length})…`
+                : `Delta upload to ${adapter.name} (${i + 1}/${deltaNotesToUpload.length})…`,
             current: i + 1,
-            total,
+            total: deltaNotesToUpload.length,
             percentage: Math.min(99, pct),
             message: `${adapter.name}: ${note.title}`,
           });
@@ -3204,7 +3513,11 @@ export function useNotesVault() {
           }
         }
 
-        if (target !== 'firebase') {
+        for (const stale of staleRemoteFiles) {
+          await adapter.deleteFile(runConfig, stale.path);
+        }
+
+        if (target !== 'firebase' && (willMutateRemote || !manifestFile)) {
           const manifestPayload = {
             profileId,
             profileSlug,
@@ -3227,7 +3540,7 @@ export function useNotesVault() {
           });
         }
 
-        syncedLabels.push(adapter.name);
+        syncedLabels.push(`${adapter.name} (${deltaNotesToUpload.length} delta)`);
       }
 
       const summary =
@@ -3235,8 +3548,9 @@ export function useNotesVault() {
           ? syncedLabels[0]
           : syncedLabels.length > 1
           ? `Synced ${total} note(s) (${syncedLabels.join(' + ')}).`
-          : `Synced ${total} note(s) to ${syncedLabels[0] || 'sync target'}.`;
+          : `Synced vault (${syncedLabels[0] || 'sync target'}).`;
 
+      setLastSyncCompletedAt(Date.now());
       setSyncProgress({
         active: false,
         phase: 'done',
@@ -3246,7 +3560,9 @@ export function useNotesVault() {
         percentage: 100,
         message: summary,
       });
-      showToast(summary);
+      if (!options?.scheduled) {
+        showToast(summary);
+      }
     } catch (err) {
       console.error('Sync failed:', err);
       const expired = isDriveAuthExpiredError(err);
@@ -3272,8 +3588,9 @@ export function useNotesVault() {
       showToast(msg, 'info');
     } finally {
       setIsSyncing(false);
+      setLastSyncCompletedAt(Date.now());
     }
-  }, [importNotesBatch, executeGoogleDriveSyncWithMode, setSyncPaused, showToast]);
+  }, [db, importNotesBatch, executeGoogleDriveSyncWithMode, setSyncPaused, showToast]);
 
   const safeResetVaultForFreshImport = useCallback(async (): Promise<{
     exportedCount: number;
@@ -3282,7 +3599,7 @@ export function useNotesVault() {
     // Step 1: Automatically pause cloud sync immediately so Google Drive is untouched
     setSyncPaused(true, { silent: true });
 
-    // Step 2: Export an automatic emergency .zip backup of current vault
+    // Step 2: Export an automatic emergency .zip backup of current vault (including images + manifest)
     const currentNotes = notesRef.current;
     const now = new Date();
     const pad = (n: number) => n.toString().padStart(2, '0');
@@ -3290,7 +3607,7 @@ export function useNotesVault() {
       now.getDate()
     )}_${pad(now.getHours())}${pad(now.getMinutes())}.zip`;
 
-    const blob = await exportVaultZip(currentNotes);
+    const blob = await exportActiveVaultZip(activeProfileRef.current, currentNotes);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -4134,8 +4451,47 @@ export function useNotesVault() {
     [showToast, switchProfile]
   );
 
-  const triggerSyncRef = useRef<() => Promise<void>>(triggerSync);
+  const triggerSyncRef = useRef<(options?: { scheduled?: boolean; bypassBulkConfirm?: boolean }) => Promise<void>>(triggerSync);
   triggerSyncRef.current = triggerSync;
+
+  useEffect(() => {
+    const intervalMinutes = normalizeSyncIntervalMinutes(
+      syncConfig.syncIntervalMinutes,
+      syncConfig.autoSync
+    );
+    const targetReady = isSyncTargetConfigured(syncConfig, activeProfileId);
+    if (intervalMinutes === 0 || syncPaused || driveSessionExpired || !targetReady) {
+      setNextAutoSyncAt(null);
+      return;
+    }
+
+    const delayMs = intervalMinutes * 60_000;
+    const targetAt = Date.now() + delayMs;
+    setNextAutoSyncAt(targetAt);
+
+    const timerId = window.setTimeout(() => {
+      void triggerSyncRef.current({ scheduled: true });
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timerId);
+    };
+  }, [
+    syncConfig.autoSync,
+    syncConfig.syncIntervalMinutes,
+    syncConfig.target,
+    syncConfig.gdriveAccessToken,
+    syncConfig.oneDriveAccessToken,
+    syncConfig.dropboxAccessToken,
+    syncConfig.webdavUrl,
+    syncConfig.s3Endpoint,
+    syncConfig.s3Bucket,
+    syncConfig.localFolderPath,
+    syncPaused,
+    driveSessionExpired,
+    activeProfileId,
+    lastSyncCompletedAt,
+  ]);
 
   const applyExternalNoteUpdate = useCallback(
     (incomingNote: Note, targetProfileId?: string) => {
@@ -4320,6 +4676,7 @@ export function useNotesVault() {
     syncPaused,
     setSyncPaused,
     toggleSyncPaused,
+    nextAutoSyncAt,
     bulkDeletePrompt,
     approveBulkDeletePrompt,
     cancelBulkDeletePrompt,

@@ -34,6 +34,8 @@ import {
   ArrowLeftRight,
   ArrowUpRight,
   ArrowDownLeft,
+  Clock,
+  RotateCcw,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -57,10 +59,15 @@ import {
 import {
   exportActiveVaultZip,
   exportAllProfilesZip,
-  exportVaultZip,
-  importVaultZip,
   smartImportZip,
 } from '../services/sync/zipBackup';
+import {
+  ALLOWED_AUTO_SYNC_INTERVALS,
+  getEffectiveSyncMode,
+  isSyncTargetConfigured,
+  normalizeSyncIntervalMinutes,
+} from '../services/sync/syncGuardrails';
+import { AutoSyncCountdown } from './AutoSyncCountdown';
 import { closeProfileDatabase, openProfileDatabase } from '../services/localVault';
 import {
   DriveBrowseFile,
@@ -143,6 +150,8 @@ interface SyncSettingsModalProps {
   onToggleSyncPaused?: () => void;
   driveSessionExpired?: boolean;
   onReconnectGoogleDrive?: () => Promise<void>;
+  nextAutoSyncAt?: number | null;
+  onSafeResetVault?: () => Promise<{ exportedCount: number; backupFilename: string }>;
 }
 
 export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
@@ -163,6 +172,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onUpdateSyncProgress,
   notes,
   onImportNotes,
+  onOpenImportAppsModal,
   editorPrefs,
   onUpdateEditorPrefs,
   onCleanDuplicatesNow,
@@ -171,6 +181,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onToggleSyncPaused,
   driveSessionExpired = false,
   onReconnectGoogleDrive,
+  nextAutoSyncAt = null,
+  onSafeResetVault,
 }) => {
   const activeProfileId = activeProfile?.id;
   const [config, setConfig] = useState<SyncConfig>(syncConfig);
@@ -213,6 +225,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
   const [testDetailMessage, setTestDetailMessage] = useState<string | null>(null);
   const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
+  const [showSafeResetConfirm, setShowSafeResetConfirm] = useState<boolean>(false);
+  const [isResettingVault, setIsResettingVault] = useState<boolean>(false);
 
   useEffect(() => {
     setConfig(syncConfig);
@@ -383,10 +397,30 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
         clientId,
       });
 
+      const hadExistingToken =
+        provider === 'onedrive'
+          ? Boolean(config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId))
+          : Boolean(config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId));
+      const nextInterval = normalizeSyncIntervalMinutes(config.syncIntervalMinutes, true) || 10;
+
       const updated: SyncConfig =
         provider === 'onedrive'
-          ? { ...config, oneDriveAccessToken: res.accessToken, oneDriveClientId: res.clientId }
-          : { ...config, dropboxAccessToken: res.accessToken, dropboxClientId: res.clientId };
+          ? {
+              ...config,
+              oneDriveAccessToken: res.accessToken,
+              oneDriveClientId: res.clientId,
+              syncMode: hadExistingToken ? getEffectiveSyncMode(config) : 'pull',
+              autoSync: hadExistingToken ? config.autoSync !== false : true,
+              syncIntervalMinutes: hadExistingToken ? config.syncIntervalMinutes ?? nextInterval : nextInterval,
+            }
+          : {
+              ...config,
+              dropboxAccessToken: res.accessToken,
+              dropboxClientId: res.clientId,
+              syncMode: hadExistingToken ? getEffectiveSyncMode(config) : 'pull',
+              autoSync: hadExistingToken ? config.autoSync !== false : true,
+              syncIntervalMinutes: hadExistingToken ? config.syncIntervalMinutes ?? nextInterval : nextInterval,
+            };
 
       setConfig(updated);
       onUpdateSyncConfig(updated);
@@ -479,6 +513,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const connectDriveFolderImmediately = async (token: string) => {
     const rootFolder = resolveBackupRootFolderName(config);
     const resolved = await ensureProfileDriveBackupFolder(token, rootFolder, activeProfileSlug);
+    const isNewDriveConnection = !config.driveBackupFolderId;
+    const defaultInterval = normalizeSyncIntervalMinutes(config.syncIntervalMinutes, true) || 10;
     const nextCfg: SyncConfig = {
       ...config,
       rootBackupFolder: rootFolder,
@@ -486,6 +522,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       driveBackupFolderId: resolved.profileFolderId,
       driveBackupProfileKey: resolved.fullPathLabel,
       gdriveAccessToken: token,
+      syncMode: isNewDriveConnection ? 'pull' : getEffectiveSyncMode(config),
+      autoSync: isNewDriveConnection ? true : config.autoSync !== false,
+      syncIntervalMinutes: isNewDriveConnection
+        ? defaultInterval
+        : config.syncIntervalMinutes ?? defaultInterval,
     };
     setConfig(nextCfg);
     onUpdateSyncConfig(nextCfg);
@@ -1566,7 +1607,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               secondaryTarget !== 'none' &&
               secondaryTarget !== config.target;
 
-            const activeSyncMode: SyncMode = config.syncMode || 'merge';
+            const activeSyncMode: SyncMode = getEffectiveSyncMode(config);
+            const effectiveInterval = normalizeSyncIntervalMinutes(
+              config.syncIntervalMinutes,
+              config.autoSync
+            );
+            const targetConfigured = isSyncTargetConfigured(config, activeProfileId);
 
             return (
               <div className="space-y-4">
@@ -1606,18 +1652,45 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   </div>
                 )}
 
-                {/* Explicit Sync Mode Selector */}
+                {/* Explicit Sync Mode Selector — Pull-First Safe Default */}
                 <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-white flex items-center gap-1.5">
                       <ShieldAlert size={15} className="text-cyan-400" />
-                      Sync Direction &amp; Safety Mode (for Sync Now)
+                      Sync Direction &amp; Safety Mode (for Sync Now &amp; Auto-Sync)
                     </div>
                     <span className="text-[10px] text-zinc-400">
-                      Bulk-Delete Guardrail active (&gt;5 deletes require approval)
+                      Pre-push <code className="text-zinc-300">manifest.backup</code> &amp; &gt;5 bulk-delete guardrail active
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = { ...config, syncMode: 'pull' as SyncMode };
+                        setConfig(updated);
+                        onUpdateSyncConfig(updated);
+                      }}
+                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
+                        activeSyncMode === 'pull'
+                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
+                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="font-semibold text-[11px] flex items-center justify-between gap-1">
+                        <span className="flex items-center gap-1.5">
+                          <ArrowDownLeft size={13} className="text-amber-400 shrink-0" />
+                          Pull Drive → Local
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 text-[9px] font-semibold">
+                          Safe Default
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-zinc-400 leading-snug">
+                        Safe Restore. Restores cloud notes to local IndexedDB without overwriting remote files.
+                      </p>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => {
@@ -1636,7 +1709,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         Two-Way Merge
                       </div>
                       <p className="text-[10px] text-zinc-400 leading-snug">
-                        Default. Additive merge using rev &amp; timestamps with safe Conflict copies.
+                        Additive merge using <code className="text-zinc-300">rev</code> &amp; timestamps with safe Conflict copies.
                       </p>
                     </button>
 
@@ -1658,32 +1731,67 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         Push Local → Drive
                       </div>
                       <p className="text-[10px] text-zinc-400 leading-snug">
-                        Overwrite cloud with local vault. Confirms before trashing stale Drive files.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const updated = { ...config, syncMode: 'pull' as SyncMode };
-                        setConfig(updated);
-                        onUpdateSyncConfig(updated);
-                      }}
-                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
-                        activeSyncMode === 'pull'
-                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
-                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
-                      }`}
-                    >
-                      <div className="font-semibold text-[11px] flex items-center gap-1.5">
-                        <ArrowDownLeft size={13} className="text-amber-400 shrink-0" />
-                        Pull Drive → Local
-                      </div>
-                      <p className="text-[10px] text-zinc-400 leading-snug">
-                        Overwrite local IndexedDB to match NoteNotes_Backup exactly.
+                        Snapshots <code className="text-zinc-300">manifest.backup</code> first, then syncs deltas &amp; confirms deletes.
                       </p>
                     </button>
                   </div>
+                </div>
+
+                {/* User-Configurable Scheduled Auto-Sync Cadence & Delta Uploads */}
+                <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Clock size={15} className="text-cyan-400" />
+                      Scheduled Auto-Sync Interval
+                    </div>
+                    <AutoSyncCountdown
+                      nextAutoSyncAt={nextAutoSyncAt}
+                      intervalMinutes={effectiveInterval}
+                      syncPaused={syncPaused}
+                      isConfigured={targetConfigured}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {ALLOWED_AUTO_SYNC_INTERVALS.map(minutes => {
+                      const isSelected = effectiveInterval === minutes;
+                      const label =
+                        minutes === 0
+                          ? 'Manual Only'
+                          : minutes === 10
+                          ? 'Every 10 min'
+                          : `Every ${minutes} min`;
+                      return (
+                        <button
+                          key={minutes}
+                          type="button"
+                          onClick={() => {
+                            const updated: SyncConfig = {
+                              ...config,
+                              autoSync: minutes > 0,
+                              syncIntervalMinutes: minutes,
+                            };
+                            setConfig(updated);
+                            onUpdateSyncConfig(updated);
+                          }}
+                          className={`px-2.5 py-2 rounded-lg border text-[11px] font-medium transition flex items-center justify-between gap-1 ${
+                            isSelected
+                              ? 'bg-cyan-600/15 border-cyan-500 text-white'
+                              : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                          }`}
+                        >
+                          <span>{label}</span>
+                          {minutes === 10 && (
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9px] text-cyan-300 font-semibold">
+                              Default
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-zinc-400">
+                    Delta-only uploads compare note <code className="text-zinc-300">rev</code> &amp; <code className="text-zinc-300">updatedAt</code> so unchanged notes are skipped. Empty local vaults never delete remote cloud notes.
+                  </p>
                 </div>
 
                 {/* Customizable Root Backup Folder + Isolated Profile Subfolder */}
@@ -1740,7 +1848,23 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                   <select
                     value={config.target === 'none' ? 'local' : config.target}
                     onChange={e => {
-                      setConfig({ ...config, target: e.target.value as SyncTargetType });
+                      const nextTarget = e.target.value as SyncTargetType;
+                      const switchingToCloud =
+                        nextTarget !== 'local' &&
+                        nextTarget !== 'none' &&
+                        (config.target === 'local' || config.target === 'none');
+                      setConfig({
+                        ...config,
+                        target: nextTarget,
+                        ...(switchingToCloud
+                          ? {
+                              syncMode: 'pull' as SyncMode,
+                              autoSync: true,
+                              syncIntervalMinutes:
+                                normalizeSyncIntervalMinutes(config.syncIntervalMinutes, true) || 10,
+                            }
+                          : {}),
+                      });
                       setTestStatus('idle');
                       setTestDetailMessage(null);
                       setDriveError(null);
@@ -2402,6 +2526,67 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             </div>
           </div>
           )}
+
+          {/* Safe Vault Reset & Fresh Import Wizard */}
+          {activeTab === 'security' && onSafeResetVault && (
+            <div className="bg-zinc-950/60 p-4 rounded-xl border border-amber-500/30 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-white">
+                  <RotateCcw size={15} className="text-amber-400" />
+                  Safe Vault Reset &amp; Fresh Import Wizard
+                </div>
+                {!showSafeResetConfirm && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSafeResetConfirm(true)}
+                    disabled={isSyncing || isResettingVault}
+                    className="bg-amber-600/20 hover:bg-amber-600/30 border border-amber-500/40 text-amber-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  >
+                    <RotateCcw size={13} /> Reset &amp; Re-Import
+                  </button>
+                )}
+              </div>
+              <p className="text-zinc-400 leading-relaxed">
+                Cleanly start over on this vault without risking cloud data: (1) pauses background sync, (2) downloads an emergency <code className="text-cyan-300">.zip</code> backup, and (3) clears local IndexedDB before launching the Universal Importer.
+              </p>
+              {showSafeResetConfirm && (
+                <div className="bg-zinc-900 border border-amber-500/40 rounded-lg p-3 space-y-2.5">
+                  <div className="text-amber-200 font-medium">
+                    Confirm Safe Reset for &ldquo;{currentProfile.name}&rdquo; ({notes.filter(n => !n.trash).length} active local notes)?
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowSafeResetConfirm(false)}
+                      disabled={isResettingVault}
+                      className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 transition"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isResettingVault}
+                      onClick={async () => {
+                        setIsResettingVault(true);
+                        try {
+                          await onSafeResetVault();
+                          setShowSafeResetConfirm(false);
+                          onClose();
+                          onOpenImportAppsModal?.();
+                        } finally {
+                          setIsResettingVault(false);
+                        }
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5 transition"
+                    >
+                      {isResettingVault ? <RefreshCw size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                      {isResettingVault ? 'Backing up & resetting...' : 'Pause Sync, Export ZIP & Reset'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="p-4 border-t border-zinc-800 flex items-center justify-between bg-zinc-900/80">
@@ -2417,9 +2602,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             {isSyncing
               ? `Syncing (${syncProgress.percentage}%)`
               : `Sync Now (${
-                  (config.syncMode || 'merge') === 'push'
+                  getEffectiveSyncMode(config) === 'push'
                     ? 'Push'
-                    : (config.syncMode || 'merge') === 'pull'
+                    : getEffectiveSyncMode(config) === 'pull'
                     ? 'Pull'
                     : 'Merge'
                 })`}

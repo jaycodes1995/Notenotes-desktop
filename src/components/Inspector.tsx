@@ -11,6 +11,7 @@ interface InspectorProps {
   onSelectNoteByTitle: (title: string) => void;
   onJumpToHeading: (headingText: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
+  width?: number;
 }
 
 export const Inspector: React.FC<InspectorProps> = ({
@@ -22,6 +23,7 @@ export const Inspector: React.FC<InspectorProps> = ({
   onSelectNoteByTitle,
   onJumpToHeading,
   onOpenStatsModal,
+  width = 280,
 }) => {
   // Throttle note text parsing by 250ms to keep typing buttery smooth
   const [debouncedContent, setDebouncedContent] = useState<string>(() => activeNote?.content || '');
@@ -90,7 +92,10 @@ export const Inspector: React.FC<InspectorProps> = ({
         className="md:hidden fixed inset-0 bg-black/60 z-30"
         aria-hidden="true"
       />
-      <div className="fixed inset-y-0 right-0 z-40 md:static md:z-auto w-72 max-w-[85vw] bg-zinc-900 border-l border-zinc-800 flex flex-col h-full text-zinc-300 text-xs select-none shadow-2xl md:shadow-none">
+      <div
+        style={{ '--inspector-width': `${width}px` } as React.CSSProperties}
+        className="fixed inset-y-0 right-0 z-40 md:static md:z-auto w-72 md:w-[var(--inspector-width)] max-w-[85vw] md:max-w-none overflow-hidden bg-zinc-900 border-l border-zinc-800 flex flex-col h-full text-zinc-300 text-xs select-none shrink-0 shadow-2xl md:shadow-none"
+      >
         {/* Inspector Header — 44px continuous border */}
         <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between font-semibold text-white shrink-0">
           <span className="flex items-center gap-1.5"><FileText size={14} className="text-cyan-400" /> Note Inspector</span>

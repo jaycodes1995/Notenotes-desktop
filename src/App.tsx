@@ -1,9 +1,11 @@
-import React, { useEffect, useCallback, useState } from 'react';
+import React, { useEffect, useCallback, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, CloudDownload, Download, Info, Lock, PauseCircle, RefreshCw, Unlock, X } from 'lucide-react';
 import { useNotesVault } from './hooks/useNotesVault';
+import { usePaneWidths } from './hooks/usePaneWidths';
 import { Sidebar } from './components/Sidebar';
 import { EditorArea } from './components/EditorArea';
 import { Inspector } from './components/Inspector';
+import { ResizeHandle } from './components/ResizeHandle';
 import { CommandPalette } from './components/CommandPalette';
 import { TaskAggregatorModal } from './components/TaskAggregatorModal';
 import { SyncSettingsModal } from './components/SyncSettingsModal';
@@ -32,6 +34,19 @@ export default function App() {
   }, []);
 
   const vault = useNotesVault();
+  const {
+    widths,
+    setSidebarWidth,
+    setNoteListWidth,
+    setInspectorWidth,
+    setSplitRatio,
+    resetSidebarWidth,
+    resetNoteListWidth,
+    resetInspectorWidth,
+    resetSplitRatio,
+  } = usePaneWidths();
+  const sidebarDragStartWidthRef = useRef<number>(widths.sidebarWidth);
+  const inspectorDragStartWidthRef = useRef<number>(widths.inspectorWidth);
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
   const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
@@ -198,7 +213,7 @@ export default function App() {
         onOpenSyncModal={() => vault.setIsSyncModalOpen(true)} onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
         onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)} onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
-        onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)} onTriggerSync={vault.triggerSync}
+        onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)} onTriggerSync={() => void vault.triggerSync()}
         isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} onDismissSyncProgress={vault.dismissSyncProgress}
         driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
         syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
@@ -208,7 +223,22 @@ export default function App() {
         onSelectProfile={handleSidebarSelectProfile}
         onOpenProfileModal={() => vault.setIsProfileModalOpen(true)}
         onOpenQuickNote={handleOpenQuickNote}
+        nextAutoSyncAt={vault.nextAutoSyncAt}
+        width={widths.sidebarWidth}
       />
+      {vault.isSidebarOpen && (
+        <ResizeHandle
+          ariaLabel="Resize notebook sidebar"
+          title="Drag to resize sidebar · Double-click to reset (240px)"
+          onDragStart={() => {
+            sidebarDragStartWidthRef.current = widths.sidebarWidth;
+          }}
+          onDrag={(deltaX) => {
+            setSidebarWidth(sidebarDragStartWidthRef.current + deltaX);
+          }}
+          onDoubleClick={resetSidebarWidth}
+        />
+      )}
       <EditorArea
         profileId={vault.activeProfileId}
         notes={vault.notes} filteredNotes={vault.filteredNotes} notebooks={vault.notebooks}
@@ -239,13 +269,33 @@ export default function App() {
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs} shortcuts={vault.shortcuts}
         hotstrings={vault.hotstrings} customHotstrings={vault.customHotstrings} onTriggerActionById={runActionById}
+        noteListWidth={widths.noteListWidth}
+        onResizeNoteList={setNoteListWidth}
+        onResetNoteListWidth={resetNoteListWidth}
+        splitRatio={widths.splitRatio}
+        onResizeSplitRatio={setSplitRatio}
+        onResetSplitRatio={resetSplitRatio}
       />
+      {vault.isInspectorOpen && vault.activeNote && (
+        <ResizeHandle
+          ariaLabel="Resize inspector panel"
+          title="Drag to resize inspector · Double-click to reset (280px)"
+          onDragStart={() => {
+            inspectorDragStartWidthRef.current = widths.inspectorWidth;
+          }}
+          onDrag={(deltaX) => {
+            setInspectorWidth(inspectorDragStartWidthRef.current - deltaX);
+          }}
+          onDoubleClick={resetInspectorWidth}
+        />
+      )}
       <Inspector
         isOpen={vault.isInspectorOpen} onToggleOpen={() => vault.setIsInspectorOpen(false)}
         activeNote={vault.activeNote} outgoingWikilinks={vault.outgoingWikilinks}
         incomingBacklinks={vault.incomingBacklinks} onSelectNoteByTitle={handleSelectNoteByTitle}
         onJumpToHeading={(text, lineIndex) => setJumpToHeadingRequest({ text, lineIndex, nonce: Date.now() })}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
+        width={widths.inspectorWidth}
       />
       <CommandPalette
         isOpen={vault.isCommandPaletteOpen} onClose={() => vault.setIsCommandPaletteOpen(false)}
@@ -293,6 +343,8 @@ export default function App() {
         onToggleSyncPaused={vault.toggleSyncPaused}
         driveSessionExpired={vault.driveSessionExpired}
         onReconnectGoogleDrive={vault.reconnectGoogleDrive}
+        nextAutoSyncAt={vault.nextAutoSyncAt}
+        onSafeResetVault={vault.safeResetVaultForFreshImport}
       />
       <ProfileSwitcherModal
         isOpen={vault.isProfileModalOpen}

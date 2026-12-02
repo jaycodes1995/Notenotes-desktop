@@ -220,7 +220,7 @@ export interface DriveBackupStatus {
 
 export interface BulkDeletePromptState {
   id: string;
-  target: 'Google Drive' | 'Local Vault';
+  target: string;
   deleteCount: number;
   mode: SyncMode;
   summary: string;

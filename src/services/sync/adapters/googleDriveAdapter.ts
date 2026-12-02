@@ -20,6 +20,7 @@ import {
   resolveProfileRemoteBasePath,
   resolveProfileSlugFromConfig,
 } from '../../profileManager';
+import { formatManifestBackupFilename } from '../syncGuardrails';
 
 interface DriveFileEntry {
   id: string;
@@ -1427,19 +1428,57 @@ export interface DriveBackupResult {
  * - Uses POST ?uploadType=multipart when `driveBackupFileId` is missing and stores the returned `id`.
  * - Uses PATCH /{driveBackupFileId}?uploadType=multipart in-place when `driveBackupFileId` already exists.
  */
+export interface RemoteDriveManifestFileEntry {
+  id: string;
+  title: string;
+  notebook: string;
+  updatedAt: number;
+  rev: number;
+  driveBackupFileId?: string;
+}
+
+export interface RemoteDriveManifest {
+  profileId?: string;
+  profileSlug?: string;
+  rootBackupFolder?: string;
+  updatedAt: number;
+  noteCount: number;
+  files: RemoteDriveManifestFileEntry[];
+}
+
 export async function backupNotesToGoogleDrive(
   token: string,
   notes: Note[],
   rootFolderId: string,
   rootFolderName = DEFAULT_DRIVE_BACKUP_FOLDER,
-  onProgress?: (progress: SyncProgress) => void
+  onProgress?: (progress: SyncProgress) => void,
+  remoteManifest?: RemoteDriveManifest | null
 ): Promise<DriveBackupResult> {
-  const dirtyNotes = notes.filter(
-    n =>
-      !n.trash &&
-      !isHiddenNotebookPath(n.notebook) &&
-      (!n.driveBackupFileId || !n.lastBackedUpAt || n.updatedAt > n.lastBackedUpAt)
-  );
+  const manifestById = new Map<string, RemoteDriveManifestFileEntry>();
+  const manifestByDriveId = new Map<string, RemoteDriveManifestFileEntry>();
+  if (remoteManifest?.files) {
+    for (const entry of remoteManifest.files) {
+      if (entry.id) manifestById.set(entry.id, entry);
+      if (entry.driveBackupFileId) manifestByDriveId.set(entry.driveBackupFileId, entry);
+    }
+  }
+
+  const dirtyNotes = notes.filter(n => {
+    if (n.trash || isHiddenNotebookPath(n.notebook)) return false;
+    if (!n.driveBackupFileId || !n.lastBackedUpAt) return true;
+    const manifestEntry =
+      (n.driveBackupFileId ? manifestByDriveId.get(n.driveBackupFileId) : undefined) ||
+      manifestById.get(n.id);
+    if (manifestEntry) {
+      const localRev = n.rev || 1;
+      const remoteRev = manifestEntry.rev || 1;
+      if (localRev <= remoteRev && n.updatedAt <= Math.max(n.lastBackedUpAt, manifestEntry.updatedAt) + 1000) {
+        return false;
+      }
+      return true;
+    }
+    return n.updatedAt > n.lastBackedUpAt + 1000;
+  });
 
   if (dirtyNotes.length === 0) {
     return { backedUpNotes: [], failedCount: 0 };
@@ -1998,6 +2037,175 @@ export async function trashDriveFilesBatch(
   }
 
   return { trashedCount, failedCount };
+}
+
+async function findDriveFileInFolderByName(
+  token: string,
+  parentFolderId: string,
+  fileName: string
+): Promise<string | null> {
+  const q = encodeURIComponent(
+    `name = '${fileName.replace(/'/g, "\\'")}' and '${parentFolderId.replace(
+      /'/g,
+      "\\'"
+    )}' in parents and trashed = false`
+  );
+  const res = await fetchDriveWithRetry(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id)&pageSize=5&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+    token
+  );
+  if (res.status === 401) {
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
+  }
+  if (!res.ok) return null;
+  const data = await res.json();
+  return data.files?.[0]?.id || null;
+}
+
+async function upsertDriveJsonFile(
+  token: string,
+  parentFolderId: string,
+  fileName: string,
+  jsonContent: string,
+  existingFileId?: string | null
+): Promise<string> {
+  const targetId =
+    existingFileId !== undefined
+      ? existingFileId
+      : await findDriveFileInFolderByName(token, parentFolderId, fileName);
+
+  const buildForm = (metadata: Record<string, unknown>) => {
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+    form.append('file', new Blob([jsonContent], { type: 'application/json' }));
+    return form;
+  };
+
+  if (targetId) {
+    const patchRes = await fetchDriveWithRetry(
+      `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(
+        targetId
+      )}?uploadType=multipart&supportsAllDrives=true&fields=id`,
+      token,
+      () => ({
+        method: 'PATCH',
+        body: buildForm({ name: fileName, mimeType: 'application/json' }),
+      })
+    );
+    if (patchRes.status === 401) {
+      markGoogleDriveTokenExpired();
+      throw new DriveAuthExpiredError();
+    }
+    if (patchRes.ok) {
+      const data = await patchRes.json();
+      return (data.id as string) || targetId;
+    }
+    if (patchRes.status !== 404) {
+      const errText = await patchRes.text();
+      throw new Error(`Failed updating "${fileName}" on Google Drive (${patchRes.status}): ${errText}`);
+    }
+  }
+
+  const postRes = await fetchDriveWithRetry(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id',
+    token,
+    () => ({
+      method: 'POST',
+      body: buildForm({ name: fileName, mimeType: 'application/json', parents: [parentFolderId] }),
+    })
+  );
+  if (postRes.status === 401) {
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
+  }
+  if (!postRes.ok) {
+    const errText = await postRes.text();
+    throw new Error(`Failed creating "${fileName}" on Google Drive (${postRes.status}): ${errText}`);
+  }
+  const created = await postRes.json();
+  return created.id as string;
+}
+
+export async function readDriveProfileManifest(
+  token: string,
+  backupRootId: string
+): Promise<{ fileId: string; rawContent: string; parsed: RemoteDriveManifest | null } | null> {
+  const manifestId = await findDriveFileInFolderByName(token, backupRootId, 'manifest.json');
+  if (!manifestId) return null;
+  const res = await fetchDriveWithRetry(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      manifestId
+    )}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true`,
+    token
+  );
+  if (res.status === 401) {
+    markGoogleDriveTokenExpired();
+    throw new DriveAuthExpiredError();
+  }
+  if (!res.ok) return null;
+  const rawContent = await res.text();
+  let parsed: RemoteDriveManifest | null = null;
+  try {
+    parsed = JSON.parse(rawContent) as RemoteDriveManifest;
+  } catch {
+    parsed = null;
+  }
+  return { fileId: manifestId, rawContent, parsed };
+}
+
+/**
+ * Pre-Push Safeguard: Saves a dated remote backup copy of `manifest.json`
+ * (`manifest.backup-<YYYYMMDD-HHMM>.json`) inside the profile's Drive backup root
+ * before any Push or Merge operation modifies or deletes remote files.
+ */
+export async function snapshotRemoteDriveManifestBeforePush(
+  token: string,
+  backupRootId: string,
+  existingRemoteEntries?: RemoteDriveBackupEntry[],
+  profileMeta?: { profileId?: string; profileSlug?: string; rootBackupFolder?: string }
+): Promise<string | null> {
+  const existingManifest = await readDriveProfileManifest(token, backupRootId);
+  let snapshotJson = existingManifest?.rawContent;
+
+  if (!snapshotJson) {
+    if (!existingRemoteEntries || existingRemoteEntries.length === 0) {
+      return null;
+    }
+    const synthesized: RemoteDriveManifest = {
+      profileId: profileMeta?.profileId,
+      profileSlug: profileMeta?.profileSlug,
+      rootBackupFolder: profileMeta?.rootBackupFolder,
+      updatedAt: Date.now(),
+      noteCount: existingRemoteEntries.length,
+      files: existingRemoteEntries.map(e => ({
+        id: e.id,
+        title: e.name.replace(/\.(md|markdown|mdown|mkd)$/i, ''),
+        notebook: e.notebook,
+        updatedAt: e.modifiedTime ? new Date(e.modifiedTime).getTime() : Date.now(),
+        rev: 1,
+        driveBackupFileId: e.id,
+      })),
+    };
+    snapshotJson = JSON.stringify(synthesized, null, 2);
+  }
+
+  const backupName = formatManifestBackupFilename();
+  await upsertDriveJsonFile(token, backupRootId, backupName, snapshotJson);
+  return backupName;
+}
+
+export async function writeDriveProfileManifest(
+  token: string,
+  backupRootId: string,
+  payload: RemoteDriveManifest
+): Promise<void> {
+  await upsertDriveJsonFile(
+    token,
+    backupRootId,
+    'manifest.json',
+    JSON.stringify(payload, null, 2)
+  );
 }
 
 export const googleDriveAdapter: SyncTargetAdapter = {
