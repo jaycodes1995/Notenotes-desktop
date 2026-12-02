@@ -5,6 +5,8 @@ import {
   Bold,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Edit3,
   ExternalLink,
@@ -20,19 +22,19 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { CustomHotstring, HotstringMap, Note, ShortcutActionId } from '../types/note';
+import { CustomHotstring, HotstringMap, Note, ShortcutActionId, VaultProfile } from '../types/note';
 import {
   getActiveProfile,
   getActiveProfileId,
   getProfileColorPreset,
   listProfiles,
-  updateProfileNoteCount,
 } from '../services/profileManager';
 import {
+  addNotebookToProfile,
   closeProfileDatabase,
+  loadProfileQuickNoteVault,
   openProfileDatabase,
-  readProfileQuickCache,
-  writeProfileQuickCache,
+  saveNoteToProfile,
 } from '../services/localVault';
 import { computeNoteContentHash } from '../services/duplicateScanner';
 import {
@@ -62,6 +64,7 @@ export interface QuickNoteMiniWindowProps {
   hotstrings?: HotstringMap;
   customHotstrings?: CustomHotstring[];
   onExternalNoteSaved?: (note: Note, profileId: string) => void;
+  onExternalNotebookCreated?: (notebookPath: string, profileId: string) => void;
 }
 
 type CaptureMode = 'new' | 'append';
@@ -180,41 +183,49 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   hotstrings: propHotstrings,
   customHotstrings: propCustomHotstrings,
   onExternalNoteSaved,
+  onExternalNotebookCreated,
 }) => {
-  const [standaloneProfileId, setStandaloneProfileId] = useState<string>(() => getActiveProfileId());
-  const [standaloneNotebooks, setStandaloneNotebooks] = useState<string[]>([]);
-  const [standaloneNotes, setStandaloneNotes] = useState<Note[]>([]);
-  const [standaloneActiveNoteId, setStandaloneActiveNoteId] = useState<string>('');
+  const [profilesList, setProfilesList] = useState<VaultProfile[]>(() => listProfiles());
+  const [targetProfileId, setTargetProfileId] = useState<string>(() => propProfileId || getActiveProfileId());
+  const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
+  const [isLoadingProfileVault, setIsLoadingProfileVault] = useState<boolean>(false);
+  const [loadedNotebooks, setLoadedNotebooks] = useState<string[]>([]);
+  const [loadedNotes, setLoadedNotes] = useState<Note[]>([]);
+  const [loadedActiveNoteId, setLoadedActiveNoteId] = useState<string>('');
   const [standaloneHotstrings, setStandaloneHotstrings] = useState<HotstringMap>(() => readCachedHotstrings());
   const [standaloneCustomHotstrings, setStandaloneCustomHotstrings] = useState<CustomHotstring[]>(() =>
     readCachedCustomHotstrings()
   );
 
-  const effectiveProfileId = propProfileId || standaloneProfileId;
+  const mainActiveProfileId = propProfileId || getActiveProfileId();
+  const effectiveProfileId = targetProfileId;
   const activeProfile = useMemo(() => {
-    return listProfiles().find(p => p.id === effectiveProfileId) || getActiveProfile();
-  }, [effectiveProfileId]);
+    return profilesList.find(p => p.id === effectiveProfileId) || getActiveProfile();
+  }, [profilesList, effectiveProfileId]);
   const profileColor = getProfileColorPreset(activeProfile.color);
 
-  const effectiveNotes = propNotes || standaloneNotes;
+  const usingMainLiveProps =
+    mode === 'overlay' && Boolean(propProfileId) && targetProfileId === propProfileId;
+
+  const effectiveNotes = usingMainLiveProps && propNotes ? propNotes : loadedNotes;
   const effectiveNotebooks = useMemo(() => {
-    if (propNotebooks) return propNotebooks;
-    const raw: string[] = [...standaloneNotebooks];
-    for (const n of standaloneNotes) {
-      if (n.notebook) raw.push(n.notebook);
+    if (usingMainLiveProps && propNotebooks) return propNotebooks;
+    const raw: string[] = [...loadedNotebooks];
+    for (const n of loadedNotes) {
+      if (!n.trash && n.notebook) raw.push(n.notebook);
     }
     return expandNotebookHierarchy(raw);
-  }, [propNotebooks, standaloneNotebooks, standaloneNotes]);
+  }, [usingMainLiveProps, propNotebooks, loadedNotebooks, loadedNotes]);
 
   const effectiveActiveNote = useMemo(() => {
-    if (propActiveNote !== undefined) return propActiveNote;
-    const activeNotes = standaloneNotes.filter(n => !n.trash);
+    if (usingMainLiveProps && propActiveNote !== undefined) return propActiveNote;
+    const activeNotes = loadedNotes.filter(n => !n.trash);
     return (
-      activeNotes.find(n => n.id === standaloneActiveNoteId) ||
+      activeNotes.find(n => n.id === loadedActiveNoteId) ||
       [...activeNotes].sort((a, b) => b.updatedAt - a.updatedAt)[0] ||
       null
     );
-  }, [propActiveNote, standaloneNotes, standaloneActiveNoteId]);
+  }, [usingMainLiveProps, propActiveNote, loadedNotes, loadedActiveNoteId]);
 
   const effectiveHotstrings = propHotstrings || standaloneHotstrings;
   const effectiveCustomHotstrings = propCustomHotstrings || standaloneCustomHotstrings;
@@ -274,6 +285,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [selectedFolder, setSelectedFolder] = useState<string>(
     () => propSelectedNotebook || propActiveNote?.notebook || ''
   );
+  const [extraNotebooks, setExtraNotebooks] = useState<string[]>([]);
+  const [isCreatingSubfolder, setIsCreatingSubfolder] = useState<boolean>(false);
+  const [newSubfolderName, setNewSubfolderName] = useState<string>('');
   const [appendTargetNoteId, setAppendTargetNoteId] = useState<string>('');
   const [titleInput, setTitleInput] = useState<string>('');
   const [bodyInput, setBodyInput] = useState<string>('');
@@ -282,87 +296,205 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
 
+  const allNotebooks = useMemo(() => {
+    const set = new Set<string>([...effectiveNotebooks, ...extraNotebooks]);
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [effectiveNotebooks, extraNotebooks]);
+
+  const segments = useMemo(() => {
+    return selectedFolder ? selectedFolder.split('/').map(s => s.trim()).filter(Boolean) : [];
+  }, [selectedFolder]);
+
+  const topLevelFolders = useMemo(() => {
+    return allNotebooks.filter(nb => !nb.includes('/'));
+  }, [allNotebooks]);
+
+  const [activeBreadcrumbPath, setActiveBreadcrumbPath] = useState<string | null>(null);
+
+  const getDirectChildren = useCallback(
+    (parentPath: string): string[] => {
+      const topFolders = allNotebooks.filter(nb => !nb.includes('/'));
+      if (!parentPath) return topFolders;
+      const prefix = `${parentPath}/`;
+      return allNotebooks.filter(nb => {
+        if (!nb.startsWith(prefix)) return false;
+        const rem = nb.slice(prefix.length);
+        return !rem.includes('/');
+      });
+    },
+    [allNotebooks]
+  );
+
+  const breadcrumbItems = useMemo(() => {
+    const items: { label: string; path: string }[] = [{ label: 'Root / Inbox', path: '' }];
+    const parts = selectedFolder ? selectedFolder.split('/').map(s => s.trim()).filter(Boolean) : [];
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      items.push({ label: part, path: acc });
+    }
+    return items;
+  }, [selectedFolder]);
+
+  const handleCreateSubfolder = useCallback(async () => {
+    const cleanName = newSubfolderName.trim().replace(/\//g, '');
+    if (!cleanName) return;
+    const targetPath = activeBreadcrumbPath !== null ? activeBreadcrumbPath : selectedFolder;
+    const nextPath = targetPath ? `${targetPath}/${cleanName}` : cleanName;
+    setExtraNotebooks(prev => (prev.includes(nextPath) ? prev : [...prev, nextPath]));
+    setSelectedFolder(nextPath);
+    setIsCreatingSubfolder(false);
+    setNewSubfolderName('');
+    setActiveBreadcrumbPath(nextPath);
+
+    try {
+      const updatedNbs = await addNotebookToProfile(effectiveProfileId, nextPath);
+      if (updatedNbs.length > 0) {
+        setLoadedNotebooks(updatedNbs);
+      }
+      onExternalNotebookCreated?.(nextPath, effectiveProfileId);
+    } catch (err) {
+      console.warn('Could not persist new Quick Note subfolder:', err);
+    }
+  }, [newSubfolderName, activeBreadcrumbPath, selectedFolder, effectiveProfileId, onExternalNotebookCreated]);
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const initializedFolderRef = useRef<boolean>(false);
+  const hasManualProfileSwitchRef = useRef<boolean>(false);
   const isComposingRef = useRef<boolean>(false);
   const prevBodyRef = useRef<string>('');
+  const loadGenRef = useRef<number>(0);
 
-  const refreshStandaloneVault = useCallback(async () => {
-    if (mode !== 'window') return;
-    const pid = getActiveProfileId();
-    setStandaloneProfileId(pid);
+  const loadTargetProfileVault = useCallback(
+    async (pid: string, options?: { syncInitialFolder?: boolean }) => {
+      const gen = ++loadGenRef.current;
+      setIsLoadingProfileVault(true);
+      try {
+        const data = await loadProfileQuickNoteVault(pid);
+        if (loadGenRef.current !== gen) return;
 
-    const cache = readProfileQuickCache(pid);
-    if (cache?.editorPrefs?.theme) {
-      document.documentElement.setAttribute('data-theme', cache.editorPrefs.theme);
-    }
-    if (cache?.activeNoteId) {
-      setStandaloneActiveNoteId(cache.activeNoteId);
-    }
-    if (cache?.customNotebooks) {
-      setStandaloneNotebooks(cache.customNotebooks);
-    }
-    setStandaloneHotstrings(readCachedHotstrings());
-    setStandaloneCustomHotstrings(readCachedCustomHotstrings());
-
-    const db = await openProfileDatabase(pid);
-    try {
-      const [allNotes, savedNbs, savedPrefs, savedHotstrings, savedCustomHotstrings] = await Promise.all([
-        db.getAll('notes'),
-        db.get('config', 'customNotebooks'),
-        db.get('config', 'editorPrefs'),
-        db.get('config', 'hotstrings'),
-        db.get('config', 'customHotstrings'),
-      ]);
-      setStandaloneNotes(allNotes);
-      if (Array.isArray(savedNbs) && savedNbs.every((x): x is string => typeof x === 'string')) {
-        setStandaloneNotebooks(savedNbs);
-      }
-      if (savedPrefs && !Array.isArray(savedPrefs) && 'theme' in savedPrefs && savedPrefs.theme) {
-        document.documentElement.setAttribute('data-theme', savedPrefs.theme);
-      }
-      if (savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings) {
-        setStandaloneHotstrings({ ...getDefaultHotstringMap(), ...(savedHotstrings as HotstringMap) });
-      }
-      if (Array.isArray(savedCustomHotstrings)) {
-        setStandaloneCustomHotstrings(
-          savedCustomHotstrings.filter(
-            (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
-          )
-        );
-      }
-      if (!initializedFolderRef.current) {
-        const activeFromCache = allNotes.find(n => !n.trash && n.id === cache?.activeNoteId);
-        if (activeFromCache?.notebook) {
-          setSelectedFolder(activeFromCache.notebook);
+        setLoadedNotes(data.notes);
+        setLoadedNotebooks(data.customNotebooks);
+        if (data.activeNoteId) {
+          setLoadedActiveNoteId(data.activeNoteId);
+        } else {
+          setLoadedActiveNoteId('');
         }
-        initializedFolderRef.current = true;
-      }
-    } finally {
-      closeProfileDatabase(db);
-    }
-  }, [mode]);
 
+        if (mode === 'window') {
+          if (data.editorPrefs?.theme) {
+            document.documentElement.setAttribute('data-theme', data.editorPrefs.theme);
+          }
+          setStandaloneHotstrings(
+            data.hotstrings
+              ? { ...getDefaultHotstringMap(), ...data.hotstrings }
+              : readCachedHotstrings()
+          );
+          setStandaloneCustomHotstrings(
+            data.customHotstrings ?? readCachedCustomHotstrings()
+          );
+        }
+
+        if (options?.syncInitialFolder && !initializedFolderRef.current) {
+          const activeFromCache = data.notes.find(n => !n.trash && n.id === data.activeNoteId);
+          if (activeFromCache?.notebook) {
+            setSelectedFolder(activeFromCache.notebook);
+          }
+          initializedFolderRef.current = true;
+        }
+      } catch (err) {
+        console.warn(`Failed to load Quick Note vault for profile "${pid}":`, err);
+      } finally {
+        if (loadGenRef.current === gen) {
+          setIsLoadingProfileVault(false);
+        }
+      }
+    },
+    [mode]
+  );
+
+  const handleSelectTargetProfile = useCallback(
+    async (nextProfileId: string) => {
+      setIsProfileMenuOpen(false);
+      if (nextProfileId === targetProfileId) return;
+
+      hasManualProfileSwitchRef.current = true;
+      setTargetProfileId(nextProfileId);
+      setSelectedFolder('');
+      setActiveBreadcrumbPath(null);
+      setIsCreatingSubfolder(false);
+      setNewSubfolderName('');
+      setExtraNotebooks([]);
+      setAppendTargetNoteId('');
+      setErrorFeedback(null);
+      setStatusFeedback(null);
+
+      await loadTargetProfileVault(nextProfileId);
+    },
+    [targetProfileId, loadTargetProfileVault]
+  );
+
+  // Sync registered profile list whenever profiles change
   useEffect(() => {
-    void refreshStandaloneVault();
-  }, [refreshStandaloneVault]);
+    const syncProfiles = () => setProfilesList(listProfiles());
+    window.addEventListener('notenotes:profiles-changed', syncProfiles);
+    return () => window.removeEventListener('notenotes:profiles-changed', syncProfiles);
+  }, []);
+
+  // Close profile dropdown on outside click or Escape
+  useEffect(() => {
+    if (!isProfileMenuOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setIsProfileMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsProfileMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEsc, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEsc, true);
+    };
+  }, [isProfileMenuOpen]);
+
+  // Initial vault load
+  useEffect(() => {
+    void loadTargetProfileVault(targetProfileId, {
+      syncInitialFolder: mode === 'window' && !hasManualProfileSwitchRef.current,
+    });
+  }, [targetProfileId, loadTargetProfileVault, mode]);
 
   useEffect(() => {
     if (mode !== 'window') return;
     const api = getElectronDesktopBridge();
+    const refreshOnFocus = () => {
+      setProfilesList(listProfiles());
+      const pid = hasManualProfileSwitchRef.current ? targetProfileId : getActiveProfileId();
+      if (!hasManualProfileSwitchRef.current && pid !== targetProfileId) {
+        setTargetProfileId(pid);
+      } else {
+        void loadTargetProfileVault(pid);
+      }
+    };
     const unsubFocus = api?.onQuickNoteFocus?.(() => {
-      void refreshStandaloneVault();
+      hasManualProfileSwitchRef.current = false;
+      setIsProfileMenuOpen(false);
+      refreshOnFocus();
       setTimeout(() => textareaRef.current?.focus(), 40);
     });
-    const onWinFocus = () => {
-      void refreshStandaloneVault();
-    };
-    window.addEventListener('focus', onWinFocus);
+    window.addEventListener('focus', refreshOnFocus);
     return () => {
       unsubFocus?.();
-      window.removeEventListener('focus', onWinFocus);
+      window.removeEventListener('focus', refreshOnFocus);
     };
-  }, [mode, refreshStandaloneVault]);
+  }, [mode, targetProfileId, loadTargetProfileVault]);
 
   useEffect(() => {
     if (viewMode === 'edit') {
@@ -394,6 +526,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   }, [appendTargetNoteId, effectiveNotes, effectiveActiveNote, appendCandidates]);
 
   const handleCloseWindow = useCallback(() => {
+    hasManualProfileSwitchRef.current = false;
+    setIsProfileMenuOpen(false);
     if (mode === 'window') {
       const api = getElectronDesktopBridge();
       if (api?.closeQuickNoteWindow) {
@@ -656,70 +790,59 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       try {
         const now = Date.now();
         const pid = effectiveProfileId;
-        const db = await openProfileDatabase(pid);
         let savedNote: Note;
 
-        try {
-          if (captureMode === 'append' && resolvedAppendTarget) {
-            const freshTarget = (await db.get('notes', resolvedAppendTarget.id)) || resolvedAppendTarget;
-            const existingContent = freshTarget.content || '';
-            const separator = existingContent.trim().length > 0 ? '\n\n' : '';
-            const addition = trimmedBody || trimmedTitle;
-            const nextContent = `${existingContent}${separator}${addition}`;
-            const contentHash = await computeNoteContentHash(nextContent);
-            savedNote = {
-              ...freshTarget,
-              content: nextContent,
-              contentHash,
-              updatedAt: now,
-              rev: (freshTarget.rev || 1) + 1,
-              trash: false,
-            };
-          } else {
-            const finalTitle = trimmedTitle || `Quick Note — ${formatQuickDateTime(now)}`;
-            const finalContent = trimmedBody;
-            const contentHash = await computeNoteContentHash(finalContent);
-            savedNote = {
-              id: `qn_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-              title: finalTitle,
-              content: finalContent,
-              contentHash,
-              notebook: selectedFolder,
-              tags: [],
-              pinned: false,
-              trash: false,
-              createdAt: now,
-              updatedAt: now,
-              rev: 1,
-              isTodo: false,
-              todoCompleted: false,
-              todoDue: null,
-              locked: false,
-              history: [],
-            };
+        if (captureMode === 'append' && resolvedAppendTarget) {
+          let freshTarget = resolvedAppendTarget;
+          const db = await openProfileDatabase(pid);
+          try {
+            const dbNote = await db.get('notes', resolvedAppendTarget.id);
+            if (dbNote) freshTarget = dbNote;
+          } finally {
+            closeProfileDatabase(db);
           }
-
-          await db.put('notes', savedNote);
-
-          const allUpdatedNotes = await db.getAll('notes');
-          const existingCache = readProfileQuickCache(pid);
-          writeProfileQuickCache(pid, {
-            ...(existingCache || {}),
-            notes: allUpdatedNotes,
-            activeNoteId: savedNote.id,
-          });
-          updateProfileNoteCount(
-            pid,
-            allUpdatedNotes.filter(n => !n.trash).length
-          );
-
-          if (mode === 'window') {
-            setStandaloneNotes(allUpdatedNotes);
-            setStandaloneActiveNoteId(savedNote.id);
-          }
-        } finally {
-          closeProfileDatabase(db);
+          const existingContent = freshTarget.content || '';
+          const separator = existingContent.trim().length > 0 ? '\n\n' : '';
+          const addition = trimmedBody || trimmedTitle;
+          const nextContent = `${existingContent}${separator}${addition}`;
+          const contentHash = await computeNoteContentHash(nextContent);
+          savedNote = {
+            ...freshTarget,
+            content: nextContent,
+            contentHash,
+            updatedAt: now,
+            rev: (freshTarget.rev || 1) + 1,
+            trash: false,
+          };
+        } else {
+          const finalTitle = trimmedTitle || `Quick Note — ${formatQuickDateTime(now)}`;
+          const finalContent = trimmedBody;
+          const contentHash = await computeNoteContentHash(finalContent);
+          savedNote = {
+            id: `qn_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+            title: finalTitle,
+            content: finalContent,
+            contentHash,
+            notebook: selectedFolder,
+            tags: [],
+            pinned: false,
+            trash: false,
+            createdAt: now,
+            updatedAt: now,
+            rev: 1,
+            isTodo: false,
+            todoCompleted: false,
+            todoDue: null,
+            locked: false,
+            history: [],
+          };
         }
+
+        const result = await saveNoteToProfile(pid, savedNote);
+        setLoadedNotes(result.allNotes);
+        setLoadedNotebooks(result.customNotebooks);
+        setLoadedActiveNoteId(savedNote.id);
+        setProfilesList(listProfiles());
 
         broadcastVaultExternalUpdate({ note: savedNote, profileId: pid });
         onExternalNoteSaved?.(savedNote, pid);
@@ -731,8 +854,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
         const destLabel =
           captureMode === 'append'
-            ? `Appended to "${savedNote.title}"`
-            : `Saved to ${selectedFolder || 'Inbox (Root)'}`;
+            ? `Appended to "${savedNote.title}" (${activeProfile.name})`
+            : `Saved to ${activeProfile.name} › ${selectedFolder || 'Inbox (Root)'}`;
         setStatusFeedback(destLabel);
         setTitleInput('');
         prevBodyRef.current = '';
@@ -752,10 +875,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       bodyInput,
       titleInput,
       effectiveProfileId,
+      activeProfile.name,
       captureMode,
       resolvedAppendTarget,
       selectedFolder,
-      mode,
       onExternalNoteSaved,
       handleCloseWindow,
     ]
@@ -991,13 +1114,80 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             N
           </div>
           <span className="font-semibold text-xs text-white truncate">Quick Note</span>
-          <span
-            className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] text-zinc-300 shrink-0"
-            title={`Active vault: ${activeProfile.name}`}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${profileColor.dotClass}`} />
-            <span className="max-w-[75px] truncate">{activeProfile.name}</span>
-          </span>
+          <div ref={profileMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setProfilesList(listProfiles());
+                setIsProfileMenuOpen(prev => !prev);
+              }}
+              aria-haspopup="listbox"
+              aria-expanded={isProfileMenuOpen}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700/80 text-[11px] text-zinc-200 transition shrink-0"
+              title={`Destination vault: ${activeProfile.name} (${activeProfile.slug}) — Click to switch`}
+            >
+              <span className={`w-2 h-2 rounded-full shrink-0 ${profileColor.dotClass}`} />
+              <span className="max-w-[100px] truncate font-medium">{activeProfile.name}</span>
+              <ChevronDown
+                size={11}
+                className={`text-zinc-400 transition-transform ${isProfileMenuOpen ? 'rotate-180' : ''}`}
+              />
+            </button>
+
+            {isProfileMenuOpen && (
+              <div
+                role="listbox"
+                aria-label="Quick Note Destination Profile"
+                className="absolute left-0 top-full mt-1.5 w-60 bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl py-1 z-50"
+              >
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
+                  Save Quick Note Into Vault
+                </div>
+                <div className="max-h-56 overflow-y-auto py-1">
+                  {profilesList.map(p => {
+                    const pColor = getProfileColorPreset(p.color);
+                    const isSelected = p.id === activeProfile.id;
+                    const isMainActive = p.id === mainActiveProfileId;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        onClick={() => void handleSelectTargetProfile(p.id)}
+                        className={`w-full px-2.5 py-1.5 text-left flex items-center justify-between gap-2 text-xs transition ${
+                          isSelected
+                            ? 'bg-cyan-600/20 text-cyan-200'
+                            : 'text-zinc-200 hover:bg-zinc-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${pColor.dotClass}`} />
+                          <div className="min-w-0">
+                            <div className="font-medium truncate flex items-center gap-1.5">
+                              <span className="truncate">{p.name}</span>
+                              {isMainActive && (
+                                <span className="text-[9px] px-1 rounded bg-zinc-800 border border-zinc-700 text-zinc-400 shrink-0">
+                                  Main
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-mono text-zinc-500 truncate">
+                              {p.slug}
+                            </div>
+                          </div>
+                        </div>
+                        {isSelected && <Check size={13} className="text-cyan-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+          {isLoadingProfileVault && (
+            <span className="text-[10px] text-cyan-400 animate-pulse shrink-0">Loading…</span>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -1065,23 +1255,216 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       </div>
 
       {/* Destination Notebook & Title / Append Target */}
-      <div className="px-3 py-2 bg-zinc-900/50 border-b border-zinc-800/80 space-y-1.5 shrink-0">
-        <div className="flex items-center gap-2">
-          <div className="relative flex-1 min-w-0 flex items-center">
-            <Folder size={13} className="absolute left-2.5 text-cyan-400 pointer-events-none" />
-            <select
-              value={selectedFolder}
-              onChange={e => setSelectedFolder(e.target.value)}
-              aria-label="Destination Notebook or Folder"
-              className="w-full bg-zinc-950 border border-zinc-800 rounded-lg pl-8 pr-2.5 py-1 text-xs text-zinc-200 focus:outline-none focus:border-cyan-500 truncate"
+      <div className="px-3 py-2 bg-zinc-900/50 border-b border-zinc-800/80 space-y-2 shrink-0">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] text-zinc-300 font-medium overflow-x-auto min-w-0">
+              <Folder size={13} className="text-cyan-400 shrink-0" />
+              <span className="text-zinc-400">Destination:</span>
+              <span className="text-cyan-300 font-mono truncate">
+                {selectedFolder ? selectedFolder.replace(/\//g, ' › ') : 'Inbox (Root)'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsCreatingSubfolder(prev => !prev)}
+              className="px-2 py-0.5 bg-zinc-800 hover:bg-zinc-700 text-cyan-300 hover:text-white rounded text-[11px] flex items-center gap-1 transition shrink-0"
+              title="Create new subfolder inside current selection"
             >
-              <option value=""># Default / Inbox (Root)</option>
-              {effectiveNotebooks.map(nb => (
-                <option key={nb} value={nb}>
-                  {nb}
-                </option>
-              ))}
-            </select>
+              <Plus size={12} /> New Subfolder
+            </button>
+          </div>
+
+          {isCreatingSubfolder && activeBreadcrumbPath === null && (
+            <div className="bg-zinc-950 border border-cyan-500/40 rounded-lg p-2 space-y-2">
+              <div className="text-[11px] text-zinc-300 font-medium">
+                Create Subfolder inside <code className="text-cyan-300">{selectedFolder || 'Root'}</code> ({activeProfile.name}):
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Subfolder name..."
+                  value={newSubfolderName}
+                  onChange={e => setNewSubfolderName(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleCreateSubfolder();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setIsCreatingSubfolder(false);
+                      setNewSubfolderName('');
+                    }
+                  }}
+                  className="flex-1 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCreateSubfolder()}
+                  disabled={!newSubfolderName.trim()}
+                  className="px-2.5 py-1 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded text-xs font-semibold transition"
+                >
+                  Create
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCreatingSubfolder(false);
+                    setNewSubfolderName('');
+                  }}
+                  className="px-2 py-1 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded text-xs transition"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1">
+            <div className="flex items-center gap-1 text-[11px] text-zinc-300 font-medium overflow-x-auto min-w-0 py-0.5">
+              <div className="flex items-center gap-1 min-w-0 overflow-x-auto">
+                {breadcrumbItems.map((item, idx) => (
+                  <React.Fragment key={item.path || 'root'}>
+                    {idx > 0 && <span className="text-zinc-600 shrink-0">›</span>}
+                    <button
+                      type="button"
+                      onClick={() => setActiveBreadcrumbPath(activeBreadcrumbPath === item.path ? null : item.path)}
+                      className={`px-2 py-1 rounded text-xs font-mono transition flex items-center gap-1 shrink-0 ${
+                        selectedFolder === item.path
+                          ? 'bg-cyan-500/20 text-cyan-300 font-semibold border border-cyan-500/40'
+                          : 'bg-zinc-950 hover:bg-zinc-800 text-zinc-200 border border-zinc-800'
+                      }`}
+                    >
+                      <span className="truncate max-w-[120px]">{item.label}</span>
+                      <ChevronRight size={11} className="text-zinc-500 shrink-0" />
+                    </button>
+                  </React.Fragment>
+                ))}
+              </div>
+            </div>
+
+            {/* Popover list for activeBreadcrumbPath */}
+            {activeBreadcrumbPath !== null && (
+              <div className="bg-zinc-950 border border-cyan-500/40 rounded-lg p-2.5 space-y-2 shadow-2xl z-20 mt-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] border-b border-zinc-800 pb-1.5">
+                  <span className="font-semibold text-cyan-300 truncate">
+                    Subfolders of: {activeBreadcrumbPath || 'Root / Inbox'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveBreadcrumbPath(null)}
+                    className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                <div className="space-y-1 max-h-44 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedFolder(activeBreadcrumbPath);
+                      setActiveBreadcrumbPath(null);
+                    }}
+                    className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition flex items-center gap-1.5 ${
+                      selectedFolder === activeBreadcrumbPath
+                        ? 'bg-cyan-600 text-white font-semibold'
+                        : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200'
+                    }`}
+                  >
+                    <Folder size={13} className="text-cyan-400 shrink-0" />
+                    <span className="truncate">Save directly in &ldquo;{activeBreadcrumbPath.split('/').pop() || 'Root'}&rdquo;</span>
+                  </button>
+
+                  {getDirectChildren(activeBreadcrumbPath).map(childPath => {
+                    const folderName = childPath.split('/').pop() || childPath;
+                    const isSelected = selectedFolder === childPath || selectedFolder.startsWith(`${childPath}/`);
+                    return (
+                      <button
+                        key={childPath}
+                        type="button"
+                        onClick={() => {
+                          setSelectedFolder(childPath);
+                          setActiveBreadcrumbPath(childPath);
+                        }}
+                        className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition flex items-center justify-between gap-2 ${
+                          selectedFolder === childPath
+                            ? 'bg-cyan-600 text-white font-semibold'
+                            : isSelected
+                            ? 'bg-cyan-500/15 text-cyan-200'
+                            : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 truncate">
+                          <Folder size={13} className="text-cyan-400 shrink-0" />
+                          <span className="truncate">{folderName}</span>
+                        </span>
+                        <ChevronRight size={13} className="text-zinc-500 shrink-0" />
+                      </button>
+                    );
+                  })}
+
+                  {getDirectChildren(activeBreadcrumbPath).length === 0 && (
+                    <div className="text-[11px] text-zinc-500 px-2.5 py-1.5 italic">
+                      No subfolders here. Click above to save directly.
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-2 border-t border-zinc-800 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsCreatingSubfolder(true);
+                    }}
+                    className="text-[11px] text-cyan-400 hover:text-cyan-300 flex items-center gap-1 font-medium"
+                  >
+                    <Plus size={11} /> + New Subfolder inside this level
+                  </button>
+                </div>
+
+                {isCreatingSubfolder && (
+                  <div className="bg-zinc-900 border border-zinc-700 rounded-lg p-2 space-y-2">
+                    <input
+                      type="text"
+                      autoFocus
+                      placeholder="New subfolder name..."
+                      value={newSubfolderName}
+                      onChange={e => setNewSubfolderName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleCreateSubfolder();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setIsCreatingSubfolder(false);
+                          setNewSubfolderName('');
+                        }
+                      }}
+                      className="w-full bg-zinc-950 border border-zinc-700 rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-cyan-500"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsCreatingSubfolder(false)}
+                        className="px-2.5 py-1 bg-zinc-800 text-zinc-300 rounded text-xs"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCreateSubfolder()}
+                        disabled={!newSubfolderName.trim()}
+                        className="px-2.5 py-1 bg-cyan-600 disabled:opacity-50 text-white rounded text-xs font-semibold"
+                      >
+                        Create
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -1291,6 +1674,16 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             )}
           </div>
         )}
+      </div>
+
+      {/* Exact target folder confirmation badge */}
+      <div className="px-3 py-1 bg-zinc-950/70 border-t border-zinc-800 text-[11px] text-zinc-400 flex items-center justify-between gap-2 shrink-0">
+        <span className="truncate">
+          Saving to: <strong className="text-cyan-300 font-mono">{selectedFolder ? selectedFolder.split('/').pop() : 'Root / Inbox'}</strong>
+          {selectedFolder && selectedFolder.includes('/') && (
+            <span className="text-zinc-500 text-[10px] ml-1">({selectedFolder})</span>
+          )}
+        </span>
       </div>
 
       {/* Footer Actions */}

@@ -163,6 +163,7 @@ export function writeProfileRegistry(state: ProfileRegistryState): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(PROFILES_REGISTRY_KEY, JSON.stringify(state));
+    window.dispatchEvent(new CustomEvent('notenotes:profiles-changed'));
   } catch {
     // Ignore storage quota errors
   }

@@ -28,6 +28,7 @@ import {
   Printer,
   ArrowUpDown,
   PanelLeft,
+  FolderTree,
   Sliders,
   Menu,
   Cloud,
@@ -319,6 +320,8 @@ interface EditorAreaProps {
   filteredNotes: Note[];
   notebooks: string[];
   selectedNotebook: string | null;
+  includeSubnotebooks: boolean;
+  setIncludeSubnotebooks: (val: boolean) => void;
   selectedTag: string | null;
   viewFilter: 'all' | 'pinned' | 'todos' | 'trash';
   activeNote: Note | null;
@@ -375,6 +378,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   filteredNotes,
   notebooks,
   selectedNotebook,
+  includeSubnotebooks,
+  setIncludeSubnotebooks,
   selectedTag,
   viewFilter,
   activeNote,
@@ -735,6 +740,22 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                   {editorPrefs.sortOrder === 'desc' ? 'Desc' : 'Asc'}
                 </button>
               </div>
+
+              {selectedNotebook && (
+                <button
+                  type="button"
+                  onClick={() => setIncludeSubnotebooks(!includeSubnotebooks)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-medium transition flex items-center gap-1 shrink-0 ${
+                    includeSubnotebooks
+                      ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                      : 'bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title={includeSubnotebooks ? 'Include Subfolders: ON (recursive)' : 'Include Subfolders: OFF (direct notes only)'}
+                >
+                  <FolderTree size={11} />
+                  <span>Subfolders</span>
+                </button>
+              )}
               <button
                 onClick={onOpenOptionsModal}
                 className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400"

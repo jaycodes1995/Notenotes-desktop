@@ -51,7 +51,7 @@ function revokeAllCachedObjectUrls(): void {
   inFlightResolutions.clear();
 }
 
-async function openImageDbByName(dbName: string): Promise<IDBPDatabase<NoteNotesImageDB>> {
+export async function openImageDbByName(dbName: string): Promise<IDBPDatabase<NoteNotesImageDB>> {
   return openDB<NoteNotesImageDB>(dbName, DB_VERSION, {
     upgrade(db) {
       if (!db.objectStoreNames.contains('images')) {
@@ -295,6 +295,68 @@ export async function deleteProfileImageDb(profileId: string): Promise<void> {
     await deleteDB(getImageDbNameForProfile(profileId));
   } catch {
     // Ignore delete errors if DB was never created
+  }
+}
+
+export async function getAllImagesForProfile(profileId: string): Promise<StoredImageRecord[]> {
+  const db = await openImageDbByName(getImageDbNameForProfile(profileId));
+  try {
+    return await db.getAll('images');
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveImageBlobForProfile(
+  profileId: string,
+  blob: Blob,
+  options?: {
+    imageId?: string;
+    fileName?: string;
+    driveFileId?: string;
+    mimeType?: string;
+  }
+): Promise<string> {
+  const db = await openImageDbByName(getImageDbNameForProfile(profileId));
+  try {
+    const mimeType = inferImageMimeType(options?.fileName, options?.mimeType || blob.type);
+    const normalizedBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
+
+    let targetId = options?.imageId?.trim();
+    if (!targetId && options?.driveFileId) {
+      const existing = await db.getFromIndex('images', 'by-driveFileId', options.driveFileId);
+      targetId = existing?.id || generateImageId(options.driveFileId);
+    }
+    if (!targetId) {
+      targetId = generateImageId();
+    }
+
+    const record: StoredImageRecord = {
+      id: targetId,
+      blob: normalizedBlob,
+      mimeType,
+      fileName: options?.fileName,
+      size: normalizedBlob.size,
+      createdAt: Date.now(),
+      ...(options?.driveFileId ? { driveFileId: options.driveFileId } : {}),
+    };
+
+    await db.put('images', record);
+
+    if (activeImageProfileId === profileId) {
+      const prevUrl = objectUrlCache.get(targetId);
+      if (prevUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(prevUrl);
+        objectUrlCache.delete(targetId);
+      }
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        objectUrlCache.set(targetId, URL.createObjectURL(normalizedBlob));
+      }
+    }
+
+    return targetId;
+  } finally {
+    db.close();
   }
 }
 

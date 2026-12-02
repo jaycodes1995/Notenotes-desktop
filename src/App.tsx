@@ -213,6 +213,7 @@ export default function App() {
         profileId={vault.activeProfileId}
         notes={vault.notes} filteredNotes={vault.filteredNotes} notebooks={vault.notebooks}
         selectedNotebook={vault.selectedNotebook} selectedTag={vault.selectedTag} viewFilter={vault.viewFilter}
+        includeSubnotebooks={vault.includeSubnotebooks} setIncludeSubnotebooks={vault.setIncludeSubnotebooks}
         activeNote={vault.activeNote} activeNoteId={vault.activeNoteId} setActiveNoteId={vault.setActiveNoteId}
         openTabs={vault.openTabs} setOpenTabs={vault.setOpenTabs}
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
@@ -612,7 +613,19 @@ export default function App() {
           customHotstrings={vault.customHotstrings}
           onExternalNoteSaved={(savedNote, pid) => {
             vault.applyExternalNoteUpdate(savedNote, pid);
-            vault.showToast(`Quick note saved: "${savedNote.title}"`);
+            if (pid === vault.activeProfileId) {
+              vault.showToast(`Quick note saved: "${savedNote.title}"`);
+            } else {
+              const targetProf = vault.profiles.find(p => p.id === pid);
+              vault.showToast(
+                `Quick note saved to ${targetProf?.name || pid}: "${savedNote.title}"`
+              );
+            }
+          }}
+          onExternalNotebookCreated={(notebookPath, pid) => {
+            if (pid === vault.activeProfileId) {
+              void vault.createNotebook(notebookPath);
+            }
           }}
         />
       )}

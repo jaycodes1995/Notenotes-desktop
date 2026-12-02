@@ -16,6 +16,7 @@ import {
   getOrCreateProfileE2eeSalt,
   readProfileLocalStorage,
   removeProfileLocalStorage,
+  updateProfileNoteCount,
   writeProfileLocalStorage,
 } from './profileManager';
 import {
@@ -292,3 +293,164 @@ export async function deleteProfileVaultStorage(profileId: string): Promise<void
     // Ignore if DB does not exist
   }
 }
+
+export interface QuickNoteProfileVaultData {
+  profileId: string;
+  notes: Note[];
+  customNotebooks: string[];
+  notebooks: string[];
+  activeNoteId?: string;
+  editorPrefs?: EditorPreferences;
+  hotstrings?: HotstringMap;
+  customHotstrings?: CustomHotstring[];
+}
+
+function expandProfileNotebookPaths(paths: string[]): string[] {
+  const set = new Set<string>();
+  for (const raw of paths) {
+    const parts = (raw || '')
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      set.add(acc);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+export async function loadProfileQuickNoteVault(profileId: string): Promise<QuickNoteProfileVaultData> {
+  const cache = readProfileQuickCache(profileId);
+  const db = await openProfileDatabase(profileId);
+  try {
+    const [allNotes, savedNbs, savedPrefs, savedHotstrings, savedCustomHotstrings] = await Promise.all([
+      db.getAll('notes'),
+      db.get('config', 'customNotebooks'),
+      db.get('config', 'editorPrefs'),
+      db.get('config', 'hotstrings'),
+      db.get('config', 'customHotstrings'),
+    ]);
+
+    const notesList = Array.isArray(allNotes) ? allNotes : cache?.notes || [];
+    const customNotebooks = Array.isArray(savedNbs)
+      ? savedNbs.filter((x): x is string => typeof x === 'string')
+      : cache?.customNotebooks || [];
+
+    const notebookSources = [
+      ...customNotebooks,
+      ...notesList.filter(n => !n.trash && n.notebook).map(n => n.notebook),
+    ];
+
+    return {
+      profileId,
+      notes: notesList,
+      customNotebooks,
+      notebooks: expandProfileNotebookPaths(notebookSources),
+      activeNoteId: cache?.activeNoteId,
+      editorPrefs:
+        savedPrefs && !Array.isArray(savedPrefs) && 'theme' in savedPrefs
+          ? (savedPrefs as EditorPreferences)
+          : cache?.editorPrefs,
+      hotstrings:
+        savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings
+          ? (savedHotstrings as HotstringMap)
+          : undefined,
+      customHotstrings: Array.isArray(savedCustomHotstrings)
+        ? savedCustomHotstrings.filter(
+            (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
+          )
+        : undefined,
+    };
+  } finally {
+    closeProfileDatabase(db);
+  }
+}
+
+export async function addNotebookToProfile(
+  profileId: string,
+  notebookPath: string
+): Promise<string[]> {
+  const normalized = notebookPath
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .join('/');
+  if (!normalized) return [];
+
+  const db = await openProfileDatabase(profileId);
+  try {
+    const existingRaw = await db.get('config', 'customNotebooks');
+    const existing = Array.isArray(existingRaw)
+      ? existingRaw.filter((x): x is string => typeof x === 'string')
+      : [];
+    const updated = expandProfileNotebookPaths([...existing, normalized]);
+
+    const tx = db.transaction('config', 'readwrite');
+    await tx.store.put(updated, 'customNotebooks');
+    await tx.done;
+
+    const cache = readProfileQuickCache(profileId);
+    if (cache) {
+      writeProfileQuickCache(profileId, {
+        ...cache,
+        customNotebooks: updated,
+      });
+    }
+    return updated;
+  } finally {
+    closeProfileDatabase(db);
+  }
+}
+
+export async function saveNoteToProfile(
+  profileId: string,
+  note: Note
+): Promise<{ savedNote: Note; allNotes: Note[]; customNotebooks: string[] }> {
+  const db = await openProfileDatabase(profileId);
+  try {
+    await db.put('notes', note);
+
+    const existingRaw = await db.get('config', 'customNotebooks');
+    let customNotebooks = Array.isArray(existingRaw)
+      ? existingRaw.filter((x): x is string => typeof x === 'string')
+      : [];
+
+    if (note.notebook && !customNotebooks.includes(note.notebook)) {
+      customNotebooks = expandProfileNotebookPaths([...customNotebooks, note.notebook]);
+      const cfgTx = db.transaction('config', 'readwrite');
+      await cfgTx.store.put(customNotebooks, 'customNotebooks');
+      await cfgTx.done;
+    }
+
+    const allNotes = await db.getAll('notes');
+    const existingCache = readProfileQuickCache(profileId);
+    writeProfileQuickCache(profileId, {
+      ...(existingCache || {}),
+      notes: allNotes,
+      customNotebooks,
+      activeNoteId: note.id,
+    });
+    updateProfileNoteCount(
+      profileId,
+      allNotes.filter(n => !n.trash).length
+    );
+
+    return { savedNote: note, allNotes, customNotebooks };
+  } finally {
+    closeProfileDatabase(db);
+  }
+}
+
+export {
+  exportActiveVaultZip,
+  exportAllProfilesZip,
+  exportProfileVaultZip,
+  exportVaultZip,
+  importAllProfilesZip,
+  importVaultZip,
+  smartImportZip,
+} from './sync/zipBackup';
+export type { MultiProfileImportResult, SmartZipImportResult } from './sync/zipBackup';
+

@@ -249,6 +249,25 @@ export function useNotesVault() {
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [viewFilter, setViewFilter] = useState<'all' | 'pinned' | 'todos' | 'trash'>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [includeSubnotebooks, setIncludeSubnotebooksState] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('notenotes_include_subnotebooks_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const setIncludeSubnotebooks = useCallback((next: boolean) => {
+    setIncludeSubnotebooksState(next);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('notenotes_include_subnotebooks_v1', String(next));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
 
   // Sidebar & Inspector UI state (collapsed by default on mobile < 768px so editor fits immediately)
   const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(() => !isMobileInitial);
@@ -355,6 +374,14 @@ export function useNotesVault() {
     };
     window.addEventListener('keydown', onKey, { passive: true, capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
+  }, []);
+
+  useEffect(() => {
+    const onProfilesChanged = () => {
+      setProfiles(listProfiles());
+    };
+    window.addEventListener('notenotes:profiles-changed', onProfilesChanged);
+    return () => window.removeEventListener('notenotes:profiles-changed', onProfilesChanged);
   }, []);
 
   // Clean up any pending timers on unmount
@@ -3661,7 +3688,9 @@ export function useNotesVault() {
       if (viewFilter === 'pinned' && !n.pinned) return false;
       if (viewFilter === 'todos' && !n.isTodo) return false;
       if (selectedNotebook) {
-        const matchesNotebook = n.notebook === selectedNotebook || n.notebook.startsWith(`${selectedNotebook}/`);
+        const matchesNotebook = includeSubnotebooks
+          ? n.notebook === selectedNotebook || n.notebook.startsWith(`${selectedNotebook}/`)
+          : n.notebook === selectedNotebook;
         if (!matchesNotebook) return false;
       }
       if (selectedTag && !n.tags?.includes(selectedTag)) return false;
@@ -4319,6 +4348,8 @@ export function useNotesVault() {
     filteredNotes,
     selectedNotebook,
     setSelectedNotebook,
+    includeSubnotebooks,
+    setIncludeSubnotebooks,
     selectedTag,
     setSelectedTag,
     viewFilter,

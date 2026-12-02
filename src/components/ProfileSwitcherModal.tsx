@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Archive,
   Check,
   Copy,
+  Download,
   FolderGit2,
   KeyRound,
   Layers,
@@ -10,6 +12,7 @@ import {
   ShieldCheck,
   Trash2,
   Unlock,
+  Upload,
   X,
 } from 'lucide-react';
 import { ProfileColorId, SyncConfig, VaultProfile } from '../types/note';
@@ -20,6 +23,11 @@ import {
   sanitizeProfileSlug,
   verifyProfilePin,
 } from '../services/profileManager';
+import {
+  exportAllProfilesZip,
+  exportProfileVaultZip,
+  smartImportZip,
+} from '../services/sync/zipBackup';
 
 interface ProfileSwitcherModalProps {
   isOpen: boolean;
@@ -90,11 +98,15 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   // Delete confirmation state requiring typing exact profile name
   const [deleteTarget, setDeleteTarget] = useState<VaultProfile | null>(null);
   const [deleteConfirmText, setDeleteConfirmText] = useState<string>('');
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [exportingProfileId, setExportingProfileId] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setMode('list');
       setErrorMsg(null);
+      setInfoMsg(null);
+      setExportingProfileId(null);
       setUnlockTarget(null);
       setUnlockPin('');
       setUnlockError(null);
@@ -103,6 +115,64 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
       setDeleteConfirmText('');
     }
   }, [isOpen]);
+
+  const handleExportAllProfiles = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg('Compressing all profiles and images into NoteNotes_Backup.zip...');
+    try {
+      const blob = await exportAllProfilesZip();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'NoteNotes_Backup.zip';
+      a.click();
+      URL.revokeObjectURL(url);
+      setInfoMsg('Successfully exported all vault profiles to NoteNotes_Backup.zip.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export NoteNotes_Backup.zip.');
+      setInfoMsg(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExportSingleProfile = async (profile: VaultProfile) => {
+    setExportingProfileId(profile.id);
+    setErrorMsg(null);
+    try {
+      const blob = await exportProfileVaultZip(profile);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${profile.slug}_vault_backup_${Date.now()}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setInfoMsg(`Exported "${profile.name}" to ${a.download}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to export vault "${profile.name}".`);
+    } finally {
+      setExportingProfileId(null);
+    }
+  };
+
+  const handleImportZipBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setInfoMsg(`Unpacking and analyzing archive "${file.name}"...`);
+    try {
+      const res = await smartImportZip(file);
+      setInfoMsg(res.summary);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : `Failed to import "${file.name}".`);
+      setInfoMsg(null);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -279,11 +349,26 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                   <code className="text-cyan-300">{rootBackupFolder}/&lt;slug&gt;/</code>.
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void handleExportAllProfiles()}
+                  disabled={busy}
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-medium flex items-center gap-1.5 transition text-xs"
+                  title="Export all vault profiles, manifests, notes, and images to NoteNotes_Backup.zip"
+                >
+                  <Archive size={13} className="text-cyan-400" />
+                  <span>Export All (.zip)</span>
+                </button>
+                <label className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center gap-1.5 cursor-pointer transition text-xs">
+                  <Upload size={13} className="text-emerald-400" />
+                  <span>Restore (.zip)</span>
+                  <input type="file" accept=".zip" onChange={handleImportZipBackup} className="hidden" />
+                </label>
                 <button
                   type="button"
                   onClick={() => openCreateForm('clone')}
-                  className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center gap-1.5 transition"
+                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center gap-1.5 transition text-xs"
                 >
                   <Copy size={13} className="text-violet-400" />
                   Clone Active
@@ -291,12 +376,29 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                 <button
                   type="button"
                   onClick={() => openCreateForm('create')}
-                  className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium flex items-center gap-1.5 transition"
+                  className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium flex items-center gap-1.5 transition text-xs"
                 >
                   <Plus size={14} />
                   New Empty Vault
                 </button>
               </div>
+            </div>
+          )}
+
+          {/* Info & Success Banner */}
+          {infoMsg && (
+            <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 rounded-xl p-3 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <ShieldCheck size={15} className="shrink-0 text-emerald-400" />
+                <span>{infoMsg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInfoMsg(null)}
+                className="text-zinc-400 hover:text-white p-1"
+              >
+                <X size={14} />
+              </button>
             </div>
           )}
 
@@ -698,6 +800,15 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                           Switch
                         </button>
                       )}
+                      <button
+                        type="button"
+                        disabled={busy || exportingProfileId === profile.id}
+                        onClick={() => void handleExportSingleProfile(profile)}
+                        className="p-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white disabled:opacity-40 transition"
+                        title={`Export "${profile.name}" (.zip)`}
+                      >
+                        <Download size={14} className={exportingProfileId === profile.id ? 'animate-bounce text-cyan-400' : 'text-cyan-400'} />
+                      </button>
                       <button
                         type="button"
                         onClick={() => handleOpenEdit(profile)}

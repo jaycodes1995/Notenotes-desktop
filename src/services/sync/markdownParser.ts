@@ -27,6 +27,8 @@ export function parseMarkdownToNote(
   let notebook = fallbackNotebook || '';
   let tags: string[] = [];
   let pinned = false;
+  let explicitFmId: string | undefined;
+  let isTrash = false;
   let isTodo = false;
   let todoCompleted = false;
   let updatedAt =
@@ -69,6 +71,12 @@ export function parseMarkdownToNote(
         }
       }
 
+      const idMatch = fm.match(/^id:\s*"?([^"\n]+)"?/m);
+      if (idMatch && !options?.explicitId) explicitFmId = idMatch[1].trim();
+
+      const trashMatch = fm.match(/^trash:\s*(true|false)/m);
+      if (trashMatch) isTrash = trashMatch[1] === 'true';
+
       const pinnedMatch = fm.match(/^pinned:\s*(true|false)/m);
       if (pinnedMatch) pinned = pinnedMatch[1] === 'true';
 
@@ -96,7 +104,7 @@ export function parseMarkdownToNote(
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .slice(0, maxSlugLen);
-  const id = options?.explicitId || `${sourcePrefix}_${safeIdBase}_${hashSuffix}`;
+  const id = options?.explicitId || explicitFmId || `${sourcePrefix}_${safeIdBase}_${hashSuffix}`;
 
   return {
     id,
@@ -105,7 +113,7 @@ export function parseMarkdownToNote(
     notebook,
     tags,
     pinned,
-    trash: false,
+    trash: isTrash,
     updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
     ...(createdAt && Number.isFinite(createdAt) ? { createdAt } : {}),
     ...(isTodo ? { isTodo, todoCompleted } : {}),
