@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import CodeMirror from '@uiw/react-codemirror';
+import { markdown } from '@codemirror/lang-markdown';
+import { EditorView, placeholder } from '@codemirror/view';
+import { Prec } from '@codemirror/state';
 import {
   Bold,
   Check,
@@ -13,6 +17,7 @@ import {
   Eye,
   Folder,
   Italic,
+  Link2,
   List,
   Minus,
   Pin,
@@ -24,10 +29,14 @@ import {
 } from 'lucide-react';
 import { CustomHotstring, HotstringMap, Note, ShortcutActionId, VaultProfile } from '../types/note';
 import {
+  ACTIVE_PROFILE_ID_KEY,
   getActiveProfile,
   getActiveProfileId,
   getProfileColorPreset,
   listProfiles,
+  PROFILES_REGISTRY_KEY,
+  reconcileActiveProfileFromStorageAndElectron,
+  setActiveProfileId,
 } from '../services/profileManager';
 import {
   addNotebookToProfile,
@@ -43,14 +52,21 @@ import {
 } from '../services/desktopTraySettings';
 import {
   DEFAULT_CUSTOM_HOTSTRINGS,
-  formatCurrentDateIso,
-  formatCurrentTime24,
   getDefaultHotstringMap,
   readCachedCustomHotstrings,
   readCachedHotstrings,
   resolveDynamicHotstringReplacement,
 } from '../services/shortcuts';
-import { buildMarkdownTable, remarkJoplinExtensions } from '../services/markdownTools';
+import {
+  applyRichMarkdownCommand,
+  remarkJoplinExtensions,
+  RichMarkdownCommand,
+} from '../services/markdownTools';
+import { liveMarkdownExtension } from '../services/editor/liveMarkdownExtension';
+import {
+  handleSmartListEnter,
+  handleSmartTabIndent,
+} from '../services/editor/markdownKeymapHelpers';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -69,11 +85,6 @@ export interface QuickNoteMiniWindowProps {
 
 type CaptureMode = 'new' | 'append';
 type QuickViewMode = 'edit' | 'preview';
-
-interface HotstringExpansionCandidate {
-  trigger: string;
-  resolve: () => { text: string; selectOffset?: [number, number] };
-}
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -125,52 +136,30 @@ function expandNotebookHierarchy(paths: string[]): string[] {
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
-function getBuiltinActionSnippet(id: ShortcutActionId): { text: string; selectOffset?: [number, number] } | null {
-  switch (id) {
-    case 'md.hr':
-      return { text: '\n---\n' };
-    case 'md.table':
-      return { text: buildMarkdownTable(3, 3) };
-    case 'md.timestamp':
-      return { text: `${formatCurrentDateIso()} ${formatCurrentTime24()}` };
-    case 'md.bold':
-      return { text: '**bold**', selectOffset: [2, 6] };
-    case 'md.italic':
-      return { text: '*italic*', selectOffset: [1, 7] };
-    case 'md.strikethrough':
-      return { text: '~~strikethrough~~', selectOffset: [2, 15] };
-    case 'md.highlight':
-      return { text: '==highlight==', selectOffset: [2, 11] };
-    case 'md.inlineCode':
-      return { text: '`code`', selectOffset: [1, 5] };
-    case 'md.codeBlock':
-      return { text: '```\n\n```', selectOffset: [4, 4] };
-    case 'md.h1':
-      return { text: '# ' };
-    case 'md.h2':
-      return { text: '## ' };
-    case 'md.h3':
-      return { text: '### ' };
-    case 'md.bulletList':
-      return { text: '- ' };
-    case 'md.orderedList':
-      return { text: '1. ' };
-    case 'md.checkbox':
-      return { text: '- [ ] ' };
-    case 'md.blockquote':
-      return { text: '> ' };
-    case 'md.link':
-      return { text: '[link text](https://)', selectOffset: [1, 10] };
-    case 'md.wikilink':
-      return { text: '[[Note Title]]', selectOffset: [2, 12] };
-    case 'md.callout':
-      return { text: '> [!NOTE]\n> ' };
-    case 'md.toc':
-      return { text: '[TOC]\n' };
-    default:
-      return null;
-  }
-}
+const QUICK_MD_HOTSTRING_COMMANDS: [ShortcutActionId, RichMarkdownCommand][] = [
+  ['md.bold', 'bold'],
+  ['md.italic', 'italic'],
+  ['md.strikethrough', 'strikethrough'],
+  ['md.highlight', 'highlight'],
+  ['md.inlineCode', 'inlineCode'],
+  ['md.codeBlock', 'codeBlock'],
+  ['md.h1', 'h1'],
+  ['md.h2', 'h2'],
+  ['md.h3', 'h3'],
+  ['md.bulletList', 'bulletList'],
+  ['md.orderedList', 'orderedList'],
+  ['md.checkbox', 'checkbox'],
+  ['md.blockquote', 'blockquote'],
+  ['md.link', 'link'],
+  ['md.wikilink', 'wikilink'],
+  ['md.table', 'table'],
+  ['md.hr', 'hr'],
+  ['md.callout', 'callout'],
+  ['md.toc', 'toc'],
+  ['md.timestamp', 'timestamp'],
+];
+
+const QUICK_CMD_LOOKUP = new Map<ShortcutActionId, RichMarkdownCommand>(QUICK_MD_HOTSTRING_COMMANDS);
 
 export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   mode,
@@ -230,55 +219,45 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const effectiveHotstrings = propHotstrings || standaloneHotstrings;
   const effectiveCustomHotstrings = propCustomHotstrings || standaloneCustomHotstrings;
 
-  const hotstringCandidates = useMemo<HotstringExpansionCandidate[]>(() => {
-    const map = new Map<string, HotstringExpansionCandidate>();
-
-    // Always ensure baseline system hotstrings (;l;, ;hr;, ;meet;, ;tbl;, ;date;, ;time;) exist by default
-    const baseDefaults = getDefaultHotstringMap();
-    const mergedBuiltins: HotstringMap = { ...baseDefaults, ...effectiveHotstrings };
-
-    for (const [id, rawTrigger] of Object.entries(mergedBuiltins) as [ShortcutActionId, string][]) {
-      const trigger = (rawTrigger || '').trim();
-      if (trigger.length < 2) continue;
-      if (getBuiltinActionSnippet(id)) {
-        map.set(trigger, {
-          trigger,
-          resolve: () => getBuiltinActionSnippet(id) || { text: '' },
-        });
-      }
+  const resolvedHotstrings = useMemo<HotstringMap>(() => {
+    const merged: HotstringMap = { ...getDefaultHotstringMap(), ...effectiveHotstrings };
+    if (!merged['md.hr'] || !merged['md.hr'].trim()) {
+      merged['md.hr'] = ';l;';
     }
+    return merged;
+  }, [effectiveHotstrings]);
 
-    // Seed default custom hotstrings if their triggers aren't overridden
+  const resolvedCustomHotstrings = useMemo<CustomHotstring[]>(() => {
+    const byTrigger = new Map<string, CustomHotstring>();
     for (const item of DEFAULT_CUSTOM_HOTSTRINGS) {
       const trigger = item.trigger.trim();
-      if (trigger.length >= 2 && !map.has(trigger)) {
-        map.set(trigger, {
-          trigger,
-          resolve: () => ({ text: resolveDynamicHotstringReplacement(item.replacement) }),
-        });
+      if (trigger.length >= 2) {
+        byTrigger.set(trigger, { ...item, trigger });
       }
     }
-
-    // User's saved custom hotstrings override matching triggers cleanly
     for (const item of effectiveCustomHotstrings) {
       const trigger = (item.trigger || '').trim();
-      if (trigger.length < 2) continue;
-      map.set(trigger, {
-        trigger,
-        resolve: () => ({ text: resolveDynamicHotstringReplacement(item.replacement) }),
-      });
+      if (trigger.length >= 2) {
+        byTrigger.set(trigger, { ...item, trigger });
+      }
     }
-
-    // Guarantee ;l; -> "\n---\n" by default unless reassigned
-    if (!map.has(';l;')) {
-      map.set(';l;', {
+    if (!byTrigger.has(';l;') && resolvedHotstrings['md.hr'] !== ';l;') {
+      byTrigger.set(';l;', {
+        id: 'quicknote_fallback_hr',
         trigger: ';l;',
-        resolve: () => ({ text: '\n---\n' }),
+        replacement: '\n---\n',
+        description: 'Horizontal divider',
       });
     }
+    return Array.from(byTrigger.values());
+  }, [effectiveCustomHotstrings, resolvedHotstrings]);
 
-    return Array.from(map.values()).sort((a, b) => b.trigger.length - a.trigger.length);
-  }, [effectiveHotstrings, effectiveCustomHotstrings]);
+  const [quickTheme, setQuickTheme] = useState<'dark' | 'light'>(() =>
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'light'
+      ? 'light'
+      : 'dark'
+  );
 
   const [captureMode, setCaptureMode] = useState<CaptureMode>('new');
   const [viewMode, setViewMode] = useState<QuickViewMode>('edit');
@@ -300,14 +279,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     const set = new Set<string>([...effectiveNotebooks, ...extraNotebooks]);
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [effectiveNotebooks, extraNotebooks]);
-
-  const segments = useMemo(() => {
-    return selectedFolder ? selectedFolder.split('/').map(s => s.trim()).filter(Boolean) : [];
-  }, [selectedFolder]);
-
-  const topLevelFolders = useMemo(() => {
-    return allNotebooks.filter(nb => !nb.includes('/'));
-  }, [allNotebooks]);
 
   const [activeBreadcrumbPath, setActiveBreadcrumbPath] = useState<string | null>(null);
 
@@ -358,13 +329,17 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     }
   }, [newSubfolderName, activeBreadcrumbPath, selectedFolder, effectiveProfileId, onExternalNotebookCreated]);
 
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const cmViewRef = useRef<EditorView | null>(null);
+  const pendingCommandRef = useRef<((view: EditorView) => void) | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const initializedFolderRef = useRef<boolean>(false);
   const hasManualProfileSwitchRef = useRef<boolean>(false);
-  const isComposingRef = useRef<boolean>(false);
-  const prevBodyRef = useRef<string>('');
+  const bodyInputRef = useRef<string>('');
   const loadGenRef = useRef<number>(0);
+  const hotstringsRef = useRef<HotstringMap>(resolvedHotstrings);
+  hotstringsRef.current = resolvedHotstrings;
+  const customHotstringsRef = useRef<CustomHotstring[]>(resolvedCustomHotstrings);
+  customHotstringsRef.current = resolvedCustomHotstrings;
 
   const loadTargetProfileVault = useCallback(
     async (pid: string, options?: { syncInitialFolder?: boolean }) => {
@@ -385,6 +360,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         if (mode === 'window') {
           if (data.editorPrefs?.theme) {
             document.documentElement.setAttribute('data-theme', data.editorPrefs.theme);
+            setQuickTheme(data.editorPrefs.theme === 'light' ? 'light' : 'dark');
           }
           setStandaloneHotstrings(
             data.hotstrings
@@ -420,6 +396,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       if (nextProfileId === targetProfileId) return;
 
       hasManualProfileSwitchRef.current = true;
+      setActiveProfileId(nextProfileId);
+      setProfilesList(listProfiles());
       setTargetProfileId(nextProfileId);
       setSelectedFolder('');
       setActiveBreadcrumbPath(null);
@@ -464,6 +442,22 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     };
   }, [isProfileMenuOpen]);
 
+  // Startup profile reconciliation for standalone Quick Note window
+  useEffect(() => {
+    if (mode !== 'window') return;
+    let cancelled = false;
+    void reconcileActiveProfileFromStorageAndElectron().then(resolved => {
+      if (cancelled || hasManualProfileSwitchRef.current) return;
+      setProfilesList(listProfiles());
+      if (resolved.id !== targetProfileId) {
+        setTargetProfileId(resolved.id);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, targetProfileId]);
+
   // Initial vault load
   useEffect(() => {
     void loadTargetProfileVault(targetProfileId, {
@@ -487,19 +481,47 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       hasManualProfileSwitchRef.current = false;
       setIsProfileMenuOpen(false);
       refreshOnFocus();
-      setTimeout(() => textareaRef.current?.focus(), 40);
+      setTimeout(() => cmViewRef.current?.focus(), 40);
     });
+    const unsubProfileChanged = api?.onActiveProfileChanged?.((nextProfileId: string) => {
+      const cleanId = (nextProfileId || '').trim();
+      setProfilesList(listProfiles());
+      if (cleanId && cleanId !== targetProfileId) {
+        hasManualProfileSwitchRef.current = false;
+        setTargetProfileId(cleanId);
+        setSelectedFolder('');
+        setActiveBreadcrumbPath(null);
+      }
+    });
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === PROFILES_REGISTRY_KEY) {
+        setProfilesList(listProfiles());
+      }
+      if (event.key === ACTIVE_PROFILE_ID_KEY && event.newValue) {
+        const cleanId = event.newValue.trim();
+        setProfilesList(listProfiles());
+        if (cleanId && cleanId !== targetProfileId) {
+          hasManualProfileSwitchRef.current = false;
+          setTargetProfileId(cleanId);
+          setSelectedFolder('');
+          setActiveBreadcrumbPath(null);
+        }
+      }
+    };
     window.addEventListener('focus', refreshOnFocus);
+    window.addEventListener('storage', handleStorageChange);
     return () => {
       unsubFocus?.();
+      unsubProfileChanged?.();
       window.removeEventListener('focus', refreshOnFocus);
+      window.removeEventListener('storage', handleStorageChange);
     };
   }, [mode, targetProfileId, loadTargetProfileVault]);
 
   useEffect(() => {
     if (viewMode === 'edit') {
       setTimeout(() => {
-        textareaRef.current?.focus();
+        cmViewRef.current?.focus();
       }, 30);
     }
   }, [viewMode]);
@@ -549,238 +571,73 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     }
   }, [alwaysOnTop, mode]);
 
-  const updateBodyAndSelection = useCallback(
-    (nextVal: string, selStart: number, selEnd = selStart) => {
-      prevBodyRef.current = nextVal;
-      setBodyInput(nextVal);
-      if (viewMode !== 'edit') setViewMode('edit');
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.focus();
-        el.setSelectionRange(selStart, selEnd);
-      });
+  const runEditorCommand = useCallback(
+    (fn: (view: EditorView) => void) => {
+      if (viewMode !== 'edit' || !cmViewRef.current) {
+        pendingCommandRef.current = fn;
+        if (viewMode !== 'edit') {
+          setViewMode('edit');
+        }
+        return;
+      }
+      fn(cmViewRef.current);
     },
     [viewMode]
   );
 
-  const wrapSelectionWithMarkers = useCallback(
-    (prefix: string, suffix: string, placeholder: string) => {
-      const el = textareaRef.current;
-      const start = el?.selectionStart ?? bodyInput.length;
-      const end = el?.selectionEnd ?? bodyInput.length;
-
-      // Toggle off if already wrapped around selection
-      const before = bodyInput.slice(Math.max(0, start - prefix.length), start);
-      const after = bodyInput.slice(end, Math.min(bodyInput.length, end + suffix.length));
-      if (
-        before === prefix &&
-        after === suffix &&
-        !(prefix === '*' && bodyInput.slice(Math.max(0, start - 2), start) === '**')
-      ) {
-        const unwrapped =
-          bodyInput.slice(0, start - prefix.length) +
-          bodyInput.slice(start, end) +
-          bodyInput.slice(end + suffix.length);
-        updateBodyAndSelection(
-          unwrapped,
-          start - prefix.length,
-          end - prefix.length
-        );
-        return;
-      }
-
-      const selected = bodyInput.slice(start, end);
-      const inner = selected || placeholder;
-      const inserted = `${prefix}${inner}${suffix}`;
-      const nextVal = bodyInput.slice(0, start) + inserted + bodyInput.slice(end);
-      updateBodyAndSelection(
-        nextVal,
-        start + prefix.length,
-        start + prefix.length + inner.length
-      );
-    },
-    [bodyInput, updateBodyAndSelection]
-  );
-
-  const toggleLineListPrefix = useCallback(
-    (kind: 'bullet' | 'task') => {
-      const el = textareaRef.current;
-      const selStart = el?.selectionStart ?? bodyInput.length;
-      const selEnd = el?.selectionEnd ?? bodyInput.length;
-
-      const blockStart = bodyInput.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-      const nextNewline = bodyInput.indexOf('\n', selEnd);
-      const blockEnd = nextNewline === -1 ? bodyInput.length : nextNewline;
-
-      const segment = bodyInput.slice(blockStart, blockEnd);
-      const lines = segment.split('\n');
-      let cursorDelta = 0;
-
-      const updatedLines = lines.map((line, idx) => {
-        const taskMatch = line.match(/^(\s*)([-*+]\s+\[[ xX]\]\s+)(.*)$/);
-        const bulletMatch = !taskMatch ? line.match(/^(\s*)([-*+]\s+)(.*)$/) : null;
-        const orderedMatch = !taskMatch && !bulletMatch ? line.match(/^(\s*)(\d+[.)]\s+)(.*)$/) : null;
-        const indentOnly = line.match(/^(\s*)/)?.[1] ?? '';
-
-        const existingPrefixLen = taskMatch
-          ? taskMatch[1].length + taskMatch[2].length
-          : bulletMatch
-          ? bulletMatch[1].length + bulletMatch[2].length
-          : orderedMatch
-          ? orderedMatch[1].length + orderedMatch[2].length
-          : indentOnly.length;
-
-        let nextLine: string;
-        if (kind === 'bullet') {
-          if (bulletMatch) {
-            nextLine = `${bulletMatch[1]}${bulletMatch[3]}`;
-          } else {
-            nextLine = `${indentOnly}- ${line.slice(existingPrefixLen)}`;
-          }
-        } else {
-          if (taskMatch) {
-            nextLine = `${taskMatch[1]}${taskMatch[3]}`;
-          } else {
-            nextLine = `${indentOnly}- [ ] ${line.slice(existingPrefixLen)}`;
-          }
-        }
-
-        if (idx === lines.length - 1) {
-          cursorDelta = nextLine.length - line.length;
-        }
-        return nextLine;
-      });
-
-      const replacedSegment = updatedLines.join('\n');
-      const nextVal = bodyInput.slice(0, blockStart) + replacedSegment + bodyInput.slice(blockEnd);
-      const nextCursor = Math.max(blockStart, selEnd + cursorDelta);
-      updateBodyAndSelection(nextVal, selStart === selEnd ? nextCursor : blockStart, selStart === selEnd ? nextCursor : blockStart + replacedSegment.length);
-    },
-    [bodyInput, updateBodyAndSelection]
-  );
-
-  const insertSnippetAtCursor = useCallback(
-    (snippet: string, selectRange?: [number, number]) => {
-      const el = textareaRef.current;
-      const start = el?.selectionStart ?? bodyInput.length;
-      const end = el?.selectionEnd ?? bodyInput.length;
-      const nextVal = bodyInput.slice(0, start) + snippet + bodyInput.slice(end);
-      if (selectRange) {
-        updateBodyAndSelection(nextVal, start + selectRange[0], start + selectRange[1]);
-      } else {
-        const pos = start + snippet.length;
-        updateBodyAndSelection(nextVal, pos, pos);
-      }
-    },
-    [bodyInput, updateBodyAndSelection]
-  );
-
   const handleBold = useCallback(() => {
-    wrapSelectionWithMarkers('**', '**', 'bold');
-  }, [wrapSelectionWithMarkers]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'bold'));
+  }, [runEditorCommand]);
 
   const handleItalic = useCallback(() => {
-    wrapSelectionWithMarkers('*', '*', 'italic');
-  }, [wrapSelectionWithMarkers]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'italic'));
+  }, [runEditorCommand]);
 
   const handleInsertLink = useCallback(() => {
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? bodyInput.length;
-    const end = el?.selectionEnd ?? bodyInput.length;
-    const selected = bodyInput.slice(start, end);
-    if (selected) {
-      const snippet = `[${selected}](https://)`;
-      const nextVal = bodyInput.slice(0, start) + snippet + bodyInput.slice(end);
-      updateBodyAndSelection(nextVal, start + selected.length + 3, start + snippet.length - 1);
-    } else {
-      const snippet = `[link text](https://)`;
-      const nextVal = bodyInput.slice(0, start) + snippet + bodyInput.slice(end);
-      updateBodyAndSelection(nextVal, start + 1, start + 10);
-    }
-  }, [bodyInput, updateBodyAndSelection]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'link'));
+  }, [runEditorCommand]);
 
   const handleBullet = useCallback(() => {
-    toggleLineListPrefix('bullet');
-  }, [toggleLineListPrefix]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'bulletList'));
+  }, [runEditorCommand]);
 
   const handleTask = useCallback(() => {
-    toggleLineListPrefix('task');
-  }, [toggleLineListPrefix]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'checkbox'));
+  }, [runEditorCommand]);
 
   const handleDivider = useCallback(() => {
-    const el = textareaRef.current;
-    const start = el?.selectionStart ?? bodyInput.length;
-    const lineStart = bodyInput.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
-    const beforeOnLine = bodyInput.slice(lineStart, start);
-    const snippet = beforeOnLine.trim().length > 0 ? '\n---\n' : '---\n';
-    insertSnippetAtCursor(snippet);
-  }, [bodyInput, insertSnippetAtCursor]);
+    runEditorCommand(view => applyRichMarkdownCommand(view, 'hr'));
+  }, [runEditorCommand]);
 
   const handleTimestamp = useCallback(() => {
-    insertSnippetAtCursor(formatStudyTimestamp(Date.now()));
-  }, [insertSnippetAtCursor]);
+    runEditorCommand(view => {
+      const stamp = formatStudyTimestamp(Date.now());
+      const { from, to } = view.state.selection.main;
+      view.dispatch({
+        changes: { from, to, insert: stamp },
+        selection: { anchor: from + stamp.length },
+      });
+      view.focus();
+    });
+  }, [runEditorCommand]);
 
-  const handleBodyChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const nextVal = e.target.value;
-      const el = e.target;
-      const nativeEvt = e.nativeEvent as InputEvent | undefined;
-      const inputType = nativeEvt?.inputType || '';
-      const isDeletion =
-        inputType.startsWith('delete') ||
-        inputType === 'historyUndo' ||
-        inputType === 'historyRedo' ||
-        (!inputType && nextVal.length < prevBodyRef.current.length);
-
-      if (
-        !isComposingRef.current &&
-        !isDeletion &&
-        el.selectionStart !== null &&
-        el.selectionStart === el.selectionEnd
-      ) {
-        const cursor = el.selectionStart;
-        const beforeCursor = nextVal.slice(0, cursor);
-        if (beforeCursor.length >= 2) {
-          const matched = hotstringCandidates.find(c => beforeCursor.endsWith(c.trigger));
-          if (matched) {
-            const { text: expandedText, selectOffset } = matched.resolve();
-            const triggerStart = cursor - matched.trigger.length;
-            const replaced =
-              nextVal.slice(0, triggerStart) + expandedText + nextVal.slice(cursor);
-            const nextSelStart = selectOffset
-              ? triggerStart + selectOffset[0]
-              : triggerStart + expandedText.length;
-            const nextSelEnd = selectOffset
-              ? triggerStart + selectOffset[1]
-              : triggerStart + expandedText.length;
-
-            prevBodyRef.current = replaced;
-            setBodyInput(replaced);
-            requestAnimationFrame(() => {
-              const target = textareaRef.current;
-              if (!target) return;
-              target.setSelectionRange(nextSelStart, nextSelEnd);
-            });
-            return;
-          }
-        }
-      }
-
-      prevBodyRef.current = nextVal;
-      setBodyInput(nextVal);
-    },
-    [hotstringCandidates]
-  );
+  const handleCmBodyChange = useCallback((nextVal: string) => {
+    bodyInputRef.current = nextVal;
+    setBodyInput(nextVal);
+  }, []);
 
   const handleSave = useCallback(
     async (action: 'close' | 'new') => {
-      const trimmedBody = bodyInput.trimEnd();
+      const currentBody =
+        viewMode === 'edit' && cmViewRef.current
+          ? cmViewRef.current.state.doc.toString()
+          : bodyInputRef.current;
+      const trimmedBody = currentBody.trimEnd();
       const trimmedTitle = titleInput.trim();
       if (!trimmedBody && !trimmedTitle) {
         setErrorFeedback('Type a quick note or title first.');
         setViewMode('edit');
-        setTimeout(() => textareaRef.current?.focus(), 20);
+        setTimeout(() => cmViewRef.current?.focus(), 20);
         return;
       }
 
@@ -858,13 +715,19 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             : `Saved to ${activeProfile.name} › ${selectedFolder || 'Inbox (Root)'}`;
         setStatusFeedback(destLabel);
         setTitleInput('');
-        prevBodyRef.current = '';
+        bodyInputRef.current = '';
         setBodyInput('');
+        if (cmViewRef.current && cmViewRef.current.state.doc.length > 0) {
+          cmViewRef.current.dispatch({
+            changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: '' },
+            selection: { anchor: 0 },
+          });
+        }
         setViewMode('edit');
         setTimeout(() => {
           setStatusFeedback(prev => (prev === destLabel ? null : prev));
         }, 3000);
-        setTimeout(() => textareaRef.current?.focus(), 20);
+        setTimeout(() => cmViewRef.current?.focus(), 20);
       } catch (err) {
         setErrorFeedback(err instanceof Error ? err.message : 'Failed to save quick note.');
       } finally {
@@ -872,7 +735,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       }
     },
     [
-      bodyInput,
+      viewMode,
       titleInput,
       effectiveProfileId,
       activeProfile.name,
@@ -884,193 +747,189 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     ]
   );
 
-  const handleTextareaKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      const mod = e.ctrlKey || e.metaKey;
+  const handleSaveRef = useRef(handleSave);
+  handleSaveRef.current = handleSave;
+  const handleCloseWindowRef = useRef(handleCloseWindow);
+  handleCloseWindowRef.current = handleCloseWindow;
 
-      if (mod && e.key === 'Enter') {
-        e.preventDefault();
-        void handleSave(e.shiftKey ? 'new' : 'close');
-        return;
-      }
+  const editorPlaceholder =
+    captureMode === 'append'
+      ? 'Capture lecture notes, ;l; dividers, ;time; stamps, or - [ ] tasks...'
+      : 'Jot down Markdown, ;l; dividers, ;meet; templates, or ;todo; tasks...';
 
-      if (mod && !e.shiftKey && !e.altKey) {
-        const lower = e.key.toLowerCase();
-        if (lower === 'b') {
-          e.preventDefault();
-          handleBold();
-          return;
-        }
-        if (lower === 'i') {
-          e.preventDefault();
-          handleItalic();
-          return;
-        }
-        if (lower === 'k') {
-          e.preventDefault();
-          handleInsertLink();
-          return;
-        }
-      }
+  const cmExtensions = useMemo(() => {
+    return [
+      markdown(),
+      liveMarkdownExtension,
+      EditorView.lineWrapping,
+      placeholder(editorPlaceholder),
+      EditorView.contentAttributes.of({
+        spellcheck: 'true',
+        autocorrect: 'on',
+      }),
+      Prec.highest(
+        EditorView.domEventHandlers({
+          keydown(e, view) {
+            const mod = e.ctrlKey || e.metaKey;
 
-      if (mod && e.shiftKey && !e.altKey) {
-        const lower = e.key.toLowerCase();
-        if (lower === 'l') {
-          e.preventDefault();
-          handleBullet();
-          return;
-        }
-        if (lower === 'x') {
-          e.preventDefault();
-          handleTask();
-          return;
-        }
-        if (e.key === '-' || e.key === '_') {
-          e.preventDefault();
-          handleDivider();
-          return;
-        }
-      }
-
-      // Smart List Continuation on Enter
-      if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && !isComposingRef.current) {
-        const el = e.currentTarget;
-        const selStart = el.selectionStart ?? bodyInput.length;
-        const selEnd = el.selectionEnd ?? bodyInput.length;
-        if (selStart === selEnd) {
-          const lineStart = bodyInput.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-          const nextNl = bodyInput.indexOf('\n', selStart);
-          const lineEnd = nextNl === -1 ? bodyInput.length : nextNl;
-          const lineText = bodyInput.slice(lineStart, lineEnd);
-          const cursorCol = selStart - lineStart;
-
-          // 1. Task checkbox
-          const taskMatch = lineText.match(/^(\s*)([-*+])\s+\[([ xX])\](?:\s+(.*))?$/);
-          if (taskMatch) {
-            const indent = taskMatch[1];
-            const marker = taskMatch[2];
-            const itemBody = taskMatch[4] ?? '';
-            const prefixMatch = lineText.match(/^(\s*[-*+]\s+\[[ xX]\]\s*)/);
-            const prefixLen = prefixMatch ? prefixMatch[1].length : lineText.length;
-            if (cursorCol >= prefixLen || itemBody.trim() === '') {
+            if (mod && e.key === 'Enter') {
               e.preventDefault();
-              if (itemBody.trim() === '') {
-                const nextVal = bodyInput.slice(0, lineStart) + bodyInput.slice(lineEnd);
-                updateBodyAndSelection(nextVal, lineStart, lineStart);
-              } else {
-                const insertStr = `\n${indent}${marker} [ ] `;
-                const nextVal = bodyInput.slice(0, selStart) + insertStr + bodyInput.slice(selEnd);
-                const nextPos = selStart + insertStr.length;
-                updateBodyAndSelection(nextVal, nextPos, nextPos);
-              }
-              return;
+              e.stopPropagation();
+              void handleSaveRef.current(e.shiftKey ? 'new' : 'close');
+              return true;
             }
-          }
 
-          // 2. Unordered bullet
-          const bulletMatch = lineText.match(/^(\s*)([-*+])(\s+)(.*)$/);
-          if (bulletMatch) {
-            const indent = bulletMatch[1];
-            const marker = bulletMatch[2];
-            const prefixLen = indent.length + marker.length + bulletMatch[3].length;
-            const itemBody = bulletMatch[4];
-            if (cursorCol >= prefixLen || itemBody.trim() === '') {
+            if (mod && !e.shiftKey && !e.altKey) {
+              const lower = e.key.toLowerCase();
+              if (lower === 'b') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'bold');
+                return true;
+              }
+              if (lower === 'i') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'italic');
+                return true;
+              }
+              if (lower === 'k') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'link');
+                return true;
+              }
+            }
+
+            if (mod && e.shiftKey && !e.altKey) {
+              const lower = e.key.toLowerCase();
+              if (lower === 'l') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'bulletList');
+                return true;
+              }
+              if (lower === 'x') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'checkbox');
+                return true;
+              }
+              if (lower === 'c') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'inlineCode');
+                return true;
+              }
+              if (e.key === '-' || e.key === '_') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, 'hr');
+                return true;
+              }
+            }
+
+            if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && !view.composing) {
+              if (handleSmartListEnter(view)) {
+                e.preventDefault();
+                e.stopPropagation();
+                return true;
+              }
+            }
+
+            if (e.key === 'Tab' && !mod && !e.altKey) {
+              if (handleSmartTabIndent(view, e.shiftKey)) {
+                e.preventDefault();
+                e.stopPropagation();
+                return true;
+              }
+            }
+
+            if (e.key === 'Escape') {
               e.preventDefault();
-              if (itemBody.trim() === '') {
-                const nextVal = bodyInput.slice(0, lineStart) + bodyInput.slice(lineEnd);
-                updateBodyAndSelection(nextVal, lineStart, lineStart);
-              } else {
-                const insertStr = `\n${indent}${marker} `;
-                const nextVal = bodyInput.slice(0, selStart) + insertStr + bodyInput.slice(selEnd);
-                const nextPos = selStart + insertStr.length;
-                updateBodyAndSelection(nextVal, nextPos, nextPos);
-              }
-              return;
+              e.stopPropagation();
+              handleCloseWindowRef.current();
+              return true;
             }
-          }
 
-          // 3. Ordered list
-          const orderedMatch = lineText.match(/^(\s*)(\d+)([.)])(\s+)(.*)$/);
-          if (orderedMatch) {
-            const indent = orderedMatch[1];
-            const num = parseInt(orderedMatch[2], 10);
-            const punct = orderedMatch[3];
-            const prefixLen = indent.length + orderedMatch[2].length + punct.length + orderedMatch[4].length;
-            const itemBody = orderedMatch[5];
-            if (cursorCol >= prefixLen || itemBody.trim() === '') {
-              e.preventDefault();
-              if (itemBody.trim() === '') {
-                const nextVal = bodyInput.slice(0, lineStart) + bodyInput.slice(lineEnd);
-                updateBodyAndSelection(nextVal, lineStart, lineStart);
-              } else {
-                const insertStr = `\n${indent}${num + 1}${punct} `;
-                const nextVal = bodyInput.slice(0, selStart) + insertStr + bodyInput.slice(selEnd);
-                const nextPos = selStart + insertStr.length;
-                updateBodyAndSelection(nextVal, nextPos, nextPos);
-              }
-              return;
-            }
-          }
-        }
-      }
-
-      // Tab / Shift+Tab line indentation
-      if (e.key === 'Tab' && !mod && !e.altKey) {
-        e.preventDefault();
-        const el = e.currentTarget;
-        const selStart = el.selectionStart ?? bodyInput.length;
-        const selEnd = el.selectionEnd ?? bodyInput.length;
-        const blockStart = bodyInput.lastIndexOf('\n', Math.max(0, selStart - 1)) + 1;
-        const nextNl = bodyInput.indexOf('\n', selEnd);
-        const blockEnd = nextNl === -1 ? bodyInput.length : nextNl;
-        const segment = bodyInput.slice(blockStart, blockEnd);
-        const lines = segment.split('\n');
-
-        let firstDelta = 0;
-        let totalDelta = 0;
-        const nextLines = lines.map((line, idx) => {
-          if (e.shiftKey) {
-            const m = line.match(/^(\t| {1,2})/);
-            if (m) {
-              if (idx === 0) firstDelta = -m[0].length;
-              totalDelta -= m[0].length;
-              return line.slice(m[0].length);
-            }
-            return line;
-          }
-          if (idx === 0) firstDelta = 2;
-          totalDelta += 2;
-          return `  ${line}`;
-        });
-
-        const nextSegment = nextLines.join('\n');
-        const nextVal = bodyInput.slice(0, blockStart) + nextSegment + bodyInput.slice(blockEnd);
-        updateBodyAndSelection(
-          nextVal,
-          Math.max(blockStart, selStart + firstDelta),
-          Math.max(blockStart, selEnd + totalDelta)
+            return false;
+          },
+        })
+      ),
+      EditorView.updateListener.of(update => {
+        if (!update.docChanged || update.view.composing) return;
+        const isTyping = update.transactions.some(
+          tr => tr.isUserEvent('input') && !tr.isUserEvent('input.paste') && !tr.isUserEvent('input.drop')
         );
-        return;
-      }
+        if (!isTyping) return;
 
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        handleCloseWindow();
-      }
-    },
-    [
-      bodyInput,
-      handleSave,
-      handleBold,
-      handleItalic,
-      handleInsertLink,
-      handleBullet,
-      handleTask,
-      handleDivider,
-      handleCloseWindow,
-      updateBodyAndSelection,
-    ]
-  );
+        const sel = update.state.selection.main;
+        if (!sel.empty) return;
+
+        const head = sel.head;
+        const line = update.state.doc.lineAt(head);
+        const before = line.text.slice(0, head - line.from);
+        if (before.length < 2) return;
+
+        // 1. Custom text-expansion hotstrings (sorted longest-first)
+        const customMatches = customHotstringsRef.current
+          .filter(item => item.trigger.length >= 2 && before.endsWith(item.trigger))
+          .sort((a, b) => b.trigger.length - a.trigger.length);
+
+        // 2. Built-in command hotstrings (;l;, ;b;, ;i;, ;todo;, ;ul;, etc.)
+        const actionMatches = (Object.entries(hotstringsRef.current) as [ShortcutActionId, string][])
+          .map(([id, raw]) => ({ id, trigger: (raw || '').trim() }))
+          .filter(
+            item =>
+              item.trigger.length >= 2 &&
+              QUICK_CMD_LOOKUP.has(item.id) &&
+              before.endsWith(item.trigger)
+          )
+          .sort((a, b) => b.trigger.length - a.trigger.length);
+
+        const bestCustom = customMatches[0];
+        const bestAction = actionMatches[0];
+
+        if (bestCustom && (!bestAction || bestCustom.trigger.length >= bestAction.trigger.length)) {
+          const { trigger, replacement } = bestCustom;
+          const resolvedReplacement = resolveDynamicHotstringReplacement(replacement);
+          queueMicrotask(() => {
+            const view = cmViewRef.current;
+            if (!view) return;
+            const curHead = view.state.selection.main.head;
+            if (curHead < trigger.length) return;
+            if (view.state.sliceDoc(curHead - trigger.length, curHead) !== trigger) return;
+
+            view.dispatch({
+              changes: { from: curHead - trigger.length, to: curHead, insert: resolvedReplacement },
+              selection: { anchor: curHead - trigger.length + resolvedReplacement.length },
+            });
+            view.focus();
+          });
+          return;
+        }
+
+        if (bestAction) {
+          const { id, trigger } = bestAction;
+          const mdCmd = QUICK_CMD_LOOKUP.get(id);
+          if (!mdCmd) return;
+          queueMicrotask(() => {
+            const view = cmViewRef.current;
+            if (!view) return;
+            const curHead = view.state.selection.main.head;
+            if (curHead < trigger.length) return;
+            if (view.state.sliceDoc(curHead - trigger.length, curHead) !== trigger) return;
+
+            view.dispatch({
+              changes: { from: curHead - trigger.length, to: curHead, insert: '' },
+              selection: { anchor: curHead - trigger.length },
+            });
+            applyRichMarkdownCommand(view, mdCmd, mdCmd === 'table' ? { rows: 3, cols: 3 } : undefined);
+          });
+        }
+      }),
+    ];
+  }, [editorPlaceholder]);
 
   const togglePreviewTaskCheckbox = useCallback(
     (targetIdx: number) => {
@@ -1083,8 +942,13 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               ? lines[i].replace(/\[[xX]\]/, '[ ]')
               : lines[i].replace(/\[ \]/, '[x]');
             const nextVal = lines.join('\n');
-            prevBodyRef.current = nextVal;
+            bodyInputRef.current = nextVal;
             setBodyInput(nextVal);
+            if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== nextVal) {
+              cmViewRef.current.dispatch({
+                changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: nextVal },
+              });
+            }
             break;
           }
           seen++;
@@ -1513,6 +1377,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         <div className="flex items-center gap-0.5 overflow-x-auto">
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleBold}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
             title="Bold (Ctrl+B)"
@@ -1522,6 +1387,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleItalic}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
             title="Italic (Ctrl+I)"
@@ -1531,6 +1397,17 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
+            onClick={handleInsertLink}
+            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
+            title="Insert / Wrap Link (Ctrl+K)"
+            aria-label="Insert Link"
+          >
+            <Link2 size={12} />
+          </button>
+          <button
+            type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleBullet}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
             title="Bullet List (Ctrl+Shift+L)"
@@ -1540,6 +1417,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleTask}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 transition"
             title="Task Checkbox - [ ] (Ctrl+Shift+X)"
@@ -1549,6 +1427,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleDivider}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 transition"
             title="Insert Horizontal Divider --- (;l; or Ctrl+Shift+-)"
@@ -1559,6 +1438,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
+            onMouseDown={e => e.preventDefault()}
             onClick={handleTimestamp}
             className="px-1.5 py-1 rounded hover:bg-zinc-800 text-cyan-300 hover:text-cyan-200 text-xs flex items-center gap-1 transition"
             title="Insert current timestamp [HH:MM]"
@@ -1578,7 +1458,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 ? 'bg-zinc-800 text-white'
                 : 'text-zinc-400 hover:text-white'
             }`}
-            title="Edit Markdown"
+            title="Edit Markdown (Live Inline Formatting)"
           >
             <Edit3 size={11} />
             <span>Edit</span>
@@ -1599,28 +1479,37 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         </div>
       </div>
 
-      {/* Compact Markdown Editor or Live Rendered Preview */}
+      {/* Live Inline Markdown Editor or Rendered Preview */}
       <div className="flex-1 min-h-0 p-2.5 flex flex-col">
         {viewMode === 'edit' ? (
-          <textarea
-            ref={textareaRef}
-            value={bodyInput}
-            onChange={handleBodyChange}
-            onKeyDown={handleTextareaKeyDown}
-            onCompositionStart={() => {
-              isComposingRef.current = true;
-            }}
-            onCompositionEnd={() => {
-              isComposingRef.current = false;
-            }}
-            spellCheck
-            placeholder={
-              captureMode === 'append'
-                ? 'Capture lecture notes, ;l; dividers, ;time; stamps, or - [ ] tasks...'
-                : 'Jot down Markdown, ;l; dividers, ;meet; templates, or ;todo; tasks...'
-            }
-            className="w-full h-full flex-1 resize-none bg-zinc-900/40 border border-zinc-800/80 rounded-lg p-2.5 text-xs leading-relaxed text-zinc-100 placeholder-zinc-500 font-mono focus:outline-none focus:border-cyan-500 select-text"
-          />
+          <div className="w-full h-full flex-1 min-h-0 nn-quicknote-editor bg-zinc-900/40 border border-zinc-800/80 rounded-lg overflow-hidden focus-within:border-cyan-500 select-text">
+            <CodeMirror
+              value={bodyInput}
+              height="100%"
+              theme={quickTheme}
+              basicSetup={{
+                lineNumbers: false,
+                foldGutter: false,
+                highlightActiveLineGutter: false,
+                autocompletion: false,
+              }}
+              extensions={cmExtensions}
+              onCreateEditor={view => {
+                cmViewRef.current = view;
+                const pending = pendingCommandRef.current;
+                pendingCommandRef.current = null;
+                requestAnimationFrame(() => {
+                  if (pending) {
+                    pending(view);
+                  } else if (viewMode === 'edit') {
+                    view.focus();
+                  }
+                });
+              }}
+              onChange={handleCmBodyChange}
+              className="h-full"
+            />
+          </div>
         ) : (
           <div className="w-full h-full flex-1 overflow-y-auto bg-zinc-900/40 border border-zinc-800/80 rounded-lg p-3 select-text">
             {bodyInput.trim() ? (

@@ -15,6 +15,7 @@ import {
   DEFAULT_PROFILE_ID,
   getOrCreateProfileE2eeSalt,
   readProfileLocalStorage,
+  reconcileActiveProfileFromStorageAndElectron,
   removeProfileLocalStorage,
   updateProfileNoteCount,
   writeProfileLocalStorage,
@@ -441,6 +442,10 @@ export async function saveNoteToProfile(
   } finally {
     closeProfileDatabase(db);
   }
+}
+
+export async function resolveStartupProfileAsync(): Promise<VaultProfile> {
+  return reconcileActiveProfileFromStorageAndElectron();
 }
 
 export {

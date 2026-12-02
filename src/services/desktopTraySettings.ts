@@ -17,6 +17,12 @@ export interface VaultExternalUpdatePayload {
   profileId: string;
 }
 
+export interface PersistedElectronAppState {
+  activeProfileId: string;
+  activeProfileUpdatedAt?: number;
+  profiles?: unknown[] | null;
+}
+
 export interface ElectronDesktopBridge {
   isElectron?: boolean;
   getTraySettings?: () => Promise<TrayBehaviorSettings>;
@@ -28,6 +34,22 @@ export interface ElectronDesktopBridge {
   setQuickNoteAlwaysOnTop?: (pinned: boolean) => Promise<void>;
   notifyQuickNoteSaved?: (payload: VaultExternalUpdatePayload) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
+  getActiveProfileIdSync?: () => string;
+  getAppStateSync?: () => PersistedElectronAppState;
+  getActiveProfileId?: () => Promise<string>;
+  getAppState?: () => Promise<PersistedElectronAppState>;
+  setActiveProfileIdSync?: (
+    profileId: string,
+    profiles?: unknown[],
+    activeProfileUpdatedAt?: number
+  ) => string;
+  setActiveProfileId?: (
+    profileId: string,
+    profiles?: unknown[],
+    activeProfileUpdatedAt?: number
+  ) => Promise<string>;
+  setProfilesRegistry?: (profiles: unknown[]) => Promise<{ ok: boolean }>;
+  onActiveProfileChanged?: (callback: (profileId: string) => void) => () => void;
   onTraySyncNow?: (callback: () => void) => () => void;
   onVaultExternalUpdate?: (callback: (payload: VaultExternalUpdatePayload) => void) => () => void;
   onQuickNoteFocus?: (callback: () => void) => () => void;

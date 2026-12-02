@@ -14,6 +14,28 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setQuickNoteAlwaysOnTop: (pinned) => ipcRenderer.invoke('quick-note:set-always-on-top', pinned),
   notifyQuickNoteSaved: (payload) => ipcRenderer.invoke('quick-note:notify-saved', payload),
   focusMainWindow: () => ipcRenderer.invoke('window:open-main'),
+  getActiveProfileIdSync: () => ipcRenderer.sendSync('profile:get-active-sync'),
+  getAppStateSync: () => ipcRenderer.sendSync('profile:get-app-state-sync'),
+  getActiveProfileId: () => ipcRenderer.invoke('profile:get-active'),
+  getAppState: () => ipcRenderer.invoke('profile:get-app-state'),
+  setActiveProfileIdSync: (profileId, profiles, activeProfileUpdatedAt) =>
+    ipcRenderer.sendSync('profile:set-active-sync', {
+      activeProfileId: profileId,
+      activeProfileUpdatedAt: typeof activeProfileUpdatedAt === 'number' ? activeProfileUpdatedAt : Date.now(),
+      ...(Array.isArray(profiles) ? { profiles } : {}),
+    }),
+  setActiveProfileId: (profileId, profiles, activeProfileUpdatedAt) =>
+    ipcRenderer.invoke('profile:set-active', {
+      activeProfileId: profileId,
+      activeProfileUpdatedAt: typeof activeProfileUpdatedAt === 'number' ? activeProfileUpdatedAt : Date.now(),
+      ...(Array.isArray(profiles) ? { profiles } : {}),
+    }),
+  setProfilesRegistry: (profiles) => ipcRenderer.invoke('profile:set-registry', profiles),
+  onActiveProfileChanged: (callback) => {
+    const listener = (_event, profileId) => callback(profileId);
+    ipcRenderer.on('profile:active-changed', listener);
+    return () => ipcRenderer.removeListener('profile:active-changed', listener);
+  },
   onTraySyncNow: (callback) => {
     const listener = () => callback();
     ipcRenderer.on('tray:sync-now', listener);

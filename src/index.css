@@ -88,6 +88,36 @@ body.is-electron *,
   padding: 1rem 1.25rem 3rem;
 }
 
+.nn-quicknote-editor .cm-editor {
+  height: 100%;
+  font-size: 13px;
+}
+
+.nn-quicknote-editor .cm-scroller {
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+  line-height: 1.55;
+}
+
+.nn-quicknote-editor .cm-content {
+  padding: 0.625rem 0.75rem 1.5rem;
+}
+
+.nn-quicknote-editor .cm-placeholder {
+  color: #71717a;
+}
+
+.nn-quicknote-editor .cm-nn-h1 {
+  font-size: 1.38em;
+}
+
+.nn-quicknote-editor .cm-nn-h2 {
+  font-size: 1.2em;
+}
+
+.nn-quicknote-editor .cm-nn-h3 {
+  font-size: 1.08em;
+}
+
 /* Live Markdown Preview Decorations (inside Edit mode on non-cursor lines) */
 .cm-nn-h1 {
   font-size: 1.7em;

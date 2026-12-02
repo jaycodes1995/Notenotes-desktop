@@ -22,9 +22,112 @@ let tray = null;
 let isQuitting = false;
 let traySettings = { ...DEFAULT_TRAY_SETTINGS };
 let registeredQuickNoteAccelerator = null;
+let appState = {
+  activeProfileId: 'default',
+  activeProfileUpdatedAt: 0,
+  profiles: null,
+};
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+}
 
 function getTraySettingsFilePath() {
   return path.join(app.getPath('userData'), 'notenotes-tray-settings.json');
+}
+
+function getAppStateFilePath() {
+  return path.join(app.getPath('userData'), 'app-state.json');
+}
+
+function loadAppStateFromDisk() {
+  try {
+    const filePath = getAppStateFilePath();
+    if (!fsSync.existsSync(filePath)) return;
+    const raw = fsSync.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const nextActiveId =
+        typeof parsed.activeProfileId === 'string' && parsed.activeProfileId.trim()
+          ? parsed.activeProfileId.trim()
+          : 'default';
+      const nextUpdatedAt =
+        typeof parsed.activeProfileUpdatedAt === 'number' && Number.isFinite(parsed.activeProfileUpdatedAt)
+          ? parsed.activeProfileUpdatedAt
+          : 0;
+      const nextProfiles = Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+        ? parsed.profiles
+        : null;
+      appState = {
+        activeProfileId: nextActiveId,
+        activeProfileUpdatedAt: nextUpdatedAt,
+        profiles: nextProfiles,
+      };
+    }
+  } catch {
+    // Keep existing in-memory appState if disk read fails
+  }
+}
+
+function saveAppStateToDisk() {
+  try {
+    const filePath = getAppStateFilePath();
+    const dir = path.dirname(filePath);
+    fsSync.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fsSync.writeFileSync(tmpPath, JSON.stringify(appState, null, 2), 'utf8');
+    fsSync.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fsSync.writeFileSync(getAppStateFilePath(), JSON.stringify(appState, null, 2), 'utf8');
+    } catch {
+      // Ignore write errors
+    }
+  }
+}
+
+function applyAppStateUpdate(payload, senderWebContentsId) {
+  if (!payload) return appState;
+  const incomingId =
+    typeof payload === 'string'
+      ? payload.trim()
+      : typeof payload.activeProfileId === 'string'
+      ? payload.activeProfileId.trim()
+      : '';
+  const incomingUpdatedAt =
+    typeof payload === 'object' &&
+    typeof payload.activeProfileUpdatedAt === 'number' &&
+    Number.isFinite(payload.activeProfileUpdatedAt)
+      ? payload.activeProfileUpdatedAt
+      : Date.now();
+  const incomingProfiles =
+    typeof payload === 'object' && Array.isArray(payload.profiles) && payload.profiles.length > 0
+      ? payload.profiles
+      : appState.profiles;
+
+  const previousId = appState.activeProfileId;
+  appState = {
+    activeProfileId: incomingId || appState.activeProfileId || 'default',
+    activeProfileUpdatedAt: incomingUpdatedAt,
+    profiles: incomingProfiles,
+  };
+  saveAppStateToDisk();
+
+  if (appState.activeProfileId && appState.activeProfileId !== previousId) {
+    const targets = [mainWindow, quickNoteWindow];
+    for (const win of targets) {
+      if (win && !win.isDestroyed() && win.webContents.id !== senderWebContentsId) {
+        try {
+          win.webContents.send('profile:active-changed', appState.activeProfileId);
+        } catch {
+          // Ignore send failures during window teardown
+        }
+      }
+    }
+  }
+
+  return appState;
 }
 
 function loadTraySettingsFromDisk() {
@@ -194,16 +297,30 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
+  const activeProfileQuery = appState.activeProfileId || 'default';
   const devUrl = process.env.ELECTRON_START_URL || (!app.isPackaged ? 'http://localhost:3000' : '');
   if (!app.isPackaged && devUrl) {
-    mainWindow.loadURL(devUrl).catch(() => {
-      mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    let targetDevUrl = devUrl;
+    try {
+      const parsed = new URL(devUrl);
+      parsed.searchParams.set('profile', activeProfileQuery);
+      targetDevUrl = parsed.toString();
+    } catch {
+      targetDevUrl = `${devUrl}${devUrl.includes('?') ? '&' : '?'}profile=${encodeURIComponent(activeProfileQuery)}`;
+    }
+    mainWindow.loadURL(targetDevUrl).catch(() => {
+      mainWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+        query: { profile: activeProfileQuery },
+      });
     });
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      query: { profile: activeProfileQuery },
+    });
   }
 
   mainWindow.on('close', (event) => {
+    saveAppStateToDisk();
     if (!isQuitting && traySettings.minimizeToTray && tray) {
       event.preventDefault();
       mainWindow.hide();
@@ -257,24 +374,26 @@ function openOrFocusQuickNoteWindow() {
     return { action: 'deny' };
   });
 
+  const activeProfileQuery = appState.activeProfileId || 'default';
   const devUrl = process.env.ELECTRON_START_URL || (!app.isPackaged ? 'http://localhost:3000' : '');
   if (!app.isPackaged && devUrl) {
     let quickDevUrl = devUrl;
     try {
       const parsed = new URL(devUrl);
       parsed.searchParams.set('mode', 'quick-note');
+      parsed.searchParams.set('profile', activeProfileQuery);
       quickDevUrl = parsed.toString();
     } catch {
-      quickDevUrl = `${devUrl}${devUrl.includes('?') ? '&' : '?'}mode=quick-note`;
+      quickDevUrl = `${devUrl}${devUrl.includes('?') ? '&' : '?'}mode=quick-note&profile=${encodeURIComponent(activeProfileQuery)}`;
     }
     quickNoteWindow.loadURL(quickDevUrl).catch(() => {
       quickNoteWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
-        query: { mode: 'quick-note' },
+        query: { mode: 'quick-note', profile: activeProfileQuery },
       });
     });
   } else {
     quickNoteWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
-      query: { mode: 'quick-note' },
+      query: { mode: 'quick-note', profile: activeProfileQuery },
     });
   }
 
@@ -1061,27 +1180,80 @@ ipcMain.handle('quick-note:notify-saved', (_event, payload) => {
   }
 });
 
+ipcMain.on('profile:get-active-sync', (event) => {
+  event.returnValue = appState.activeProfileId || 'default';
+});
+
+ipcMain.on('profile:get-app-state-sync', (event) => {
+  event.returnValue = {
+    activeProfileId: appState.activeProfileId || 'default',
+    activeProfileUpdatedAt: appState.activeProfileUpdatedAt || 0,
+    profiles: Array.isArray(appState.profiles) ? appState.profiles : null,
+  };
+});
+
+ipcMain.on('profile:set-active-sync', (event, payload) => {
+  const updated = applyAppStateUpdate(payload, event.sender.id);
+  event.returnValue = updated.activeProfileId;
+});
+
+ipcMain.on('profile:set-active', (event, payload) => {
+  applyAppStateUpdate(payload, event.sender.id);
+});
+
+ipcMain.handle('profile:get-active', () => appState.activeProfileId || 'default');
+
+ipcMain.handle('profile:get-app-state', () => ({
+  activeProfileId: appState.activeProfileId || 'default',
+  activeProfileUpdatedAt: appState.activeProfileUpdatedAt || 0,
+  profiles: Array.isArray(appState.profiles) ? appState.profiles : null,
+}));
+
+ipcMain.handle('profile:set-active', (event, payload) => {
+  const updated = applyAppStateUpdate(payload, event.sender.id);
+  return updated.activeProfileId;
+});
+
+ipcMain.handle('profile:set-registry', (_event, profiles) => {
+  if (Array.isArray(profiles) && profiles.length > 0) {
+    appState = {
+      ...appState,
+      profiles,
+    };
+    saveAppStateToDisk();
+  }
+  return { ok: true };
+});
+
 ipcMain.handle('window:open-main', () => {
   showAndFocusMainWindow();
 });
 
-app.whenReady().then(() => {
-  loadTraySettingsFromDisk();
-  createMainWindow();
-  createSystemTray();
-  syncQuickNoteGlobalShortcut();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createMainWindow();
-    } else {
-      showAndFocusMainWindow();
-    }
+if (hasSingleInstanceLock) {
+  app.on('second-instance', () => {
+    showAndFocusMainWindow();
   });
-});
+
+  app.whenReady().then(() => {
+    loadAppStateFromDisk();
+    loadTraySettingsFromDisk();
+    createMainWindow();
+    createSystemTray();
+    syncQuickNoteGlobalShortcut();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createMainWindow();
+      } else {
+        showAndFocusMainWindow();
+      }
+    });
+  });
+}
 
 app.on('before-quit', () => {
   isQuitting = true;
+  saveAppStateToDisk();
 });
 
 app.on('will-quit', () => {

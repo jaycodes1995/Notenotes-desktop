@@ -68,6 +68,7 @@ import { decryptData, encryptData } from '../services/sync/e2ee';
 import { exportActiveVaultZip } from '../services/sync/zipBackup';
 import { clearAllStoredImages, setActiveImageStoreProfile } from '../services/storage/imageStore';
 import {
+  ACTIVE_PROFILE_ID_KEY,
   createProfileRecord,
   DEFAULT_PROFILE_ID,
   getActiveProfile,
@@ -75,6 +76,7 @@ import {
   getOrCreateProfileE2eeSalt,
   hashProfilePin,
   listProfiles,
+  PROFILES_REGISTRY_KEY,
   removeProfileFromRegistry,
   resolveBackupRootFolderName,
   resolveProfileRemoteBasePath,
@@ -89,6 +91,7 @@ import {
   deleteProfileVaultStorage,
   openProfileDatabase,
   readProfileQuickCache,
+  resolveStartupProfileAsync,
   seedEmptyProfileVault,
   writeProfileQuickCache,
 } from '../services/localVault';
@@ -216,6 +219,8 @@ export function useNotesVault() {
   const activeProfileRef = useRef<VaultProfile>(activeProfile);
   activeProfileRef.current = activeProfile;
   const profileLoadGenRef = useRef<number>(0);
+  const [isVaultReady, setIsVaultReady] = useState<boolean>(false);
+  const isVaultReadyRef = useRef<boolean>(false);
 
   const initialCache = useMemo(() => readProfileQuickCache(getActiveProfileId()), []);
   const isMobileInitial = typeof window !== 'undefined' && window.innerWidth < 768;
@@ -416,8 +421,10 @@ export function useNotesVault() {
 
   // Sync lightweight workspace snapshot to profile-scoped localStorage cache when typing has settled (2000ms debounce)
   useEffect(() => {
+    if (!isVaultReady) return;
     const profileIdForSave = activeProfileId;
     const handle = setTimeout(() => {
+      if (!isVaultReadyRef.current || activeProfileIdRef.current !== profileIdForSave) return;
       writeProfileQuickCache(profileIdForSave, {
         notes,
         activeNoteId,
@@ -434,7 +441,7 @@ export function useNotesVault() {
       );
     }, 2000);
     return () => clearTimeout(handle);
-  }, [activeProfileId, notes, activeNoteId, openTabs, customNotebooks, editorPrefs]);
+  }, [isVaultReady, activeProfileId, notes, activeNoteId, openTabs, customNotebooks, editorPrefs]);
 
   // Load any isolated profile's IndexedDB database + config + OAuth credentials
   const loadProfileVault = useCallback(async (profileId: string) => {
@@ -686,7 +693,28 @@ export function useNotesVault() {
   }, []);
 
   useEffect(() => {
-    void loadProfileVault(activeProfileIdRef.current);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resolved = await resolveStartupProfileAsync();
+        if (cancelled) return;
+        setProfiles(listProfiles());
+        if (resolved.id !== activeProfileIdRef.current) {
+          activeProfileIdRef.current = resolved.id;
+          activeProfileRef.current = resolved;
+          setActiveProfileIdState(resolved.id);
+        }
+        await loadProfileVault(resolved.id);
+      } finally {
+        if (!cancelled) {
+          isVaultReadyRef.current = true;
+          setIsVaultReady(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [loadProfileVault]);
 
   // Save notes helper
@@ -4231,15 +4259,26 @@ export function useNotesVault() {
   }, []);
 
   const switchProfile = useCallback(
-    async (targetProfileId: string): Promise<boolean> => {
+    async (
+      targetProfileId: string,
+      options?: { skipPersistActive?: boolean; silentToast?: boolean }
+    ): Promise<boolean> => {
       if (targetProfileId === activeProfileIdRef.current) {
+        if (!options?.skipPersistActive) {
+          setActiveProfileId(targetProfileId);
+        }
         return true;
       }
 
-      const targetProfile = listProfiles().find(p => p.id === targetProfileId);
+      const currentProfiles = listProfiles();
+      const targetProfile = currentProfiles.find(p => p.id === targetProfileId);
       if (!targetProfile) return false;
 
       const previousProfileId = activeProfileIdRef.current;
+
+      // Prevent quick-cache or auto-sync from running mid-transition
+      isVaultReadyRef.current = false;
+      setIsVaultReady(false);
 
       // Flush pending draft edits and wait for DB put to settle before closing old DB
       await flushAndClearTimersForProfileSwitch();
@@ -4266,8 +4305,11 @@ export function useNotesVault() {
       dbRef.current = null;
       setDb(null);
 
-      // Activate target profile
-      setActiveProfileId(targetProfile.id);
+      // Activate target profile immediately and persist synchronously
+      if (!options?.skipPersistActive) {
+        setActiveProfileId(targetProfile.id);
+      }
+      setProfiles(listProfiles());
       activeProfileIdRef.current = targetProfile.id;
       activeProfileRef.current = targetProfile;
       setActiveProfileIdState(targetProfile.id);
@@ -4316,13 +4358,26 @@ export function useNotesVault() {
         setCustomNotebooks([]);
       }
 
-      // Load target profile IndexedDB, imageStore, OAuth tokens, and config
-      await loadProfileVault(targetProfile.id);
-      showToast(`Switched to "${targetProfile.name}" vault (${targetProfile.slug})`);
+      try {
+        // Load target profile IndexedDB, imageStore, OAuth tokens, and config
+        await loadProfileVault(targetProfile.id);
+      } finally {
+        if (activeProfileIdRef.current === targetProfile.id) {
+          isVaultReadyRef.current = true;
+          setIsVaultReady(true);
+        }
+      }
+
+      if (!options?.silentToast) {
+        showToast(`Switched to "${targetProfile.name}" vault (${targetProfile.slug})`);
+      }
       return true;
     },
     [customNotebooks, flushAndClearTimersForProfileSwitch, loadProfileVault, openTabs, showToast]
   );
+
+  const switchProfileRef = useRef(switchProfile);
+  switchProfileRef.current = switchProfile;
 
   const createNewProfile = useCallback(
     async (opts: {
@@ -4455,6 +4510,10 @@ export function useNotesVault() {
   triggerSyncRef.current = triggerSync;
 
   useEffect(() => {
+    if (!isVaultReady) {
+      setNextAutoSyncAt(null);
+      return;
+    }
     const intervalMinutes = normalizeSyncIntervalMinutes(
       syncConfig.syncIntervalMinutes,
       syncConfig.autoSync
@@ -4477,6 +4536,7 @@ export function useNotesVault() {
       window.clearTimeout(timerId);
     };
   }, [
+    isVaultReady,
     syncConfig.autoSync,
     syncConfig.syncIntervalMinutes,
     syncConfig.target,
@@ -4627,6 +4687,29 @@ export function useNotesVault() {
         showToast(`Quick note saved: "${payload.note.title}"`);
       }
     });
+    const unsubActiveProfile = api?.onActiveProfileChanged?.((nextProfileId: string) => {
+      const cleanId = (nextProfileId || '').trim();
+      setProfiles(listProfiles());
+      if (cleanId && cleanId !== activeProfileIdRef.current) {
+        void switchProfileRef.current(cleanId, { skipPersistActive: true, silentToast: true });
+      }
+    });
+
+    const handleStorageChange = (event: StorageEvent) => {
+      if (event.key === PROFILES_REGISTRY_KEY) {
+        setProfiles(listProfiles());
+      }
+      if (event.key === ACTIVE_PROFILE_ID_KEY && event.newValue) {
+        const cleanId = event.newValue.trim();
+        setProfiles(listProfiles());
+        if (cleanId && cleanId !== activeProfileIdRef.current) {
+          void switchProfileRef.current(cleanId, { skipPersistActive: true, silentToast: true });
+        }
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('storage', handleStorageChange);
+    }
 
     let channel: BroadcastChannel | null = null;
     if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
@@ -4646,6 +4729,10 @@ export function useNotesVault() {
     return () => {
       unsubTraySync?.();
       unsubExternal?.();
+      unsubActiveProfile?.();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('storage', handleStorageChange);
+      }
       try {
         channel?.close();
       } catch {

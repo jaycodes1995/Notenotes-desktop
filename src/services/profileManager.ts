@@ -1,6 +1,12 @@
 import { ProfileColorId, SyncConfig, VaultProfile } from '../types/note';
+import {
+  getElectronDesktopBridge,
+  PersistedElectronAppState,
+} from './desktopTraySettings';
 
 export const PROFILES_REGISTRY_KEY = 'notenotes_profiles_v1';
+export const ACTIVE_PROFILE_ID_KEY = 'notenotes_active_profile_id_v1';
+export const ACTIVE_PROFILE_UPDATED_AT_KEY = 'notenotes_active_profile_updated_at_v1';
 export const DEFAULT_PROFILE_ID = 'default';
 export const DEFAULT_PROFILE_SLUG = 'main';
 export const DEFAULT_PROFILE_NAME = 'Main Vault';
@@ -117,7 +123,69 @@ function normalizeProfile(raw: Partial<VaultProfile>, index: number): VaultProfi
   };
 }
 
-export function readProfileRegistry(): ProfileRegistryState {
+function readElectronAppStateSync(): PersistedElectronAppState | null {
+  try {
+    const api = getElectronDesktopBridge();
+    if (!api) return null;
+    if (typeof api.getAppStateSync === 'function') {
+      const state = api.getAppStateSync();
+      if (state && typeof state === 'object') return state;
+    }
+    if (typeof api.getActiveProfileIdSync === 'function') {
+      const id = api.getActiveProfileIdSync();
+      if (typeof id === 'string' && id.trim()) {
+        return { activeProfileId: id.trim() };
+      }
+    }
+  } catch {
+    // Ignore Electron preload read error
+  }
+  return null;
+}
+
+function readProfileQueryParam(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const val = new URLSearchParams(window.location.search).get('profile') || '';
+    return val.trim();
+  } catch {
+    return '';
+  }
+}
+
+function mergeProfileLists(
+  primaryRaw: unknown[],
+  secondaryRaw: unknown[]
+): VaultProfile[] {
+  const byId = new Map<string, VaultProfile>();
+  const ingest = (items: unknown[]) => {
+    items.forEach((raw, idx) => {
+      if (!raw || typeof raw !== 'object') return;
+      const np = normalizeProfile(raw as Partial<VaultProfile>, idx);
+      const prev = byId.get(np.id);
+      if (!prev) {
+        byId.set(np.id, np);
+      } else if (np.updatedAt > prev.updatedAt) {
+        byId.set(np.id, {
+          ...prev,
+          ...np,
+          noteCount: np.noteCount ?? prev.noteCount,
+        });
+      }
+    });
+  };
+  ingest(primaryRaw);
+  ingest(secondaryRaw);
+  const list = Array.from(byId.values());
+  if (list.length === 0) {
+    list.push(createDefaultProfile());
+  }
+  return list;
+}
+
+function resolveRegistryFromSources(
+  electronState: PersistedElectronAppState | null
+): ProfileRegistryState {
   const fallback: ProfileRegistryState = {
     activeProfileId: DEFAULT_PROFILE_ID,
     profiles: [createDefaultProfile()],
@@ -125,33 +193,85 @@ export function readProfileRegistry(): ProfileRegistryState {
   if (typeof window === 'undefined') return fallback;
 
   try {
-    const raw = window.localStorage.getItem(PROFILES_REGISTRY_KEY);
-    if (!raw) {
-      writeProfileRegistry(fallback);
-      return fallback;
-    }
-    const parsed = JSON.parse(raw) as Partial<ProfileRegistryState>;
-    const rawProfiles = Array.isArray(parsed?.profiles) ? parsed.profiles : [];
-    const seenIds = new Set<string>();
-    const normalized: VaultProfile[] = [];
-    rawProfiles.forEach((p, idx) => {
-      if (!p || typeof p !== 'object') return;
-      const np = normalizeProfile(p, idx);
-      if (!seenIds.has(np.id)) {
-        seenIds.add(np.id);
-        normalized.push(np);
+    const rawRegistry = window.localStorage.getItem(PROFILES_REGISTRY_KEY);
+    const parsedRegistry = rawRegistry
+      ? (JSON.parse(rawRegistry) as Partial<ProfileRegistryState>)
+      : null;
+
+    const localProfiles = Array.isArray(parsedRegistry?.profiles) ? parsedRegistry!.profiles : [];
+    const electronProfiles = Array.isArray(electronState?.profiles)
+      ? electronState!.profiles
+      : [];
+
+    const normalized = mergeProfileLists(localProfiles, electronProfiles);
+    const validIds = new Set(normalized.map(p => p.id));
+
+    const localActiveKey = (window.localStorage.getItem(ACTIVE_PROFILE_ID_KEY) || '').trim();
+    const localUpdatedAtRaw = window.localStorage.getItem(ACTIVE_PROFILE_UPDATED_AT_KEY);
+    const localUpdatedAt = localUpdatedAtRaw ? Number(localUpdatedAtRaw) || 0 : 0;
+
+    const electronActiveId = (electronState?.activeProfileId || '').trim();
+    const electronUpdatedAt =
+      typeof electronState?.activeProfileUpdatedAt === 'number' &&
+      Number.isFinite(electronState.activeProfileUpdatedAt)
+        ? electronState.activeProfileUpdatedAt
+        : 0;
+
+    const legacyRegistryActive =
+      typeof parsedRegistry?.activeProfileId === 'string'
+        ? parsedRegistry.activeProfileId.trim()
+        : '';
+    const queryProfileId = readProfileQueryParam();
+
+    const localValid = Boolean(localActiveKey && validIds.has(localActiveKey));
+    const electronValid = Boolean(electronActiveId && validIds.has(electronActiveId));
+
+    let activeId = '';
+
+    if (localValid && electronValid) {
+      if (electronUpdatedAt > localUpdatedAt) {
+        activeId = electronActiveId;
+      } else if (localUpdatedAt > electronUpdatedAt) {
+        activeId = localActiveKey;
+      } else if (localActiveKey !== DEFAULT_PROFILE_ID) {
+        activeId = localActiveKey;
+      } else if (electronActiveId !== DEFAULT_PROFILE_ID) {
+        activeId = electronActiveId;
+      } else {
+        activeId = localActiveKey;
       }
-    });
-
-    if (normalized.length === 0) {
-      normalized.push(createDefaultProfile());
+    } else if (localValid) {
+      activeId = localActiveKey;
+    } else if (electronValid) {
+      activeId = electronActiveId;
+    } else if (queryProfileId && validIds.has(queryProfileId)) {
+      activeId = queryProfileId;
+    } else if (legacyRegistryActive && validIds.has(legacyRegistryActive)) {
+      activeId = legacyRegistryActive;
+    } else {
+      activeId =
+        normalized.find(p => p.id === DEFAULT_PROFILE_ID)?.id || normalized[0].id;
     }
 
-    const activeId =
-      typeof parsed?.activeProfileId === 'string' &&
-      normalized.some(p => p.id === parsed.activeProfileId)
-        ? parsed.activeProfileId
-        : normalized[0].id;
+    // Hydrate missing localStorage entries silently without overwriting saved Electron/local state
+    if (!rawRegistry) {
+      window.localStorage.setItem(
+        PROFILES_REGISTRY_KEY,
+        JSON.stringify({ activeProfileId: activeId, profiles: normalized })
+      );
+    } else if (electronProfiles.length > 0 && normalized.length > localProfiles.length) {
+      window.localStorage.setItem(
+        PROFILES_REGISTRY_KEY,
+        JSON.stringify({ activeProfileId: activeId, profiles: normalized })
+      );
+    }
+
+    if (!localValid && activeId && validIds.has(activeId)) {
+      window.localStorage.setItem(ACTIVE_PROFILE_ID_KEY, activeId);
+      if (electronUpdatedAt > 0) {
+        window.localStorage.setItem(ACTIVE_PROFILE_UPDATED_AT_KEY, String(electronUpdatedAt));
+      }
+    }
 
     return { activeProfileId: activeId, profiles: normalized };
   } catch {
@@ -159,10 +279,47 @@ export function readProfileRegistry(): ProfileRegistryState {
   }
 }
 
-export function writeProfileRegistry(state: ProfileRegistryState): void {
+export function readProfileRegistry(): ProfileRegistryState {
+  return resolveRegistryFromSources(readElectronAppStateSync());
+}
+
+function syncProfileStateToElectron(
+  activeProfileId: string,
+  profiles: VaultProfile[],
+  updatedAt: number,
+  preferSync = true
+): void {
+  const api = getElectronDesktopBridge();
+  if (!api) return;
+  try {
+    if (preferSync && typeof api.setActiveProfileIdSync === 'function') {
+      api.setActiveProfileIdSync(activeProfileId, profiles, updatedAt);
+    } else if (typeof api.setActiveProfileId === 'function') {
+      void api.setActiveProfileId(activeProfileId, profiles, updatedAt);
+    }
+  } catch {
+    if (typeof api.setActiveProfileId === 'function') {
+      void api.setActiveProfileId(activeProfileId, profiles, updatedAt);
+    }
+  }
+}
+
+export function writeProfileRegistry(
+  state: ProfileRegistryState,
+  options?: { updatedAt?: number; syncActiveToElectron?: boolean }
+): void {
   if (typeof window === 'undefined') return;
+  const now = options?.updatedAt ?? Date.now();
   try {
     window.localStorage.setItem(PROFILES_REGISTRY_KEY, JSON.stringify(state));
+    window.localStorage.setItem(ACTIVE_PROFILE_ID_KEY, state.activeProfileId);
+    if (options?.syncActiveToElectron !== false) {
+      window.localStorage.setItem(ACTIVE_PROFILE_UPDATED_AT_KEY, String(now));
+      syncProfileStateToElectron(state.activeProfileId, state.profiles, now, true);
+    } else {
+      const api = getElectronDesktopBridge();
+      void api?.setProfilesRegistry?.(state.profiles);
+    }
     window.dispatchEvent(new CustomEvent('notenotes:profiles-changed'));
   } catch {
     // Ignore storage quota errors
@@ -190,11 +347,65 @@ export function getProfileById(profileId: string): VaultProfile | null {
 export function setActiveProfileId(profileId: string): VaultProfile {
   const reg = readProfileRegistry();
   const target = reg.profiles.find(p => p.id === profileId) || reg.profiles[0];
-  writeProfileRegistry({
-    ...reg,
-    activeProfileId: target.id,
-  });
+  const now = Date.now();
+  writeProfileRegistry(
+    {
+      ...reg,
+      activeProfileId: target.id,
+    },
+    { updatedAt: now, syncActiveToElectron: true }
+  );
   return target;
+}
+
+/**
+ * Deterministic async reconciliation run at startup BEFORE opening IndexedDB
+ * or starting background/cloud auto-sync loops. Checks both localStorage and
+ * Electron userData/app-state.json so whichever updated most recently wins.
+ */
+export async function reconcileActiveProfileFromStorageAndElectron(): Promise<VaultProfile> {
+  let asyncElectronState: PersistedElectronAppState | null = readElectronAppStateSync();
+  try {
+    const api = getElectronDesktopBridge();
+    if (api?.getAppState) {
+      asyncElectronState = await api.getAppState();
+    } else if (api?.getActiveProfileId) {
+      const id = await api.getActiveProfileId();
+      if (id) {
+        asyncElectronState = {
+          ...(asyncElectronState || {}),
+          activeProfileId: id,
+        };
+      }
+    }
+  } catch {
+    // Fall back cleanly to synchronous read
+  }
+
+  const reg = resolveRegistryFromSources(asyncElectronState);
+  const activeProfile =
+    reg.profiles.find(p => p.id === reg.activeProfileId) || reg.profiles[0];
+
+  // Ensure localStorage + Electron app-state.json agree without overwriting non-default IDs
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(ACTIVE_PROFILE_ID_KEY, activeProfile.id);
+      window.localStorage.setItem(PROFILES_REGISTRY_KEY, JSON.stringify(reg));
+      const existingElectronId = (asyncElectronState?.activeProfileId || '').trim();
+      const needsElectronMirror =
+        existingElectronId !== activeProfile.id ||
+        !Array.isArray(asyncElectronState?.profiles) ||
+        asyncElectronState!.profiles!.length < reg.profiles.length;
+      if (needsElectronMirror) {
+        const storedTs = Number(window.localStorage.getItem(ACTIVE_PROFILE_UPDATED_AT_KEY) || 0) || Date.now();
+        syncProfileStateToElectron(activeProfile.id, reg.profiles, storedTs, false);
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  return activeProfile;
 }
 
 export function ensureUniqueProfileSlug(
@@ -250,10 +461,13 @@ export function createProfileRecord(input: {
     ...(input.pinHash ? { pinHash: input.pinHash } : {}),
   };
 
-  writeProfileRegistry({
-    ...reg,
-    profiles: [...reg.profiles, profile],
-  });
+  writeProfileRegistry(
+    {
+      ...reg,
+      profiles: [...reg.profiles, profile],
+    },
+    { syncActiveToElectron: false }
+  );
   return profile;
 }
 
@@ -278,7 +492,10 @@ export function updateProfileRecord(
     return updated;
   });
   if (updated) {
-    writeProfileRegistry({ ...reg, profiles: nextProfiles });
+    writeProfileRegistry(
+      { ...reg, profiles: nextProfiles },
+      { syncActiveToElectron: false }
+    );
   }
   return updated;
 }
@@ -290,7 +507,10 @@ export function updateProfileNoteCount(profileId: string, noteCount: number): vo
   const nextProfiles = reg.profiles.map(p =>
     p.id === profileId ? { ...p, noteCount } : p
   );
-  writeProfileRegistry({ ...reg, profiles: nextProfiles });
+  writeProfileRegistry(
+    { ...reg, profiles: nextProfiles },
+    { syncActiveToElectron: false }
+  );
 }
 
 export function removeProfileFromRegistry(profileId: string): {
@@ -311,10 +531,13 @@ export function removeProfileFromRegistry(profileId: string): {
       ? remaining.find(p => p.id === DEFAULT_PROFILE_ID) || remaining[0]
       : remaining.find(p => p.id === reg.activeProfileId) || remaining[0];
 
-  writeProfileRegistry({
-    activeProfileId: nextActive.id,
-    profiles: remaining,
-  });
+  writeProfileRegistry(
+    {
+      activeProfileId: nextActive.id,
+      profiles: remaining,
+    },
+    { syncActiveToElectron: true }
+  );
 
   return { nextActiveProfile: nextActive, removed };
 }
