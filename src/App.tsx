@@ -555,6 +555,8 @@ export default function App() {
           notes={vault.notes}
           activeNote={vault.activeNote}
           selectedNotebook={vault.selectedNotebook}
+          hotstrings={vault.hotstrings}
+          customHotstrings={vault.customHotstrings}
           onExternalNoteSaved={(savedNote, pid) => {
             vault.applyExternalNoteUpdate(savedNote, pid);
             vault.showToast(`Quick note saved: "${savedNote.title}"`);

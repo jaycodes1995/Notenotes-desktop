@@ -11,7 +11,7 @@ import {
   ShortcutMap,
 } from '../types/note';
 import { applyRichMarkdownCommand, RichMarkdownCommand } from '../services/markdownTools';
-import { matchesShortcut } from '../services/shortcuts';
+import { matchesShortcut, resolveDynamicHotstringReplacement } from '../services/shortcuts';
 import { liveMarkdownExtension } from '../services/editor/liveMarkdownExtension';
 import { filterSlashCommands, SlashCommandItem } from '../services/editor/slashCommands';
 import {
@@ -613,7 +613,9 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         }
 
         if (!update.docChanged) return;
-        const isTyping = update.transactions.some(tr => tr.isUserEvent('input.type'));
+        const isTyping = update.transactions.some(
+          tr => tr.isUserEvent('input') && !tr.isUserEvent('input.paste') && !tr.isUserEvent('input.drop')
+        );
         if (!isTyping) return;
 
         const sel = update.state.selection.main;
@@ -662,6 +664,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
         if (snippetCandidates.length > 0) {
           const { trigger, replacement } = snippetCandidates[0];
+          const resolvedReplacement = resolveDynamicHotstringReplacement(replacement);
           queueMicrotask(() => {
             const view = editorViewRef.current;
             if (!view) return;
@@ -670,8 +673,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             if (view.state.sliceDoc(curHead - trigger.length, curHead) !== trigger) return;
 
             view.dispatch({
-              changes: { from: curHead - trigger.length, to: curHead, insert: replacement },
-              selection: { anchor: curHead - trigger.length + replacement.length },
+              changes: { from: curHead - trigger.length, to: curHead, insert: resolvedReplacement },
+              selection: { anchor: curHead - trigger.length + resolvedReplacement.length },
             });
             view.focus();
           });

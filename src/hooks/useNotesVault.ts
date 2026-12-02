@@ -25,6 +25,8 @@ import {
   getDefaultShortcutMap,
   getDefaultHotstringMap,
   DEFAULT_CUSTOM_HOTSTRINGS,
+  writeCachedHotstrings,
+  writeCachedCustomHotstrings,
 } from '../services/shortcuts';
 import { parseMarkdownToNote } from '../services/sync/markdownParser';
 import {
@@ -549,23 +551,44 @@ export function useNotesVault() {
 
     // Load customizable hotstrings
     const savedHotstrings = await database.get('config', 'hotstrings');
-    if (savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings) {
-      setHotstrings({ ...getDefaultHotstringMap(), ...(savedHotstrings as HotstringMap) });
-    } else {
-      setHotstrings(getDefaultHotstringMap());
-    }
+    const resolvedHotstrings: HotstringMap =
+      savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings
+        ? { ...getDefaultHotstringMap(), ...(savedHotstrings as HotstringMap) }
+        : getDefaultHotstringMap();
+    setHotstrings(resolvedHotstrings);
+    writeCachedHotstrings(resolvedHotstrings);
 
     // Load custom text-expansion hotstrings
     const savedCustomHotstrings = await database.get('config', 'customHotstrings');
+    let resolvedCustomHotstrings: CustomHotstring[];
     if (Array.isArray(savedCustomHotstrings)) {
-      setCustomHotstrings(
-        savedCustomHotstrings.filter(
-          (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
-        )
+      resolvedCustomHotstrings = savedCustomHotstrings.filter(
+        (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
       );
+      const seededFlagKey = 'notenotes_seeded_system_hotstrings_v2';
+      const alreadySeeded =
+        typeof window !== 'undefined' && window.localStorage.getItem(seededFlagKey) === '1';
+      if (!alreadySeeded) {
+        const usedTriggers = new Set<string>([
+          ...Object.values(resolvedHotstrings).map(v => (v || '').trim()).filter(Boolean),
+          ...resolvedCustomHotstrings.map(c => c.trigger.trim()),
+        ]);
+        const missingDefaults = DEFAULT_CUSTOM_HOTSTRINGS.filter(
+          def => !usedTriggers.has(def.trigger.trim())
+        );
+        if (missingDefaults.length > 0) {
+          resolvedCustomHotstrings = [...resolvedCustomHotstrings, ...missingDefaults];
+          await database.put('config', resolvedCustomHotstrings, 'customHotstrings');
+        }
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(seededFlagKey, '1');
+        }
+      }
     } else {
-      setCustomHotstrings(DEFAULT_CUSTOM_HOTSTRINGS);
+      resolvedCustomHotstrings = [...DEFAULT_CUSTOM_HOTSTRINGS];
     }
+    setCustomHotstrings(resolvedCustomHotstrings);
+    writeCachedCustomHotstrings(resolvedCustomHotstrings);
 
     updateProfileNoteCount(targetProfile.id, activeLoaded.length);
     setProfiles(listProfiles());
@@ -2258,6 +2281,7 @@ export function useNotesVault() {
 
   const updateHotstrings = useCallback(async (next: HotstringMap) => {
     setHotstrings(next);
+    writeCachedHotstrings(next);
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', next, 'hotstrings');
@@ -2266,6 +2290,7 @@ export function useNotesVault() {
 
   const updateCustomHotstrings = useCallback(async (next: CustomHotstring[]) => {
     setCustomHotstrings(next);
+    writeCachedCustomHotstrings(next);
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', next, 'customHotstrings');

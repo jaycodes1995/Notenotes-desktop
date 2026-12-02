@@ -264,15 +264,16 @@ body.is-electron *,
   display: inline-flex;
   align-items: center;
   width: 100%;
-  padding: 8px 0;
+  padding: 10px 0;
   vertical-align: middle;
 }
 
 .cm-nn-hr-bar {
   display: block;
   width: 100%;
-  height: 1px;
-  background: linear-gradient(90deg, rgba(63, 63, 70, 0.25), rgba(113, 113, 122, 0.7), rgba(63, 63, 70, 0.25));
+  height: 2px;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.2), rgba(161, 161, 170, 0.8), rgba(34, 211, 238, 0.2));
 }
 
 /* Visual List Bullets & Numbers */
@@ -869,4 +870,8 @@ body.is-electron *,
 [data-theme="light"] .cm-nn-image-card {
   background-color: #f4f4f5;
   border-color: #d4d4d8;
+}
+
+[data-theme="light"] .cm-nn-hr-bar {
+  background: linear-gradient(90deg, rgba(14, 116, 144, 0.18), rgba(113, 113, 122, 0.7), rgba(14, 116, 144, 0.18));
 }

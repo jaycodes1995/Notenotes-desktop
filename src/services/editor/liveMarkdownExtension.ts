@@ -1711,7 +1711,7 @@ function buildLiveMarkdownDecorations(view: EditorView): DecorationSet {
     }
 
     // Horizontal rules (---, ***, ___)
-    if (/^\s*(?:---|\*\*\*|___)\s*$/.test(text)) {
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(text)) {
       ranges.push(
         Decoration.replace({
           widget: new HrDividerWidget(),

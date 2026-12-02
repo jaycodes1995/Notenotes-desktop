@@ -81,10 +81,51 @@ export const DEFAULT_CUSTOM_HOTSTRINGS: CustomHotstring[] = [
   {
     id: 'default_meeting',
     trigger: ';meet;',
-    replacement: '## Meeting Notes\n- **Date**: \n- **Attendees**: \n- **Action Items**:\n  - [ ] ',
+    replacement: '## Meeting Notes\n- **Date**: {{DATE}}\n- **Attendees**: \n- **Action Items**:\n  - [ ] ',
     description: 'Expand into a structured meeting template',
   },
+  {
+    id: 'default_hr',
+    trigger: ';hr;',
+    replacement: '\n---\n',
+    description: 'Insert a horizontal divider line (---)',
+  },
+  {
+    id: 'default_date',
+    trigger: ';date;',
+    replacement: '{{DATE}}',
+    description: "Insert today's date (YYYY-MM-DD)",
+  },
+  {
+    id: 'default_time',
+    trigger: ';time;',
+    replacement: '{{TIME}}',
+    description: 'Insert current time (HH:MM)',
+  },
 ];
+
+export const HOTSTRINGS_STORAGE_KEY = 'notenotes_hotstrings_v1';
+export const CUSTOM_HOTSTRINGS_STORAGE_KEY = 'notenotes_custom_hotstrings_v1';
+
+export function formatCurrentDateIso(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+export function formatCurrentTime24(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+}
+
+export function resolveDynamicHotstringReplacement(rawReplacement: string, now = new Date()): string {
+  if (!rawReplacement) return '';
+  const dateStr = formatCurrentDateIso(now);
+  const timeStr = formatCurrentTime24(now);
+  return rawReplacement
+    .replace(/\{\{DATE\}\}/g, dateStr)
+    .replace(/\{\{TIME\}\}/g, timeStr)
+    .replace(/\{\{DATETIME\}\}/g, `${dateStr} ${timeStr}`);
+}
 
 export function getDefaultShortcutMap(): ShortcutMap {
   const map = {} as ShortcutMap;
@@ -100,6 +141,58 @@ export function getDefaultHotstringMap(): HotstringMap {
     map[def.id] = def.defaultHotstring || '';
   }
   return map;
+}
+
+export function readCachedHotstrings(): HotstringMap {
+  const defaults = getDefaultHotstringMap();
+  if (typeof window === 'undefined') return defaults;
+  try {
+    const raw = window.localStorage.getItem(HOTSTRINGS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<HotstringMap>;
+    if (parsed && typeof parsed === 'object') {
+      return { ...defaults, ...parsed };
+    }
+  } catch {
+    // Ignore storage parse failure
+  }
+  return defaults;
+}
+
+export function writeCachedHotstrings(map: HotstringMap): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(HOTSTRINGS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore localStorage quota failure
+  }
+}
+
+export function readCachedCustomHotstrings(): CustomHotstring[] {
+  if (typeof window === 'undefined') return [...DEFAULT_CUSTOM_HOTSTRINGS];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_HOTSTRINGS_STORAGE_KEY);
+    if (!raw) return [...DEFAULT_CUSTOM_HOTSTRINGS];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (x): x is CustomHotstring =>
+          typeof x === 'object' && x !== null && typeof x.trigger === 'string' && typeof x.replacement === 'string'
+      );
+    }
+  } catch {
+    // Ignore storage parse failure
+  }
+  return [...DEFAULT_CUSTOM_HOTSTRINGS];
+}
+
+export function writeCachedCustomHotstrings(items: CustomHotstring[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CUSTOM_HOTSTRINGS_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Ignore localStorage quota failure
+  }
 }
 
 const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta']);
