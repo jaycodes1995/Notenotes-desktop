@@ -22,6 +22,7 @@ import { verifyProfilePin } from './services/profileManager';
 import {
   getElectronDesktopBridge,
   getTrayBehaviorSettings,
+  matchesElectronAccelerator,
   syncTraySettingsToElectron,
 } from './services/desktopTraySettings';
 
@@ -44,13 +45,18 @@ export default function App() {
   } | null>(null);
 
   useEffect(() => {
+    const initialTray = getTrayBehaviorSettings();
     const isElectron = Boolean(
       (window as Window & { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron
     );
     if (isElectron) {
       document.body.classList.add('is-electron');
       document.documentElement.setAttribute('data-electron', 'true');
-      syncTraySettingsToElectron(getTrayBehaviorSettings());
+      void syncTraySettingsToElectron({
+        minimizeToTray: initialTray.minimizeToTray,
+        quickNoteGlobalShortcut: initialTray.quickNoteGlobalShortcut,
+        quickNoteShortcut: initialTray.quickNoteShortcut,
+      });
     }
   }, []);
 
@@ -104,6 +110,7 @@ export default function App() {
       'app.syncNow': () => vault.triggerSync(), 'app.toggleSidebar': () => vault.setIsSidebarOpen(p => !p),
       'app.toggleNoteList': () => vault.setIsNoteListOpen(p => !p), 'app.toggleInspector': () => vault.setIsInspectorOpen(p => !p),
       'app.cycleLayout': () => vault.cycleEditorMode(), 'app.openOptions': () => vault.setIsOptionsModalOpen(p => !p),
+      'app.openQuickNote': () => handleOpenQuickNote(),
       'note.newNote': () => vault.createNote('Untitled Note', undefined, '', false), 'note.newTodo': () => vault.createNote('Untitled To-do', undefined, '', true),
       'note.findInNote': () => vault.setIsFindReplaceOpen(p => !p), 'note.properties': () => vault.setIsNotePropertiesOpen(p => !p),
       'note.toggleTodoDone': () => active && vault.toggleTodoCompleted(active.id), 'note.duplicate': () => active && vault.duplicateNote(active.id),
@@ -114,13 +121,15 @@ export default function App() {
   }, [vault]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'n') {
-      const settings = getTrayBehaviorSettings();
-      if (settings.quickNoteGlobalShortcut) {
-        e.preventDefault();
-        handleOpenQuickNote();
-        return;
-      }
+    const settings = getTrayBehaviorSettings();
+    if (
+      settings.quickNoteGlobalShortcut &&
+      settings.quickNoteShortcut &&
+      matchesElectronAccelerator(e, settings.quickNoteShortcut)
+    ) {
+      e.preventDefault();
+      handleOpenQuickNote();
+      return;
     }
     const entries = Object.entries(vault.shortcuts) as [ShortcutActionId, string][];
     for (const [id, combo] of entries) {

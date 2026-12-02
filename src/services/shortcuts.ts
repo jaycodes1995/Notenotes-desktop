@@ -35,6 +35,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: 'app.toggleInspector', label: 'Toggle Note Inspector', category: 'app', defaultKeys: 'Alt+I', description: 'Show or collapse the right inspector panel' },
   { id: 'app.cycleLayout', label: 'Toggle Edit / Preview Mode', category: 'app', defaultKeys: 'Ctrl+L', description: 'Switch between Edit and Preview modes' },
   { id: 'app.openOptions', label: 'Preferences & Keyboard Shortcuts', category: 'app', defaultKeys: 'Ctrl+,', description: 'Open NoteNotes preferences, hotkeys, and snippets' },
+  { id: 'app.openQuickNote', label: 'Open Quick Note Mini Window', category: 'app', defaultKeys: 'Alt+Q', defaultHotstring: ';qn;', description: 'Open the floating Quick Note Mini Window from anywhere' },
 
   // Note Options
   { id: 'note.newNote', label: 'New Note', category: 'note', defaultKeys: 'Ctrl+N', defaultHotstring: ';new;', description: 'Create a new Markdown note' },

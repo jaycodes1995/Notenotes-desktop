@@ -8,9 +8,12 @@ const fsSync = require('node:fs');
 const GOOGLE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 
+const DEFAULT_QUICK_NOTE_SHORTCUT = 'Alt+Q';
+
 const DEFAULT_TRAY_SETTINGS = {
   minimizeToTray: true,
   quickNoteGlobalShortcut: true,
+  quickNoteShortcut: DEFAULT_QUICK_NOTE_SHORTCUT,
 };
 
 let mainWindow = null;
@@ -18,6 +21,7 @@ let quickNoteWindow = null;
 let tray = null;
 let isQuitting = false;
 let traySettings = { ...DEFAULT_TRAY_SETTINGS };
+let registeredQuickNoteAccelerator = null;
 
 function getTraySettingsFilePath() {
   return path.join(app.getPath('userData'), 'notenotes-tray-settings.json');
@@ -33,6 +37,10 @@ function loadTraySettingsFromDisk() {
       traySettings = {
         minimizeToTray: parsed.minimizeToTray !== false,
         quickNoteGlobalShortcut: parsed.quickNoteGlobalShortcut !== false,
+        quickNoteShortcut:
+          typeof parsed.quickNoteShortcut === 'string'
+            ? parsed.quickNoteShortcut.trim()
+            : DEFAULT_QUICK_NOTE_SHORTCUT,
       };
     }
   } catch {
@@ -118,15 +126,44 @@ function toggleMainWindowVisibility() {
 }
 
 function loadAppIconImage() {
-  const iconPath = path.join(__dirname, '../build/icon.ico');
+  const resPath = process.resourcesPath || '';
+  const possiblePaths = [
+    path.join(resPath, 'build', 'icon.ico'),
+    path.join(resPath, 'build', 'icon.png'),
+    path.join(resPath, 'icon.ico'),
+    path.join(resPath, 'icon.png'),
+    path.join(__dirname, '../build/icon.ico'),
+    path.join(__dirname, '../build/icon.png'),
+    path.join(__dirname, '../dist/icon.ico'),
+    path.join(__dirname, '../dist/icon.png'),
+    path.join(__dirname, '../public/icon.ico'),
+    path.join(__dirname, '../public/icon.png'),
+  ];
+
+  for (const p of possiblePaths) {
+    try {
+      if (p && fsSync.existsSync(p)) {
+        const img = nativeImage.createFromPath(p);
+        if (img && !img.isEmpty()) {
+          return img.resize({ width: 16, height: 16 });
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  // Fallback 32x32 cyan N badge DataURL
+  const fallbackPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAABMSURBVHgB7dJBDQAwDAPBUf8uHwRzXwR76H15M8w0mU8w2Yn7M5qNsO3ODNvN3L3bLdvt2w/b7cfN9vuJ+zf839l/AHs6T5tT+eX5AAAAAElFTkSuQmCC';
   try {
-    const img = nativeImage.createFromPath(iconPath);
-    if (img && !img.isEmpty()) {
-      return img;
+    const fallback = nativeImage.createFromDataURL(fallbackPng);
+    if (fallback && !fallback.isEmpty()) {
+      return fallback.resize({ width: 16, height: 16 });
     }
   } catch {
-    // Fallback below
+    // Ignore
   }
+
   return nativeImage.createEmpty();
 }
 
@@ -246,43 +283,62 @@ function openOrFocusQuickNoteWindow() {
   });
 }
 
+function buildTrayContextMenu() {
+  const activeShortcut =
+    typeof traySettings.quickNoteShortcut === 'string' && traySettings.quickNoteShortcut.trim()
+      ? traySettings.quickNoteShortcut.trim()
+      : DEFAULT_QUICK_NOTE_SHORTCUT;
+  const quickNoteLabel =
+    traySettings.quickNoteGlobalShortcut && activeShortcut
+      ? `Quick Note (${activeShortcut})`
+      : 'Quick Note Mini Window';
+
+  return Menu.buildFromTemplate([
+    {
+      label: 'Open NoteNotes',
+      click: () => showAndFocusMainWindow(),
+    },
+    {
+      label: quickNoteLabel,
+      click: () => openOrFocusQuickNoteWindow(),
+    },
+    {
+      label: 'Sync Now',
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('tray:sync-now');
+        } else {
+          showAndFocusMainWindow();
+        }
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit NoteNotes',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+}
+
+function updateSystemTrayMenu() {
+  if (!tray) return;
+  try {
+    tray.setContextMenu(buildTrayContextMenu());
+  } catch {
+    // Ignore tray menu update failures
+  }
+}
+
 function createSystemTray() {
   if (tray) return;
   try {
     const icon = loadAppIconImage();
     tray = new Tray(icon);
     tray.setToolTip('NoteNotes — Click to open');
-
-    const contextMenu = Menu.buildFromTemplate([
-      {
-        label: 'Open NoteNotes',
-        click: () => showAndFocusMainWindow(),
-      },
-      {
-        label: 'Quick Note Mini Window (Ctrl+Alt+N)',
-        click: () => openOrFocusQuickNoteWindow(),
-      },
-      {
-        label: 'Sync Now',
-        click: () => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('tray:sync-now');
-          } else {
-            showAndFocusMainWindow();
-          }
-        },
-      },
-      { type: 'separator' },
-      {
-        label: 'Quit NoteNotes',
-        click: () => {
-          isQuitting = true;
-          app.quit();
-        },
-      },
-    ]);
-
-    tray.setContextMenu(contextMenu);
+    tray.setContextMenu(buildTrayContextMenu());
     tray.on('click', () => {
       toggleMainWindowVisibility();
     });
@@ -292,20 +348,44 @@ function createSystemTray() {
 }
 
 function syncQuickNoteGlobalShortcut() {
-  try {
-    globalShortcut.unregister('CommandOrControl+Alt+N');
-  } catch {
-    // Ignore unregister errors
+  if (registeredQuickNoteAccelerator) {
+    try {
+      globalShortcut.unregister(registeredQuickNoteAccelerator);
+    } catch {
+      // Ignore unregister errors
+    }
+    registeredQuickNoteAccelerator = null;
   }
 
-  if (traySettings.quickNoteGlobalShortcut) {
-    try {
-      globalShortcut.register('CommandOrControl+Alt+N', () => {
-        openOrFocusQuickNoteWindow();
-      });
-    } catch {
-      // Ignore shortcut registration failure if taken by OS/other app
+  const accelerator =
+    typeof traySettings.quickNoteShortcut === 'string'
+      ? traySettings.quickNoteShortcut.trim()
+      : '';
+
+  if (!traySettings.quickNoteGlobalShortcut || !accelerator) {
+    return { ok: true, accelerator: '' };
+  }
+
+  try {
+    const registered = globalShortcut.register(accelerator, () => {
+      openOrFocusQuickNoteWindow();
+    });
+    if (!registered) {
+      return {
+        ok: false,
+        error: `Shortcut "${accelerator}" is already in use by another Windows app or could not be registered.`,
+      };
     }
+    registeredQuickNoteAccelerator = accelerator;
+    return { ok: true, accelerator };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err && err.message
+          ? `Failed to register shortcut "${accelerator}": ${err.message}`
+          : `Failed to register shortcut "${accelerator}".`,
+    };
   }
 }
 
@@ -934,13 +1014,29 @@ ipcMain.handle('tray:get-settings', () => ({ ...traySettings }));
 ipcMain.handle('tray:set-settings', (_event, nextSettings) => {
   if (nextSettings && typeof nextSettings === 'object') {
     traySettings = {
-      minimizeToTray: nextSettings.minimizeToTray !== false,
-      quickNoteGlobalShortcut: nextSettings.quickNoteGlobalShortcut !== false,
+      minimizeToTray:
+        typeof nextSettings.minimizeToTray === 'boolean'
+          ? nextSettings.minimizeToTray
+          : traySettings.minimizeToTray,
+      quickNoteGlobalShortcut:
+        typeof nextSettings.quickNoteGlobalShortcut === 'boolean'
+          ? nextSettings.quickNoteGlobalShortcut
+          : traySettings.quickNoteGlobalShortcut,
+      quickNoteShortcut:
+        typeof nextSettings.quickNoteShortcut === 'string'
+          ? nextSettings.quickNoteShortcut.trim()
+          : traySettings.quickNoteShortcut,
     };
     saveTraySettingsToDisk();
-    syncQuickNoteGlobalShortcut();
+    updateSystemTrayMenu();
+    const shortcutResult = syncQuickNoteGlobalShortcut();
+    return {
+      ok: shortcutResult.ok,
+      error: shortcutResult.error,
+      settings: { ...traySettings },
+    };
   }
-  return { ...traySettings };
+  return { ok: true, settings: { ...traySettings } };
 });
 
 ipcMain.handle('quick-note:open', () => {

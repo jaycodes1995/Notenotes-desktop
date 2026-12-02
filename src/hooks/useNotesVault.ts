@@ -28,6 +28,10 @@ import {
   writeCachedHotstrings,
   writeCachedCustomHotstrings,
 } from '../services/shortcuts';
+import {
+  getTrayBehaviorSettings,
+  saveTrayBehaviorSettings,
+} from '../services/desktopTraySettings';
 import { parseMarkdownToNote } from '../services/sync/markdownParser';
 import {
   importNotesFromOtherApps,
@@ -2296,6 +2300,13 @@ export function useNotesVault() {
     const activeDb = dbRef.current || db;
     if (activeDb) {
       await activeDb.put('config', next, 'shortcuts');
+    }
+    if (typeof next['app.openQuickNote'] === 'string' && next['app.openQuickNote'].trim()) {
+      const currentTray = getTrayBehaviorSettings();
+      void saveTrayBehaviorSettings({
+        ...currentTray,
+        quickNoteShortcut: next['app.openQuickNote'].trim(),
+      });
     }
   }, [db]);
 

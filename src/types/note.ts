@@ -78,6 +78,7 @@ export type ShortcutActionId =
   | 'app.toggleInspector'
   | 'app.cycleLayout'
   | 'app.openOptions'
+  | 'app.openQuickNote'
   | 'note.newNote'
   | 'note.newTodo'
   | 'note.toggleTodoDone'

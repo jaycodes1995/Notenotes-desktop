@@ -55,7 +55,10 @@ import {
 } from '../services/shortcuts';
 import { ToggleSwitch } from './ToggleSwitch';
 import {
+  DEFAULT_QUICK_NOTE_SHORTCUT,
+  QUICK_NOTE_SHORTCUT_PRESETS,
   TrayBehaviorSettings,
+  formatElectronAcceleratorFromEvent,
   getTrayBehaviorSettings,
   saveTrayBehaviorSettings,
 } from '../services/desktopTraySettings';
@@ -112,6 +115,11 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
   const [trayBehavior, setTrayBehavior] = useState<TrayBehaviorSettings>(() => getTrayBehaviorSettings());
+  const [recordingQuickNoteHotkey, setRecordingQuickNoteHotkey] = useState(false);
+  const [quickNoteHotkeyFeedback, setQuickNoteHotkeyFeedback] = useState<{
+    tone: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
   const [updateStatusMsg, setUpdateStatusMsg] = useState<{
     tone: 'info' | 'success' | 'error';
     text: string;
@@ -132,8 +140,69 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     if (isOpen) {
       setTab(initialTab);
       setConflictMsg(null);
+      setRecordingQuickNoteHotkey(false);
+      setQuickNoteHotkeyFeedback(null);
+      setTrayBehavior(getTrayBehaviorSettings());
+    } else {
+      setRecordingQuickNoteHotkey(false);
     }
   }, [isOpen, initialTab]);
+
+  const applyTrayBehavior = async (next: TrayBehaviorSettings, showSuccessFeedback = false) => {
+    setTrayBehavior(next);
+    setQuickNoteHotkeyFeedback(null);
+    const res = await saveTrayBehaviorSettings(next);
+    if (!res.ok && res.error) {
+      setQuickNoteHotkeyFeedback({ tone: 'error', text: res.error });
+      return;
+    }
+    if (showSuccessFeedback && next.quickNoteShortcut) {
+      setQuickNoteHotkeyFeedback({
+        tone: 'success',
+        text: `Shortcut "${next.quickNoteShortcut}" saved${next.quickNoteGlobalShortcut ? ' and registered' : ' (toggle off)'}.`,
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (!recordingQuickNoteHotkey) return;
+
+    const handleQuickNoteCapture = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setRecordingQuickNoteHotkey(false);
+        return;
+      }
+
+      if (['Control', 'Shift', 'Alt', 'Meta', 'OS', 'AltGraph', 'CapsLock'].includes(e.key)) {
+        return;
+      }
+
+      const accelerator = formatElectronAcceleratorFromEvent(e);
+      if (!accelerator) {
+        setQuickNoteHotkeyFeedback({
+          tone: 'info',
+          text: 'Include Ctrl, Alt, or Shift for letter/number keys, or press a function/special key like F9 or Pause.',
+        });
+        return;
+      }
+
+      setRecordingQuickNoteHotkey(false);
+      void applyTrayBehavior(
+        {
+          ...trayBehavior,
+          quickNoteGlobalShortcut: true,
+          quickNoteShortcut: accelerator,
+        },
+        true
+      );
+    };
+
+    window.addEventListener('keydown', handleQuickNoteCapture, true);
+    return () => window.removeEventListener('keydown', handleQuickNoteCapture, true);
+  }, [recordingQuickNoteHotkey, trayBehavior]);
 
   useEffect(() => {
     if (!recordingId) return;
@@ -516,11 +585,10 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   <ToggleSwitch
                     checked={trayBehavior.minimizeToTray}
                     onChange={next => {
-                      const updated = saveTrayBehaviorSettings({
+                      void applyTrayBehavior({
                         ...trayBehavior,
                         minimizeToTray: next,
                       });
-                      setTrayBehavior(updated);
                     }}
                     ariaLabel="Minimize to System Tray when closed / idle"
                   />
@@ -529,7 +597,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
                   <div>
                     <div className="font-medium text-zinc-200">
-                      Launch Quick-Note Mini Window on Global Shortcut (Ctrl+Alt+N)
+                      Launch Quick-Note Mini Window on Global Shortcut
                     </div>
                     <div className="text-zinc-500">
                       Open a compact always-on-top capture window from anywhere to jot notes or timestamps into any folder
@@ -538,14 +606,121 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   <ToggleSwitch
                     checked={trayBehavior.quickNoteGlobalShortcut}
                     onChange={next => {
-                      const updated = saveTrayBehaviorSettings({
+                      void applyTrayBehavior({
                         ...trayBehavior,
                         quickNoteGlobalShortcut: next,
                       });
-                      setTrayBehavior(updated);
                     }}
-                    ariaLabel="Launch Quick-Note Mini Window on Global Shortcut (Ctrl+Alt+N)"
+                    ariaLabel="Launch Quick-Note Mini Window on Global Shortcut"
                   />
+                </div>
+
+                {/* Quick-Note Global Shortcut Custom Key Combo Recorder */}
+                <div className="pt-3 border-t border-zinc-800/70 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-zinc-200 flex items-center gap-2">
+                        <span>Quick-Note Global Shortcut</span>
+                        <kbd className="px-2 py-0.5 rounded bg-zinc-900 border border-cyan-500/40 text-cyan-300 font-mono text-[11px]">
+                          {trayBehavior.quickNoteShortcut || 'None'}
+                        </kbd>
+                      </div>
+                      <div className="text-zinc-500 mt-0.5">
+                        Record a single key (e.g. F9, Pause) or multi-key combo (e.g. Alt+Q, CommandOrControl+Shift+Space).
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickNoteHotkeyFeedback(null);
+                          setRecordingQuickNoteHotkey(prev => !prev);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg font-medium text-xs transition flex items-center gap-1.5 border ${
+                          recordingQuickNoteHotkey
+                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-200 animate-pulse'
+                            : 'bg-cyan-600 hover:bg-cyan-500 border-cyan-500/40 text-white'
+                        }`}
+                      >
+                        <Keyboard size={13} />
+                        {recordingQuickNoteHotkey
+                          ? 'Press your key combo now... (Esc to cancel)'
+                          : 'Record Shortcut'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecordingQuickNoteHotkey(false);
+                          void applyTrayBehavior(
+                            {
+                              ...trayBehavior,
+                              quickNoteShortcut: DEFAULT_QUICK_NOTE_SHORTCUT,
+                            },
+                            true
+                          );
+                        }}
+                        className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white rounded-lg text-xs flex items-center gap-1 transition"
+                        title={`Reset shortcut to default (${DEFAULT_QUICK_NOTE_SHORTCUT})`}
+                      >
+                        <RotateCcw size={12} />
+                        Clear / Reset
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick one-click preset chips */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] text-zinc-500 mr-1">Presets:</span>
+                    {QUICK_NOTE_SHORTCUT_PRESETS.map(preset => {
+                      const isActive = trayBehavior.quickNoteShortcut === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => {
+                            setRecordingQuickNoteHotkey(false);
+                            void applyTrayBehavior(
+                              {
+                                ...trayBehavior,
+                                quickNoteGlobalShortcut: true,
+                                quickNoteShortcut: preset,
+                              },
+                              true
+                            );
+                          }}
+                          className={`px-2 py-0.5 rounded-md font-mono text-[11px] border transition ${
+                            isActive
+                              ? 'bg-cyan-500/20 border-cyan-500/60 text-cyan-300 font-semibold'
+                              : 'bg-zinc-900 border-zinc-700/80 text-zinc-300 hover:border-zinc-500 hover:text-white'
+                          }`}
+                        >
+                          {preset}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {quickNoteHotkeyFeedback && (
+                    <div
+                      role="status"
+                      className={`px-3 py-2 rounded-lg text-[11px] flex items-center gap-2 border ${
+                        quickNoteHotkeyFeedback.tone === 'error'
+                          ? 'bg-red-950/40 border-red-500/40 text-red-300'
+                          : quickNoteHotkeyFeedback.tone === 'success'
+                          ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                          : 'bg-amber-950/40 border-amber-500/40 text-amber-300'
+                      }`}
+                    >
+                      {quickNoteHotkeyFeedback.tone === 'error' ? (
+                        <AlertTriangle size={13} className="shrink-0" />
+                      ) : (
+                        <CheckCircle2 size={13} className="shrink-0" />
+                      )}
+                      <span>{quickNoteHotkeyFeedback.text}</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
