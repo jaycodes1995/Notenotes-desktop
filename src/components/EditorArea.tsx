@@ -32,6 +32,8 @@ import {
   Menu,
   Cloud,
   RefreshCw,
+  PauseCircle,
+  PlayCircle,
 } from 'lucide-react';
 import {
   CustomHotstring,
@@ -312,6 +314,7 @@ const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
 };
 
 interface EditorAreaProps {
+  profileId?: string;
   notes: Note[];
   filteredNotes: Note[];
   notebooks: string[];
@@ -351,6 +354,8 @@ interface EditorAreaProps {
   onOpenHistoryDrawer: () => void;
   onFlushVersionSnapshot: (noteId: string) => void;
   driveBackupStatus?: DriveBackupStatus;
+  syncPaused?: boolean;
+  onToggleSyncPaused?: () => void;
   editorMode: 'edit' | 'preview';
   setEditorMode: (m: 'edit' | 'preview') => void;
   jumpToHeadingRequest?: { text: string; lineIndex: number; nonce: number } | null;
@@ -365,6 +370,7 @@ interface EditorAreaProps {
 }
 
 export const EditorArea: React.FC<EditorAreaProps> = ({
+  profileId = 'default',
   notes,
   filteredNotes,
   notebooks,
@@ -404,6 +410,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onOpenHistoryDrawer,
   onFlushVersionSnapshot,
   driveBackupStatus,
+  syncPaused = false,
+  onToggleSyncPaused,
   editorMode,
   setEditorMode,
   jumpToHeadingRequest,
@@ -1213,6 +1221,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             <>
               {editorMode === 'edit' ? (
                 <MarkdownEditor
+                  key={`${profileId}:${activeNote.id}`}
                   noteId={activeNote.id}
                   value={activeNote.content}
                   locked={Boolean(activeNote.locked)}
@@ -1326,16 +1335,18 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <span>No note selected</span>
             )}
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             {driveBackupStatus && (
               <button
                 type="button"
                 onClick={onOpenSyncModal}
                 className="flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition"
-                title="Google Drive Backup Settings (NoteNotes_Backup)"
+                title="Sync & Google Drive Backup Settings (NoteNotes_Backup)"
               >
                 {driveBackupStatus.state === 'backing-up' ? (
                   <RefreshCw size={11} className="animate-spin text-cyan-400" />
+                ) : driveBackupStatus.state === 'paused' ? (
+                  <PauseCircle size={11} className="text-amber-400" />
                 ) : (
                   <Cloud
                     size={11}
@@ -1350,7 +1361,28 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     }
                   />
                 )}
-                <span className="hidden sm:inline">{driveBackupStatus.label}</span>
+                <span className={`hidden sm:inline ${driveBackupStatus.state === 'paused' ? 'text-amber-300 font-medium' : ''}`}>
+                  {driveBackupStatus.label}
+                </span>
+              </button>
+            )}
+            {onToggleSyncPaused && (
+              <button
+                type="button"
+                onClick={onToggleSyncPaused}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition ${
+                  syncPaused
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                    : 'bg-zinc-800/80 border-zinc-700/80 text-zinc-300 hover:text-white hover:bg-zinc-700/80'
+                }`}
+                title={
+                  syncPaused
+                    ? 'Background sync is paused (click to resume automatic cloud sync)'
+                    : 'Pause background cloud sync while keeping signed in'
+                }
+              >
+                {syncPaused ? <PlayCircle size={10} /> : <PauseCircle size={10} />}
+                <span>{syncPaused ? 'Resume Sync' : 'Pause Sync'}</span>
               </button>
             )}
             <button

@@ -24,8 +24,13 @@ import {
   ListTodo,
   Sliders,
   FolderInput,
+  Layers,
+  Lock,
+  ChevronsUpDown,
+  Zap,
 } from 'lucide-react';
-import { DriveBackupStatus, Note, ShortcutMap, SyncConfig, SyncProgress } from '../types/note';
+import { DriveBackupStatus, Note, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
+import { getProfileColorPreset } from '../services/profileManager';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -56,8 +61,15 @@ interface SidebarProps {
   onDismissSyncProgress?: () => void;
   driveBackupStatus?: DriveBackupStatus;
   syncConfig?: SyncConfig;
+  syncPaused?: boolean;
+  onToggleSyncPaused?: () => void;
   shortcuts: ShortcutMap;
   notes: Note[];
+  profiles?: VaultProfile[];
+  activeProfile?: VaultProfile;
+  onSelectProfile?: (profile: VaultProfile) => void;
+  onOpenProfileModal?: () => void;
+  onOpenQuickNote?: () => void;
 }
 
 interface NotebookTreeNode {
@@ -136,8 +148,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onDismissSyncProgress,
   driveBackupStatus,
   syncConfig,
+  syncPaused = false,
+  onToggleSyncPaused,
   shortcuts,
   notes,
+  profiles = [],
+  activeProfile,
+  onSelectProfile,
+  onOpenProfileModal,
+  onOpenQuickNote,
 }) => {
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
   const [creatingUnder, setCreatingUnder] = useState<string | null>(null); // '' for root, or parent path
@@ -145,8 +164,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState<string>('');
   const [confirmingEmpty, setConfirmingEmpty] = useState<'trash' | null>(null);
+  const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
 
   const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
+  const activeNotesCount = useMemo(() => notes.filter(n => !n.trash).length, [notes]);
+  const activeColorPreset = getProfileColorPreset(activeProfile?.color);
 
   if (!isOpen) {
     return (
@@ -154,12 +176,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button onClick={onToggleOpen} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Open Sidebar (${shortcuts['app.toggleSidebar']})`}>
           <PanelLeftOpen size={20} />
         </button>
+        {onOpenProfileModal && activeProfile && (
+          <button
+            onClick={onOpenProfileModal}
+            className="p-2 hover:bg-zinc-800 rounded-lg relative"
+            title={`Vault Profile: ${activeProfile.name} (${activeNotesCount} notes) — Switch or Manage Vaults`}
+          >
+            <Layers size={19} className="text-zinc-200" />
+            <span className={`w-2 h-2 rounded-full ${activeColorPreset.dotClass} absolute top-1.5 right-1.5`} />
+          </button>
+        )}
         <button onClick={() => onCreateNote(false)} className="p-2 hover:bg-zinc-800 rounded-lg text-cyan-400" title={`New Note (${shortcuts['note.newNote']})`}>
           <Plus size={20} />
         </button>
         <button onClick={() => onCreateNote(true)} className="p-2 hover:bg-zinc-800 rounded-lg" title={`New To-do (${shortcuts['note.newTodo']})`}>
           <ListTodo size={20} />
         </button>
+        {onOpenQuickNote && (
+          <button onClick={onOpenQuickNote} className="p-2 hover:bg-zinc-800 rounded-lg text-amber-400" title="Quick Note Mini Window (Ctrl+Alt+N)">
+            <Zap size={20} />
+          </button>
+        )}
         <button onClick={onOpenCommandPalette} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Command Palette (${shortcuts['app.commandPalette']})`}>
           <Search size={20} />
         </button>
@@ -374,6 +411,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const syncDotClass =
     isSyncing || driveBackupStatus?.state === 'backing-up'
       ? 'bg-cyan-400 animate-pulse'
+      : syncPaused || driveBackupStatus?.state === 'paused'
+      ? 'bg-amber-400'
       : driveBackupStatus?.state === 'error' || syncProgress.phase === 'error'
       ? 'bg-red-400'
       : driveBackupStatus?.state === 'pending'
@@ -393,6 +432,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const syncDotTitle =
     isSyncing || driveBackupStatus?.state === 'backing-up'
       ? 'Syncing...'
+      : syncPaused
+      ? 'Background sync paused (signed in)'
       : driveBackupStatus?.label || (syncTargetLabel ? `Sync target: ${syncTargetLabel}` : 'Sync settings');
 
   return (
@@ -419,6 +460,90 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
+      {/* Active Profile Switcher Pill & Quick Dropdown */}
+      {activeProfile && (
+        <div className="px-2.5 pt-2.5 pb-1 shrink-0 relative">
+          <button
+            type="button"
+            onClick={() => setIsProfileMenuOpen(prev => !prev)}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950/80 hover:bg-zinc-800/80 border border-zinc-800 text-xs transition"
+            title={`Active Vault: ${activeProfile.name} (${activeProfile.slug})`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${activeColorPreset.dotClass}`} />
+              <span className="font-semibold text-zinc-100 truncate">{activeProfile.name}</span>
+              {activeProfile.pinHash && <Lock size={10} className="text-amber-400 shrink-0" />}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-400 tabular-nums">
+                {activeNotesCount}
+              </span>
+              <ChevronsUpDown size={13} className="text-zinc-500" />
+            </div>
+          </button>
+
+          {isProfileMenuOpen && (
+            <div
+              onMouseLeave={() => setIsProfileMenuOpen(false)}
+              className="absolute left-2.5 right-2.5 top-full mt-1 bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl py-1.5 z-50 text-xs"
+            >
+              <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                Switch Vault Profile
+              </div>
+              <div className="max-h-56 overflow-y-auto divide-y divide-zinc-800/40">
+                {profiles.map(p => {
+                  const preset = getProfileColorPreset(p.color);
+                  const isCurrent = p.id === activeProfile.id;
+                  const count = isCurrent ? activeNotesCount : p.noteCount;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setIsProfileMenuOpen(false);
+                        if (isCurrent) return;
+                        onSelectProfile?.(p);
+                      }}
+                      className={`w-full px-2.5 py-2 text-left flex items-center justify-between gap-2 transition ${
+                        isCurrent ? 'bg-cyan-600/15 text-cyan-300' : 'hover:bg-zinc-800 text-zinc-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${preset.dotClass}`} />
+                        <span className="truncate font-medium">{p.name}</span>
+                        {p.pinHash && <Lock size={10} className="text-amber-400 shrink-0" />}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {typeof count === 'number' && (
+                          <span className="text-[10px] text-zinc-400 tabular-nums">{count}</span>
+                        )}
+                        {isCurrent && <Check size={12} className="text-cyan-400" />}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {onOpenProfileModal && (
+                <>
+                  <div className="my-1 border-t border-zinc-800" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsProfileMenuOpen(false);
+                      onOpenProfileModal();
+                    }}
+                    className="w-full px-2.5 py-2 text-left hover:bg-zinc-800 text-cyan-400 font-medium flex items-center gap-2"
+                  >
+                    <Layers size={13} />
+                    Manage Profiles / New Vault…
+                  </button>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Quick Actions */}
       <div className="p-2.5 border-b border-zinc-800 flex gap-1.5 shrink-0">
         <button
@@ -435,6 +560,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         >
           <ListTodo size={14} className="text-cyan-400" /> To-do
         </button>
+        {onOpenQuickNote && (
+          <button
+            onClick={onOpenQuickNote}
+            className="bg-zinc-800 hover:bg-zinc-700 text-amber-300 p-1.5 rounded-lg text-xs flex items-center justify-center transition"
+            title="Quick Note Mini Window (Ctrl+Alt+N)"
+          >
+            <Zap size={14} />
+          </button>
+        )}
         <button
           onClick={onOpenCommandPalette}
           className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 p-1.5 rounded-lg text-xs flex items-center justify-center"
@@ -678,11 +812,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={onOpenSyncModal}
-            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 transition"
+            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+              syncPaused
+                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30'
+                : 'bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200'
+            }`}
             title={syncDotTitle}
           >
             <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
-            <span>Sync</span>
+            <span>{syncPaused ? 'Paused' : 'Sync'}</span>
           </button>
 
           <button

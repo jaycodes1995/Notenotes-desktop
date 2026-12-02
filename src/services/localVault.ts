@@ -1,0 +1,294 @@
+import { deleteDB, IDBPDatabase, openDB } from 'idb';
+import {
+  CustomHotstring,
+  EditorPreferences,
+  HotstringMap,
+  Note,
+  NoteVersion,
+  ShortcutMap,
+  SyncConfig,
+  VaultProfile,
+} from '../types/note';
+import { NoteNotesDB } from './versionHistory';
+import {
+  clearAllProfileLocalStorage,
+  DEFAULT_PROFILE_ID,
+  getOrCreateProfileE2eeSalt,
+  readProfileLocalStorage,
+  removeProfileLocalStorage,
+  writeProfileLocalStorage,
+} from './profileManager';
+import {
+  cloneImageStore,
+  deleteProfileImageDb,
+} from './storage/imageStore';
+import { setBackgroundSyncPaused } from './sync/syncGuardrails';
+
+const LEGACY_DEFAULT_DB_NAME = 'notenotes_desktop_db';
+const LEGACY_QUICK_CACHE_KEY = 'notenotes_quick_cache_v1';
+const LEGACY_OAUTH_STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
+
+export interface QuickCacheSnapshot {
+  notes?: Note[];
+  activeNoteId?: string;
+  openTabs?: string[];
+  customNotebooks?: string[];
+  editorPrefs?: EditorPreferences;
+}
+
+export function getProfileDbName(profileId: string): string {
+  if (!profileId || profileId === DEFAULT_PROFILE_ID) {
+    return LEGACY_DEFAULT_DB_NAME;
+  }
+  return `notenotes-db-${profileId}`;
+}
+
+export async function openProfileDatabase(profileId: string): Promise<IDBPDatabase<NoteNotesDB>> {
+  const dbName = getProfileDbName(profileId);
+  return openDB<NoteNotesDB>(dbName, 2, {
+    upgrade(upgradeDb) {
+      if (!upgradeDb.objectStoreNames.contains('notes')) {
+        upgradeDb.createObjectStore('notes', { keyPath: 'id' });
+      }
+      if (!upgradeDb.objectStoreNames.contains('config')) {
+        upgradeDb.createObjectStore('config');
+      }
+      if (!upgradeDb.objectStoreNames.contains('note_versions')) {
+        const store = upgradeDb.createObjectStore('note_versions', { keyPath: 'id' });
+        store.createIndex('by_noteId', 'noteId');
+      }
+    },
+  });
+}
+
+export function closeProfileDatabase(database: IDBPDatabase<NoteNotesDB> | null | undefined): void {
+  if (!database) return;
+  try {
+    database.close();
+  } catch {
+    // Ignore already-closed errors
+  }
+}
+
+export function readProfileQuickCache(profileId: string): QuickCacheSnapshot | null {
+  try {
+    const raw = readProfileLocalStorage(
+      profileId,
+      'quick_cache_v1',
+      profileId === DEFAULT_PROFILE_ID ? LEGACY_QUICK_CACHE_KEY : undefined
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as QuickCacheSnapshot;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeProfileQuickCache(profileId: string, snapshot: QuickCacheSnapshot): void {
+  try {
+    const allNotes = snapshot.notes || [];
+    const openSet = new Set(snapshot.openTabs || []);
+    if (snapshot.activeNoteId) openSet.add(snapshot.activeNoteId);
+
+    const openNotes = allNotes.filter(n => openSet.has(n.id));
+    const otherRecent =
+      allNotes.length <= 100
+        ? allNotes.filter(n => !openSet.has(n.id))
+        : [...allNotes]
+            .filter(n => !openSet.has(n.id))
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .slice(0, Math.max(0, 100 - openNotes.length));
+
+    const compactNotes = [...openNotes, ...otherRecent].map(({ history: _h, ...rest }) => rest);
+    writeProfileLocalStorage(
+      profileId,
+      'quick_cache_v1',
+      JSON.stringify({
+        ...snapshot,
+        notes: compactNotes,
+      }),
+      profileId === DEFAULT_PROFILE_ID ? LEGACY_QUICK_CACHE_KEY : undefined
+    );
+  } catch {
+    // Ignore localStorage quota exceeded for large vaults; IndexedDB remains authoritative
+  }
+}
+
+export function clearProfileQuickCache(profileId: string): void {
+  removeProfileLocalStorage(
+    profileId,
+    'quick_cache_v1',
+    profileId === DEFAULT_PROFILE_ID ? LEGACY_QUICK_CACHE_KEY : undefined
+  );
+}
+
+/**
+ * Marks a newly created empty profile as initialized with 0 notes so it stays empty
+ * instead of re-seeding starter Welcome notes on load.
+ */
+export async function seedEmptyProfileVault(
+  profile: VaultProfile,
+  options?: { inheritOAuthFromProfileId?: string }
+): Promise<void> {
+  const db = await openProfileDatabase(profile.id);
+  try {
+    const tx = db.transaction('config', 'readwrite');
+    await tx.store.put([], 'customNotebooks');
+    await tx.store.put(
+      {
+        target: 'local',
+        syncMode: 'merge',
+        autoSync: false,
+        syncIntervalMinutes: 15,
+        e2eeEnabled: false,
+        profileSlug: profile.slug,
+      } satisfies SyncConfig,
+      'syncConfig'
+    );
+    // Store sentinel flag via raw key cast (NoteNotesDB config allows flexible config keys)
+    await (tx.store as unknown as { put: (val: unknown, key: string) => Promise<unknown> }).put(
+      true,
+      'vaultInitialized'
+    );
+    await tx.done;
+
+    getOrCreateProfileE2eeSalt(profile.id);
+
+    if (options?.inheritOAuthFromProfileId) {
+      const oauthRaw = readProfileLocalStorage(
+        options.inheritOAuthFromProfileId,
+        'direct_oauth_tokens_v1',
+        options.inheritOAuthFromProfileId === DEFAULT_PROFILE_ID ? LEGACY_OAUTH_STORAGE_KEY : undefined
+      );
+      if (oauthRaw) {
+        writeProfileLocalStorage(profile.id, 'direct_oauth_tokens_v1', oauthRaw);
+      }
+    }
+  } finally {
+    closeProfileDatabase(db);
+  }
+}
+
+/**
+ * Clones an existing vault (notes, notebooks, config, version history, and images)
+ * into a completely isolated IndexedDB + localStorage namespace for `targetProfile`.
+ * Strips cloud file IDs (`driveFileId`, `driveBackupFileId`, `driveBackupFolderId`) so
+ * the cloned vault never overwrites the source profile's remote cloud files.
+ */
+export async function cloneProfileVault(
+  sourceProfileId: string,
+  targetProfile: VaultProfile,
+  existingSourceDb?: IDBPDatabase<NoteNotesDB> | null
+): Promise<{ noteCount: number }> {
+  const openedLocally = !existingSourceDb;
+  const sourceDb = existingSourceDb || (await openProfileDatabase(sourceProfileId));
+  const targetDb = await openProfileDatabase(targetProfile.id);
+
+  let copiedActiveCount = 0;
+
+  try {
+    const [rawNotes, rawVersions, rawSyncConfig, rawNotebooks, rawPrefs, rawShortcuts, rawHotstrings, rawCustomHotstrings] =
+      await Promise.all([
+        sourceDb.getAll('notes'),
+        sourceDb.getAll('note_versions'),
+        sourceDb.get('config', 'syncConfig'),
+        sourceDb.get('config', 'customNotebooks'),
+        sourceDb.get('config', 'editorPrefs'),
+        sourceDb.get('config', 'shortcuts'),
+        sourceDb.get('config', 'hotstrings'),
+        sourceDb.get('config', 'customHotstrings'),
+      ]);
+
+    const clonedNotes: Note[] = rawNotes.map(n => {
+      if (!n.trash) copiedActiveCount++;
+      return {
+        ...n,
+        driveFileId: undefined,
+        driveBackupFileId: undefined,
+        lastBackedUpAt: undefined,
+      };
+    });
+
+    const notesTx = targetDb.transaction('notes', 'readwrite');
+    await notesTx.store.clear();
+    for (const note of clonedNotes) {
+      await notesTx.store.put(note);
+    }
+    await notesTx.done;
+
+    if (rawVersions.length > 0) {
+      const verTx = targetDb.transaction('note_versions', 'readwrite');
+      await verTx.store.clear();
+      for (const ver of rawVersions as NoteVersion[]) {
+        await verTx.store.put(ver);
+      }
+      await verTx.done;
+    }
+
+    const cfgTx = targetDb.transaction('config', 'readwrite');
+    if (rawSyncConfig && !Array.isArray(rawSyncConfig) && 'target' in rawSyncConfig) {
+      const scrubbedSync: SyncConfig = {
+        ...rawSyncConfig,
+        profileSlug: targetProfile.slug,
+        driveBackupFolderId: undefined,
+        driveBackupProfileKey: undefined,
+        gdriveFolderId: undefined,
+      };
+      await cfgTx.store.put(scrubbedSync, 'syncConfig');
+    }
+    if (Array.isArray(rawNotebooks)) {
+      await cfgTx.store.put(rawNotebooks as string[], 'customNotebooks');
+    }
+    if (rawPrefs && !Array.isArray(rawPrefs) && 'fontSize' in rawPrefs) {
+      await cfgTx.store.put(rawPrefs as EditorPreferences, 'editorPrefs');
+    }
+    if (rawShortcuts && !Array.isArray(rawShortcuts) && 'md.bold' in rawShortcuts) {
+      await cfgTx.store.put(rawShortcuts as ShortcutMap, 'shortcuts');
+    }
+    if (rawHotstrings && !Array.isArray(rawHotstrings) && 'md.hr' in rawHotstrings) {
+      await cfgTx.store.put(rawHotstrings as HotstringMap, 'hotstrings');
+    }
+    if (Array.isArray(rawCustomHotstrings)) {
+      await cfgTx.store.put(rawCustomHotstrings as CustomHotstring[], 'customHotstrings');
+    }
+    await (cfgTx.store as unknown as { put: (val: unknown, key: string) => Promise<unknown> }).put(
+      true,
+      'vaultInitialized'
+    );
+    await cfgTx.done;
+
+    // Copy OAuth tokens so user can immediately test Sync into the clone's own subfolder,
+    // while pausing automatic background sync on the new clone for safety.
+    const oauthRaw = readProfileLocalStorage(
+      sourceProfileId,
+      'direct_oauth_tokens_v1',
+      sourceProfileId === DEFAULT_PROFILE_ID ? LEGACY_OAUTH_STORAGE_KEY : undefined
+    );
+    if (oauthRaw) {
+      writeProfileLocalStorage(targetProfile.id, 'direct_oauth_tokens_v1', oauthRaw);
+    }
+    getOrCreateProfileE2eeSalt(targetProfile.id);
+    setBackgroundSyncPaused(true, targetProfile.id);
+
+    // Clone images into the target profile's isolated image store
+    await cloneImageStore(sourceProfileId, targetProfile.id);
+  } finally {
+    closeProfileDatabase(targetDb);
+    if (openedLocally) {
+      closeProfileDatabase(sourceDb);
+    }
+  }
+
+  return { noteCount: copiedActiveCount };
+}
+
+export async function deleteProfileVaultStorage(profileId: string): Promise<void> {
+  clearAllProfileLocalStorage(profileId);
+  await deleteProfileImageDb(profileId);
+  try {
+    await deleteDB(getProfileDbName(profileId));
+  } catch {
+    // Ignore if DB does not exist
+  }
+}

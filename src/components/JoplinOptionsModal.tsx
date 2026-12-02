@@ -16,6 +16,11 @@ import {
   CheckCircle2,
   ExternalLink,
   GitBranch,
+  ShieldAlert,
+  PauseCircle,
+  FolderInput,
+  Monitor,
+  Zap,
 } from 'lucide-react';
 import {
   AvailableAppUpdate,
@@ -49,6 +54,11 @@ import {
   normalizeComboFromEvent,
 } from '../services/shortcuts';
 import { ToggleSwitch } from './ToggleSwitch';
+import {
+  TrayBehaviorSettings,
+  getTrayBehaviorSettings,
+  saveTrayBehaviorSettings,
+} from '../services/desktopTraySettings';
 
 interface JoplinOptionsModalProps {
   isOpen: boolean;
@@ -63,7 +73,10 @@ interface JoplinOptionsModalProps {
   customHotstrings: CustomHotstring[];
   onUpdateCustomHotstrings: (next: CustomHotstring[]) => void;
   onCleanDuplicatesNow?: () => Promise<{ removedCount: number; trashedCount: number; deletedCount: number }>;
+  onSafeResetVault?: () => Promise<{ exportedCount: number; backupFilename: string }>;
+  activeNotesCount?: number;
   startupUpdate?: AvailableAppUpdate | null;
+  onOpenQuickNote?: () => void;
 }
 
 export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
@@ -79,7 +92,10 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   customHotstrings,
   onUpdateCustomHotstrings,
   onCleanDuplicatesNow,
+  onSafeResetVault,
+  activeNotesCount = 0,
   startupUpdate = null,
+  onOpenQuickNote,
 }) => {
   const [tab, setTab] = useState<'options' | 'shortcuts' | 'hotstrings'>(initialTab);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory>('all');
@@ -88,10 +104,14 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [isCleaningDups, setIsCleaningDups] = useState(false);
   const [cleanResultMsg, setCleanResultMsg] = useState<string | null>(null);
+  const [showResetWizard, setShowResetWizard] = useState(false);
+  const [isResettingVault, setIsResettingVault] = useState(false);
+  const [resetErrorMsg, setResetErrorMsg] = useState<string | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
   const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
+  const [trayBehavior, setTrayBehavior] = useState<TrayBehaviorSettings>(() => getTrayBehaviorSettings());
   const [updateStatusMsg, setUpdateStatusMsg] = useState<{
     tone: 'info' | 'success' | 'error';
     text: string;
@@ -457,6 +477,78 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 })}
               </div>
 
+              {/* Desktop & Window Behavior (System Tray & Quick Note Mini Window) */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-white text-sm flex items-center gap-2">
+                      <Monitor size={15} className="text-cyan-400" />
+                      <span>Desktop &amp; Window Behavior</span>
+                    </div>
+                    <div className="text-zinc-500 mt-0.5">
+                      Control Windows system tray background behavior and the always-on-top Quick-Note capture window.
+                    </div>
+                  </div>
+                  {onOpenQuickNote && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenQuickNote();
+                        onClose();
+                      }}
+                      className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-amber-300 rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0"
+                    >
+                      <Zap size={13} />
+                      Open Quick Note
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">
+                      Minimize to System Tray when closed / idle
+                    </div>
+                    <div className="text-zinc-500">
+                      Keep NoteNotes running in the Windows notification area so background sync and instant launch stay ready
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={trayBehavior.minimizeToTray}
+                    onChange={next => {
+                      const updated = saveTrayBehaviorSettings({
+                        ...trayBehavior,
+                        minimizeToTray: next,
+                      });
+                      setTrayBehavior(updated);
+                    }}
+                    ariaLabel="Minimize to System Tray when closed / idle"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">
+                      Launch Quick-Note Mini Window on Global Shortcut (Ctrl+Alt+N)
+                    </div>
+                    <div className="text-zinc-500">
+                      Open a compact always-on-top capture window from anywhere to jot notes or timestamps into any folder
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={trayBehavior.quickNoteGlobalShortcut}
+                    onChange={next => {
+                      const updated = saveTrayBehaviorSettings({
+                        ...trayBehavior,
+                        quickNoteGlobalShortcut: next,
+                      });
+                      setTrayBehavior(updated);
+                    }}
+                    ariaLabel="Launch Quick-Note Mini Window on Global Shortcut (Ctrl+Alt+N)"
+                  />
+                </div>
+              </div>
+
               {/* Note List Sorting */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
                 <div className="font-semibold text-white text-sm">Note List Sorting & Display</div>
@@ -582,6 +674,107 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Safe Vault Reset & Re-Import Wizard */}
+              {onSafeResetVault && (
+                <div className="bg-zinc-950/60 border border-amber-500/30 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-white text-sm flex items-center gap-2">
+                        <ShieldAlert size={15} className="text-amber-400" />
+                        <span>Safe Vault Reset &amp; Re-Import</span>
+                      </div>
+                      <div className="text-zinc-400 mt-0.5 leading-relaxed">
+                        Start fresh from a clean archive (e.g., Joplin <code className="text-cyan-300">.jex</code>) without risking Google Drive deletions.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetErrorMsg(null);
+                        setShowResetWizard(true);
+                      }}
+                      className="px-3.5 py-1.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition shrink-0"
+                    >
+                      <RotateCcw size={13} /> Safe Vault Reset &amp; Re-Import
+                    </button>
+                  </div>
+
+                  {showResetWizard && (
+                    <div className="bg-zinc-900 border border-amber-500/40 rounded-xl p-4 space-y-3">
+                      <div className="font-semibold text-white flex items-center gap-2">
+                        <AlertTriangle size={15} className="text-amber-400 shrink-0" />
+                        <span>Guided 3-Step Safe Vault Reset ({activeNotesCount} active local note{activeNotesCount === 1 ? '' : 's'})</span>
+                      </div>
+                      <ol className="space-y-2 text-[11px] text-zinc-300">
+                        <li className="flex items-start gap-2">
+                          <PauseCircle size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-white">Step 1 — Pause Cloud Sync:</strong> Automatically pauses background Google Drive sync so <code className="text-cyan-300">NoteNotes_Backup</code> stays 100% untouched.
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <Download size={14} className="text-cyan-400 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-white">Step 2 — Emergency .zip Backup:</strong> Automatically exports and downloads a full emergency <code className="text-cyan-300">.zip</code> backup of your current local vault first.
+                          </span>
+                        </li>
+                        <li className="flex items-start gap-2">
+                          <FolderInput size={14} className="text-emerald-400 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-white">Step 3 — Clear Local Vault &amp; Open Importer:</strong> Wipes local IndexedDB &amp; image cache and immediately launches the Universal Importer so you can import your clean archive and verify before unpausing sync.
+                          </span>
+                        </li>
+                      </ol>
+
+                      {resetErrorMsg && (
+                        <div className="bg-red-500/10 border border-red-500/30 text-red-300 px-3 py-2 rounded-lg text-xs">
+                          {resetErrorMsg}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={isResettingVault}
+                          onClick={() => setShowResetWizard(false)}
+                          className="px-3 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 hover:text-white transition"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isResettingVault}
+                          onClick={async () => {
+                            setIsResettingVault(true);
+                            setResetErrorMsg(null);
+                            try {
+                              await onSafeResetVault();
+                              setShowResetWizard(false);
+                            } catch (err) {
+                              setResetErrorMsg(
+                                err instanceof Error ? err.message : 'Safe vault reset failed.'
+                              );
+                            } finally {
+                              setIsResettingVault(false);
+                            }
+                          }}
+                          className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                        >
+                          {isResettingVault ? (
+                            <RefreshCw size={13} className="animate-spin" />
+                          ) : (
+                            <Trash2 size={13} />
+                          )}
+                          {isResettingVault
+                            ? 'Exporting Backup & Resetting...'
+                            : 'Pause Sync, Download Backup & Reset'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* GitHub & Desktop App Auto-Updater */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">

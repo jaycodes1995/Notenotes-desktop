@@ -2,6 +2,7 @@ import { Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
 import { CloudImportResult } from './googleDriveAdapter';
+import { resolveProfileRemoteBasePath } from '../../profileManager';
 
 interface GraphDriveItem {
   id: string;
@@ -124,6 +125,68 @@ export async function scanOneDriveFolderForImport(
   return { notes: importedNotes, folders: Array.from(discoveredFolders) };
 }
 
+function encodeGraphPath(pathStr: string): string {
+  return pathStr
+    .replace(/\\/g, '/')
+    .split('/')
+    .map(s => s.trim())
+    .filter(Boolean)
+    .map(s => encodeURIComponent(s))
+    .join('/');
+}
+
+async function ensureOneDriveFolderChain(
+  token: string,
+  segments: string[]
+): Promise<string> {
+  let currentParentId = 'root';
+  for (const seg of segments) {
+    const cleanName = seg.trim();
+    if (!cleanName) continue;
+    const listUrl =
+      currentParentId === 'root'
+        ? 'https://graph.microsoft.com/v1.0/me/drive/root/children?$select=id,name,folder'
+        : `https://graph.microsoft.com/v1.0/me/drive/items/${currentParentId}/children?$select=id,name,folder`;
+    const listRes = await fetch(listUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!listRes.ok) {
+      throw new Error(`OneDrive folder lookup failed (${listRes.status})`);
+    }
+    const listData = (await listRes.json()) as { value?: GraphDriveItem[] };
+    const existing = (listData.value || []).find(
+      item => item.folder && item.name.toLowerCase() === cleanName.toLowerCase()
+    );
+    if (existing) {
+      currentParentId = existing.id;
+      continue;
+    }
+
+    const createUrl =
+      currentParentId === 'root'
+        ? 'https://graph.microsoft.com/v1.0/me/drive/root/children'
+        : `https://graph.microsoft.com/v1.0/me/drive/items/${currentParentId}/children`;
+    const createRes = await fetch(createUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: cleanName,
+        folder: {},
+        '@microsoft.graph.conflictBehavior': 'rename',
+      }),
+    });
+    if (!createRes.ok) {
+      throw new Error(`OneDrive folder creation failed (${createRes.status})`);
+    }
+    const created = (await createRes.json()) as GraphDriveItem;
+    currentParentId = created.id;
+  }
+  return currentParentId;
+}
+
 export const oneDriveAdapter: SyncTargetAdapter = {
   name: 'OneDrive',
   async testConnection(config: SyncConfig): Promise<boolean> {
@@ -140,37 +203,92 @@ export const oneDriveAdapter: SyncTargetAdapter = {
   async listFiles(config: SyncConfig): Promise<RemoteFile[]> {
     if (!config.oneDriveAccessToken) return [];
     try {
-      const res = await fetch('https://graph.microsoft.com/v1.0/me/drive/root:/NoteNotes:/children', {
-        headers: { Authorization: `Bearer ${config.oneDriveAccessToken}` },
-      });
-      if (!res.ok) return [];
-      const data = await res.json();
-      return (data.value || []).map((item: GraphDriveItem) => ({
-        path: item.name,
-        content: '',
-        updatedAt: new Date(item.lastModifiedDateTime || Date.now()).getTime(),
-        rev: item.id,
-      }));
+      const basePath = resolveProfileRemoteBasePath(config);
+      const rootRes = await fetch(
+        `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(basePath)}`,
+        {
+          headers: { Authorization: `Bearer ${config.oneDriveAccessToken}` },
+        }
+      );
+      if (!rootRes.ok) return [];
+      const rootFolder = (await rootRes.json()) as GraphDriveItem;
+      if (!rootFolder?.id) return [];
+
+      const files: RemoteFile[] = [];
+      const queue: { itemId: string; relPath: string }[] = [
+        { itemId: rootFolder.id, relPath: '' },
+      ];
+      let visited = 0;
+
+      while (queue.length > 0 && visited < 200) {
+        const current = queue.shift()!;
+        visited++;
+        let nextUrl: string | undefined =
+          `https://graph.microsoft.com/v1.0/me/drive/items/${current.itemId}/children`;
+        while (nextUrl) {
+          const res: Response = await fetch(nextUrl, {
+            headers: { Authorization: `Bearer ${config.oneDriveAccessToken}` },
+          });
+          if (!res.ok) break;
+          const data: { value?: GraphDriveItem[]; '@odata.nextLink'?: string } = await res.json();
+          for (const item of data.value || []) {
+            const rel = current.relPath ? `${current.relPath}/${item.name}` : item.name;
+            if (item.folder) {
+              queue.push({ itemId: item.id, relPath: rel });
+            } else {
+              files.push({
+                path: rel,
+                content: '',
+                updatedAt: new Date(item.lastModifiedDateTime || Date.now()).getTime(),
+                rev: item.id,
+              });
+            }
+          }
+          nextUrl = data['@odata.nextLink'];
+        }
+      }
+      return files;
     } catch {
       return [];
     }
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
     if (!config.oneDriveAccessToken) return;
-    await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/NoteNotes/${file.path}:/content`, {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${config.oneDriveAccessToken}`,
-        'Content-Type': 'text/markdown',
-      },
-      body: file.content,
-    });
+    const basePath = resolveProfileRemoteBasePath(config);
+    const cleanRel = file.path.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = cleanRel.split('/').filter(Boolean);
+    const fileName = parts.pop() || cleanRel;
+    const folderSegments = [
+      ...basePath.split('/').filter(Boolean),
+      ...parts,
+    ];
+    const parentId = await ensureOneDriveFolderChain(config.oneDriveAccessToken, folderSegments);
+    const contentType = fileName.toLowerCase().endsWith('.json')
+      ? 'application/json'
+      : 'text/markdown';
+
+    await fetch(
+      `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(
+        parentId
+      )}:/${encodeURIComponent(fileName)}:/content`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${config.oneDriveAccessToken}`,
+          'Content-Type': contentType,
+        },
+        body: file.content,
+      }
+    );
   },
   async deleteFile(config: SyncConfig, path: string): Promise<void> {
     if (!config.oneDriveAccessToken) return;
-    await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/NoteNotes/${path}`, {
+    const basePath = resolveProfileRemoteBasePath(config);
+    const encodedFull = encodeGraphPath(`${basePath}/${path}`);
+    await fetch(`https://graph.microsoft.com/v1.0/me/drive/root:/${encodedFull}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${config.oneDriveAccessToken}` },
     });
   },
 };
+

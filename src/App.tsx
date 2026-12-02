@@ -1,5 +1,5 @@
 import React, { useEffect, useCallback, useState } from 'react';
-import { CheckCircle2, Download, Info, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, CloudDownload, Download, Info, Lock, PauseCircle, Unlock, X } from 'lucide-react';
 import { useNotesVault } from './hooks/useNotesVault';
 import { Sidebar } from './components/Sidebar';
 import { EditorArea } from './components/EditorArea';
@@ -12,10 +12,18 @@ import { JoplinOptionsModal } from './components/JoplinOptionsModal';
 import { NotePropertiesModal } from './components/NotePropertiesModal';
 import { ImportAppsModal } from './components/ImportAppsModal';
 import { NoteHistoryDrawer } from './components/NoteHistoryDrawer';
+import { ProfileSwitcherModal } from './components/ProfileSwitcherModal';
+import { QuickNoteMiniWindow } from './components/QuickNoteMiniWindow';
 import { matchesShortcut } from './services/shortcuts';
-import { ShortcutActionId } from './types/note';
+import { ShortcutActionId, VaultProfile } from './types/note';
 import { AvailableAppUpdate, checkForUpdatesSilent } from './lib/updater';
 import { handleWebOAuthPopupReturnIfPresent } from './services/auth/directOAuth';
+import { verifyProfilePin } from './services/profileManager';
+import {
+  getElectronDesktopBridge,
+  getTrayBehaviorSettings,
+  syncTraySettingsToElectron,
+} from './services/desktopTraySettings';
 
 export default function App() {
   useEffect(() => {
@@ -25,6 +33,10 @@ export default function App() {
   const vault = useNotesVault();
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
+  const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
+  const [pinUnlockInput, setPinUnlockInput] = useState('');
+  const [pinUnlockError, setPinUnlockError] = useState<string | null>(null);
+  const [isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen] = useState(false);
   const [jumpToHeadingRequest, setJumpToHeadingRequest] = useState<{
     text: string;
     lineIndex: number;
@@ -38,7 +50,17 @@ export default function App() {
     if (isElectron) {
       document.body.classList.add('is-electron');
       document.documentElement.setAttribute('data-electron', 'true');
+      syncTraySettingsToElectron(getTrayBehaviorSettings());
     }
+  }, []);
+
+  const handleOpenQuickNote = useCallback(() => {
+    const api = getElectronDesktopBridge();
+    if (api?.isElectron && api.openQuickNoteWindow) {
+      void api.openQuickNoteWindow();
+      return;
+    }
+    setIsQuickNoteOverlayOpen(true);
   }, []);
 
   useEffect(() => {
@@ -92,6 +114,14 @@ export default function App() {
   }, [vault]);
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === 'n') {
+      const settings = getTrayBehaviorSettings();
+      if (settings.quickNoteGlobalShortcut) {
+        e.preventDefault();
+        handleOpenQuickNote();
+        return;
+      }
+    }
     const entries = Object.entries(vault.shortcuts) as [ShortcutActionId, string][];
     for (const [id, combo] of entries) {
       if (!id.startsWith('md.') && matchesShortcut(e, combo)) {
@@ -100,7 +130,7 @@ export default function App() {
         return;
       }
     }
-  }, [vault.shortcuts, runActionById]);
+  }, [vault.shortcuts, runActionById, handleOpenQuickNote]);
 
   useEffect(() => {
     window.addEventListener('keydown', handleKeyDown);
@@ -112,6 +142,38 @@ export default function App() {
     if (found) openNoteTab(found.id);
     else vault.createNote(title);
   };
+
+  const handleSidebarSelectProfile = useCallback(
+    (profile: VaultProfile) => {
+      if (profile.id === vault.activeProfileId) return;
+      if (profile.pinHash) {
+        setPinUnlockProfile(profile);
+        setPinUnlockInput('');
+        setPinUnlockError(null);
+        return;
+      }
+      void vault.switchProfile(profile.id);
+    },
+    [vault]
+  );
+
+  const handleConfirmQuickPinUnlock = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!pinUnlockProfile) return;
+      const valid = await verifyProfilePin(pinUnlockProfile, pinUnlockInput);
+      if (!valid) {
+        setPinUnlockError('Incorrect PIN or passphrase.');
+        return;
+      }
+      const targetId = pinUnlockProfile.id;
+      setPinUnlockProfile(null);
+      setPinUnlockInput('');
+      setPinUnlockError(null);
+      await vault.switchProfile(targetId);
+    },
+    [pinUnlockProfile, pinUnlockInput, vault]
+  );
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 font-sans">
@@ -130,9 +192,16 @@ export default function App() {
         onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)} onTriggerSync={vault.triggerSync}
         isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} onDismissSyncProgress={vault.dismissSyncProgress}
         driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
+        syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
         shortcuts={vault.shortcuts} notes={vault.notes}
+        profiles={vault.profiles}
+        activeProfile={vault.activeProfile}
+        onSelectProfile={handleSidebarSelectProfile}
+        onOpenProfileModal={() => vault.setIsProfileModalOpen(true)}
+        onOpenQuickNote={handleOpenQuickNote}
       />
       <EditorArea
+        profileId={vault.activeProfileId}
         notes={vault.notes} filteredNotes={vault.filteredNotes} notebooks={vault.notebooks}
         selectedNotebook={vault.selectedNotebook} selectedTag={vault.selectedTag} viewFilter={vault.viewFilter}
         activeNote={vault.activeNote} activeNoteId={vault.activeNoteId} setActiveNoteId={vault.setActiveNoteId}
@@ -153,6 +222,8 @@ export default function App() {
         onOpenHistoryDrawer={() => vault.setIsHistoryDrawerOpen(true)}
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty}
         driveBackupStatus={vault.driveBackupStatus}
+        syncPaused={vault.syncPaused}
+        onToggleSyncPaused={vault.toggleSyncPaused}
         editorMode={vault.editorMode} setEditorMode={vault.setEditorMode}
         jumpToHeadingRequest={jumpToHeadingRequest}
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
@@ -191,11 +262,16 @@ export default function App() {
         shortcuts={vault.shortcuts} onUpdateShortcuts={vault.updateShortcuts}
         hotstrings={vault.hotstrings} onUpdateHotstrings={vault.updateHotstrings} customHotstrings={vault.customHotstrings} onUpdateCustomHotstrings={vault.updateCustomHotstrings}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
+        onSafeResetVault={vault.safeResetVaultForFreshImport}
+        activeNotesCount={vault.notes.filter(n => !n.trash).length}
         startupUpdate={startupUpdate}
+        onOpenQuickNote={handleOpenQuickNote}
       />
       <NotePropertiesModal isOpen={vault.isNotePropertiesOpen} onClose={() => vault.setIsNotePropertiesOpen(false)} note={vault.activeNote} onUpdateNote={vault.updateNote} onSaveSnapshot={vault.saveRevisionSnapshot} onRestoreRevision={vault.restoreRevision} />
       <SyncSettingsModal
-        isOpen={vault.isSyncModalOpen} onClose={() => vault.setIsSyncModalOpen(false)} syncConfig={vault.syncConfig} onUpdateSyncConfig={vault.updateSyncConfig}
+        isOpen={vault.isSyncModalOpen} onClose={() => vault.setIsSyncModalOpen(false)}
+        activeProfile={vault.activeProfile}
+        syncConfig={vault.syncConfig} onUpdateSyncConfig={vault.updateSyncConfig}
         onTriggerSync={vault.triggerSync} onBackupToGoogleDrive={vault.backupToGoogleDrive} driveBackupStatus={vault.driveBackupStatus}
         onScanGoogleDrive={vault.scanAndImportGoogleDrive} onImportCloudDirectory={vault.importCloudDriveDirectory}
         onImportSpecificDriveFiles={vault.importSpecificGoogleDriveFiles} notebooks={vault.notebooks}
@@ -203,6 +279,21 @@ export default function App() {
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
         onCreateDatedSnapshot={vault.createDatedDriveSnapshot}
+        syncPaused={vault.syncPaused}
+        onToggleSyncPaused={vault.toggleSyncPaused}
+      />
+      <ProfileSwitcherModal
+        isOpen={vault.isProfileModalOpen}
+        onClose={() => vault.setIsProfileModalOpen(false)}
+        profiles={vault.profiles}
+        activeProfile={vault.activeProfile}
+        activeNotesCount={vault.notes.filter(n => !n.trash).length}
+        syncConfig={vault.syncConfig}
+        onSwitchProfile={vault.switchProfile}
+        onCreateProfile={vault.createNewProfile}
+        onCloneActiveProfile={vault.cloneActiveProfile}
+        onUpdateProfileDetails={vault.updateProfileDetails}
+        onDeleteProfile={vault.deleteProfile}
       />
       <ImportAppsModal isOpen={vault.isImportAppsModalOpen} onClose={() => vault.setIsImportAppsModalOpen(false)} onImportFiles={vault.importFromOtherApps} isSyncing={vault.isSyncing} syncProgress={vault.syncProgress} />
       <NoteHistoryDrawer
@@ -289,6 +380,186 @@ export default function App() {
             <X size={13} />
           </button>
         </div>
+      )}
+
+      {/* Bulk-Delete Sync Circuit Breaker Confirmation Dialog */}
+      {vault.bulkDeletePrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm bulk deletion during sync"
+          className="fixed inset-0 bg-black/75 z-[75] flex items-center justify-center p-4"
+        >
+          <div className="bg-zinc-900 border border-red-500/40 rounded-xl w-full max-w-md p-5 shadow-2xl space-y-4 text-xs text-zinc-300">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-red-500/15 border border-red-500/30 text-red-400 shrink-0">
+                <AlertTriangle size={18} />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-bold text-sm text-white">
+                  Bulk-Delete Guardrail Triggered
+                </h3>
+                <p className="text-red-200 font-medium leading-relaxed">
+                  Sync is about to delete {vault.bulkDeletePrompt.deleteCount} note
+                  {vault.bulkDeletePrompt.deleteCount === 1 ? '' : 's'} from{' '}
+                  {vault.bulkDeletePrompt.target}. Approve or Cancel?
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 text-[11px] text-zinc-400 leading-relaxed">
+              {vault.bulkDeletePrompt.summary}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={vault.cancelBulkDeletePrompt}
+                className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void vault.approveBulkDeletePrompt()}
+                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-white font-semibold transition"
+              >
+                Approve &amp; Delete {vault.bulkDeletePrompt.deleteCount} Note
+                {vault.bulkDeletePrompt.deleteCount === 1 ? '' : 's'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Empty-Vault Sync Protection Dialog */}
+      {vault.emptyVaultPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Empty vault sync protection"
+          className="fixed inset-0 bg-black/75 z-[75] flex items-center justify-center p-4"
+        >
+          <div className="bg-zinc-900 border border-amber-500/40 rounded-xl w-full max-w-md p-5 shadow-2xl space-y-4 text-xs text-zinc-300">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
+                  <PauseCircle size={18} />
+                </div>
+                <div className="space-y-1">
+                  <h3 className="font-bold text-sm text-white">
+                    Empty-Vault Protection Active
+                  </h3>
+                  <p className="text-zinc-300 leading-relaxed">
+                    {vault.emptyVaultPrompt.reason}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={vault.dismissEmptyVaultPrompt}
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={vault.pauseSyncFromEmptyVaultPrompt}
+                className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center justify-center gap-1.5 transition"
+              >
+                <PauseCircle size={13} className="text-amber-400" />
+                Pause Sync until Import
+              </button>
+              <button
+                type="button"
+                onClick={() => void vault.restoreFromGoogleDriveForEmptyVault()}
+                className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold flex items-center justify-center gap-1.5 transition"
+              >
+                <CloudDownload size={13} />
+                Restore from Google Drive
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Quick PIN Unlock Prompt when switching from Sidebar dropdown */}
+      {pinUnlockProfile && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Unlock vault profile"
+          className="fixed inset-0 bg-black/75 z-[75] flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleConfirmQuickPinUnlock}
+            className="bg-zinc-900 border border-amber-500/40 rounded-xl w-full max-w-sm p-5 shadow-2xl space-y-3.5 text-xs text-zinc-300"
+          >
+            <div className="flex items-center justify-between">
+              <div className="font-bold text-sm text-white flex items-center gap-2">
+                <Lock size={15} className="text-amber-400" />
+                Unlock &ldquo;{pinUnlockProfile.name}&rdquo;
+              </div>
+              <button
+                type="button"
+                onClick={() => setPinUnlockProfile(null)}
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white"
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <p className="text-zinc-400">
+              Enter the PIN or passphrase to open this isolated vault.
+            </p>
+            <input
+              type="password"
+              autoFocus
+              placeholder="PIN / passphrase..."
+              value={pinUnlockInput}
+              onChange={e => setPinUnlockInput(e.target.value)}
+              className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500"
+            />
+            {pinUnlockError && (
+              <div className="text-red-400 text-[11px] font-medium">{pinUnlockError}</div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPinUnlockProfile(null)}
+                className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!pinUnlockInput.trim()}
+                className="px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold flex items-center gap-1.5"
+              >
+                <Unlock size={13} /> Unlock
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {isQuickNoteOverlayOpen && (
+        <QuickNoteMiniWindow
+          mode="overlay"
+          onClose={() => setIsQuickNoteOverlayOpen(false)}
+          activeProfileId={vault.activeProfileId}
+          notebooks={vault.notebooks}
+          notes={vault.notes}
+          activeNote={vault.activeNote}
+          selectedNotebook={vault.selectedNotebook}
+          onExternalNoteSaved={(savedNote, pid) => {
+            vault.applyExternalNoteUpdate(savedNote, pid);
+            vault.showToast(`Quick note saved: "${savedNote.title}"`);
+          }}
+        />
       )}
     </div>
   );

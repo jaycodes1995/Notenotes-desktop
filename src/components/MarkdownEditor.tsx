@@ -281,13 +281,20 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     };
   }, []);
 
-  // Flush immediately on window blur
+  // Flush immediately on window blur or explicit profile-switch flush event
   useEffect(() => {
     const onWindowBlur = () => {
       flushChangesRef.current();
     };
+    const onFlushEditor = () => {
+      flushChangesRef.current();
+    };
     window.addEventListener('blur', onWindowBlur);
-    return () => window.removeEventListener('blur', onWindowBlur);
+    window.addEventListener('notenotes:flush-editor', onFlushEditor);
+    return () => {
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('notenotes:flush-editor', onFlushEditor);
+    };
   }, []);
 
   // Sync external changes (e.g. undo, search replace-all, cloud sync) when idle

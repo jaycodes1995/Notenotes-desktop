@@ -2,6 +2,7 @@ import { Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
 import { CloudImportResult } from './googleDriveAdapter';
+import { resolveProfileRemoteBasePath } from '../../profileManager';
 
 interface DropboxEntry {
   '.tag': 'file' | 'folder' | 'deleted';
@@ -125,6 +126,16 @@ export async function scanDropboxFolderForImport(
   return { notes: importedNotes, folders: Array.from(discoveredFolders) };
 }
 
+function buildDropboxProfileRoot(config: SyncConfig): string {
+  const base = resolveProfileRemoteBasePath(config).replace(/^\/+|\/+$/g, '');
+  return `/${base}`;
+}
+
+function joinDropboxPath(root: string, relPath: string): string {
+  const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  return cleanRel ? `${root}/${cleanRel}` : root;
+}
+
 export const dropboxAdapter: SyncTargetAdapter = {
   name: 'Dropbox',
   async testConnection(config: SyncConfig): Promise<boolean> {
@@ -141,34 +152,63 @@ export const dropboxAdapter: SyncTargetAdapter = {
   },
   async listFiles(config: SyncConfig): Promise<RemoteFile[]> {
     if (!config.dropboxAccessToken) return [];
+    const profileRoot = buildDropboxProfileRoot(config);
+    const rootLowerPrefix = `${profileRoot.toLowerCase()}/`;
     try {
-      const res = await fetch('https://api.dropboxapi.com/2/files/list_folder', {
+      const entries: DropboxEntry[] = [];
+      let res = await fetch('https://api.dropboxapi.com/2/files/list_folder', {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${config.dropboxAccessToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ path: '' }),
+        body: JSON.stringify({ path: profileRoot, recursive: true }),
       });
       if (!res.ok) return [];
-      const data = await res.json();
-      return (data.entries || []).map((entry: DropboxEntry) => ({
-        path: entry.name,
-        content: '',
-        updatedAt: new Date(entry.server_modified || Date.now()).getTime(),
-        rev: entry.rev,
-      }));
+      let data = await res.json();
+      entries.push(...(data.entries || []));
+
+      while (data.has_more && data.cursor) {
+        res = await fetch('https://api.dropboxapi.com/2/files/list_folder/continue', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${config.dropboxAccessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ cursor: data.cursor }),
+        });
+        if (!res.ok) break;
+        data = await res.json();
+        entries.push(...(data.entries || []));
+      }
+
+      return entries
+        .filter((entry: DropboxEntry) => entry['.tag'] === 'file')
+        .map((entry: DropboxEntry) => {
+          const display = entry.path_display || '';
+          const relPath = display.toLowerCase().startsWith(rootLowerPrefix)
+            ? display.slice(rootLowerPrefix.length)
+            : entry.name;
+          return {
+            path: relPath,
+            content: '',
+            updatedAt: new Date(entry.server_modified || Date.now()).getTime(),
+            rev: entry.rev,
+          };
+        });
     } catch {
       return [];
     }
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
     if (!config.dropboxAccessToken) return;
+    const profileRoot = buildDropboxProfileRoot(config);
+    const targetPath = joinDropboxPath(profileRoot, file.path);
     await fetch('https://content.dropboxapi.com/2/files/upload', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.dropboxAccessToken}`,
-        'Dropbox-API-Arg': JSON.stringify({ path: `/${file.path}`, mode: 'overwrite' }),
+        'Dropbox-API-Arg': JSON.stringify({ path: targetPath, mode: 'overwrite', autorename: false }),
         'Content-Type': 'application/octet-stream',
       },
       body: file.content,
@@ -176,13 +216,16 @@ export const dropboxAdapter: SyncTargetAdapter = {
   },
   async deleteFile(config: SyncConfig, path: string): Promise<void> {
     if (!config.dropboxAccessToken) return;
+    const profileRoot = buildDropboxProfileRoot(config);
+    const targetPath = joinDropboxPath(profileRoot, path);
     await fetch('https://api.dropboxapi.com/2/files/delete_v2', {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${config.dropboxAccessToken}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ path: `/${path}` }),
+      body: JSON.stringify({ path: targetPath }),
     });
   },
 };
+

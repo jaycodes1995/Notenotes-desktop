@@ -28,6 +28,11 @@ import {
   Eye,
   EyeOff,
   Trash2,
+  PauseCircle,
+  ShieldAlert,
+  ArrowLeftRight,
+  ArrowUpRight,
+  ArrowDownLeft,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import {
@@ -37,9 +42,16 @@ import {
   EditorPreferences,
   Note,
   SyncConfig,
+  SyncMode,
   SyncProgress,
   SyncTargetType,
+  VaultProfile,
 } from '../types/note';
+import {
+  DEFAULT_ROOT_BACKUP_FOLDER,
+  resolveBackupRootFolderName,
+  resolveProfileRemoteBasePath,
+} from '../services/profileManager';
 import { exportVaultZip, importVaultZip } from '../services/sync/zipBackup';
 import {
   DriveBrowseFile,
@@ -78,6 +90,7 @@ import { ToggleSwitch } from './ToggleSwitch';
 interface SyncSettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
+  activeProfile?: VaultProfile;
   syncConfig: SyncConfig;
   onUpdateSyncConfig: (config: SyncConfig) => void;
   onTriggerSync: () => void;
@@ -112,11 +125,14 @@ interface SyncSettingsModalProps {
   onUpdateEditorPrefs: (next: EditorPreferences) => void;
   onCleanDuplicatesNow: () => Promise<{ removedCount: number; trashedCount: number; deletedCount: number }>;
   onCreateDatedSnapshot?: (tokenOverride?: string) => Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }>;
+  syncPaused?: boolean;
+  onToggleSyncPaused?: () => void;
 }
 
 export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   isOpen,
   onClose,
+  activeProfile,
   syncConfig,
   onUpdateSyncConfig,
   onTriggerSync,
@@ -135,6 +151,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onUpdateEditorPrefs,
   onCleanDuplicatesNow,
   onCreateDatedSnapshot,
+  syncPaused = false,
+  onToggleSyncPaused,
 }) => {
   const [config, setConfig] = useState<SyncConfig>(syncConfig);
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
@@ -173,23 +191,31 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setConfig(syncConfig);
   }, [syncConfig]);
 
+  const activeProfileId = activeProfile?.id;
+  const activeProfileSlug = activeProfile?.slug || config.profileSlug || 'main';
+  const profileRemotePath = resolveProfileRemoteBasePath(config, activeProfileSlug);
+
   useEffect(() => {
     if (isOpen) {
-      const hasDirectGdrive = Boolean(syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive'));
+      const hasDirectGdrive = Boolean(
+        syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)
+      );
       setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
       setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
     }
-  }, [isOpen, syncConfig.gdriveAccessToken]);
+  }, [isOpen, syncConfig.gdriveAccessToken, activeProfileId]);
 
   useEffect(() => {
     const unsub = subscribeToAuthState((user) => {
       setCurrentUser(user);
-      const hasDirectGdrive = Boolean(syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive'));
+      const hasDirectGdrive = Boolean(
+        syncConfig.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)
+      );
       setHasDriveToken(hasDirectGdrive || Boolean(getGoogleDriveAccessToken()));
       setHasFullDriveToken(hasDirectGdrive || getGoogleDriveTokenScope() === 'full');
     });
     return () => unsub();
-  }, [syncConfig.gdriveAccessToken]);
+  }, [syncConfig.gdriveAccessToken, activeProfileId]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'import') return;
@@ -211,7 +237,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     const token =
       manualTokenInput.trim() ||
       config.gdriveAccessToken?.trim() ||
-      getPersistedOAuthToken('gdrive') ||
+      getPersistedOAuthToken('gdrive', activeProfileId) ||
       getGoogleDriveAccessToken('full');
     if (!token) {
       return;
@@ -276,15 +302,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const testSingleTarget = async (target: SyncTargetType, cfgToTest: SyncConfig): Promise<boolean> => {
     const withTokens: SyncConfig = {
       ...cfgToTest,
+      rootBackupFolder: resolveBackupRootFolderName(cfgToTest),
+      profileSlug: activeProfileSlug,
       gdriveAccessToken:
         cfgToTest.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive') ||
+        getPersistedOAuthToken('gdrive', activeProfileId) ||
         getGoogleDriveAccessToken() ||
         undefined,
       oneDriveAccessToken:
-        cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined,
+        cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined,
       dropboxAccessToken:
-        cfgToTest.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined,
+        cfgToTest.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || undefined,
     };
 
     if (target === 'local') return localFolderAdapter.testConnection(withTokens);
@@ -373,25 +401,25 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     if (provider === 'gdrive') {
       updated = { ...config, gdriveAccessToken: clean };
       if (clean) {
-        savePersistedOAuthToken('gdrive', clean, { clientId: config.gdriveClientId });
+        savePersistedOAuthToken('gdrive', clean, { clientId: config.gdriveClientId, profileId: activeProfileId });
         setHasDriveToken(true);
         setHasFullDriveToken(true);
       } else {
-        clearPersistedOAuthToken('gdrive');
+        clearPersistedOAuthToken('gdrive', activeProfileId);
       }
     } else if (provider === 'onedrive') {
       updated = { ...config, oneDriveAccessToken: clean };
       if (clean) {
-        savePersistedOAuthToken('onedrive', clean, { clientId: config.oneDriveClientId });
+        savePersistedOAuthToken('onedrive', clean, { clientId: config.oneDriveClientId, profileId: activeProfileId });
       } else {
-        clearPersistedOAuthToken('onedrive');
+        clearPersistedOAuthToken('onedrive', activeProfileId);
       }
     } else {
       updated = { ...config, dropboxAccessToken: clean };
       if (clean) {
-        savePersistedOAuthToken('dropbox', clean, { clientId: config.dropboxClientId });
+        savePersistedOAuthToken('dropbox', clean, { clientId: config.dropboxClientId, profileId: activeProfileId });
       } else {
-        clearPersistedOAuthToken('dropbox');
+        clearPersistedOAuthToken('dropbox', activeProfileId);
       }
     }
     setConfig(updated);
@@ -399,7 +427,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   };
 
   const handleClearPersistedToken = (provider: OAuthSyncProvider) => {
-    clearPersistedOAuthToken(provider);
+    clearPersistedOAuthToken(provider, activeProfileId);
     const updated: SyncConfig =
       provider === 'gdrive'
         ? { ...config, gdriveAccessToken: '' }
@@ -422,8 +450,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       const folderPath = provider === 'onedrive' ? oneDriveImportPath : dropboxImportPath;
       const token =
         provider === 'onedrive'
-          ? config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined
-          : config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined;
+          ? config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined
+          : config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || undefined;
       onUpdateSyncConfig(config);
       const res = await onImportCloudDirectory(provider, folderPath, folderPath || provider, token);
       setImportDetails(res);
@@ -439,7 +467,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     const manual = manualTokenInput.trim();
     if (manual) return manual;
 
-    const persistedDirect = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive');
+    const persistedDirect = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId);
     if (persistedDirect && !forceConsent) {
       setHasDriveToken(true);
       setHasFullDriveToken(true);
@@ -488,8 +516,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const handleSignOut = async () => {
     await signOutFirebase();
     setCurrentUser(null);
-    setHasDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive')));
-    setHasFullDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive')));
+    setHasDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)));
+    setHasFullDriveToken(Boolean(config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId)));
     setManualTokenInput('');
     setDriveFolders([]);
     setDriveFiles([]);
@@ -659,10 +687,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       const res = await onBackupToGoogleDrive(manualTokenInput.trim() || undefined);
       setImportSummary(
         res.backedUpCount > 0
-          ? `Backed up ${res.backedUpCount} note${res.backedUpCount === 1 ? '' : 's'} to NoteNotes_Backup${
+          ? `Backed up ${res.backedUpCount} note${res.backedUpCount === 1 ? '' : 's'} to ${profileRemotePath}${
               res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''
             }.`
-          : 'Drive Backup: Up to date — all notes are already backed up in NoteNotes_Backup.'
+          : `Drive Backup: Up to date — all notes are already backed up in ${profileRemotePath}.`
       );
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : 'Google Drive backup failed.');
@@ -677,7 +705,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       if (!onCreateDatedSnapshot) return;
       const res = await onCreateDatedSnapshot(manualTokenInput.trim() || undefined);
       setImportSummary(
-        `Created dated snapshot folder "${res.snapshotFolderName}" inside NoteNotes_Backup containing ${res.backedUpCount} note(s)${
+        `Created dated snapshot folder "${res.snapshotFolderName}" inside ${profileRemotePath} containing ${res.backedUpCount} note(s)${
           res.failedCount > 0 ? ` (${res.failedCount} failed)` : ''
         }.`
       );
@@ -875,7 +903,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'gdrive') {
-                const gdriveToken = config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive') || '';
+                const gdriveToken =
+                  config.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', activeProfileId) || '';
                 const isRevealed = Boolean(revealTokenFor.gdrive);
                 return (
                   <div className="space-y-4">
@@ -1020,10 +1049,10 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <div className="font-semibold text-white flex items-center gap-1.5">
-                            <Upload size={15} className="text-cyan-400" /> Safe Upload-Only Backup (<span className="font-mono text-cyan-300">NoteNotes_Backup</span>)
+                            <Upload size={15} className="text-cyan-400" /> Safe Upload-Only Backup (<span className="font-mono text-cyan-300">{profileRemotePath}</span>)
                           </div>
                           <p className="text-[11px] text-zinc-400 mt-0.5">
-                            Updates existing backed-up `.md` files in-place inside <strong className="text-zinc-200">NoteNotes_Backup</strong> (with matching notebook subfolders).
+                            Updates existing backed-up `.md` files in-place inside <strong className="text-zinc-200">{profileRemotePath}</strong> (with matching notebook subfolders).
                           </p>
                         </div>
                         <span
@@ -1094,7 +1123,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'onedrive') {
-                const oneDriveToken = config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || '';
+                const oneDriveToken =
+                  config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || '';
                 const isRevealed = Boolean(revealTokenFor.onedrive);
                 return (
                   <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
@@ -1208,7 +1238,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'dropbox') {
-                const dropboxToken = config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || '';
+                const dropboxToken =
+                  config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || '';
                 const isRevealed = Boolean(revealTokenFor.dropbox);
                 return (
                   <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
@@ -1436,8 +1467,173 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               secondaryTarget !== 'none' &&
               secondaryTarget !== config.target;
 
+            const activeSyncMode: SyncMode = config.syncMode || 'merge';
+
             return (
               <div className="space-y-4">
+                {/* Global Pause Background Sync Switch */}
+                {onToggleSyncPaused && (
+                  <div
+                    className={`p-4 rounded-xl border transition space-y-2 ${
+                      syncPaused
+                        ? 'bg-amber-500/10 border-amber-500/40'
+                        : 'bg-zinc-950/60 border-zinc-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-white flex items-center gap-1.5">
+                          <PauseCircle
+                            size={15}
+                            className={syncPaused ? 'text-amber-400' : 'text-cyan-400'}
+                          />
+                          Pause Background Sync
+                          {syncPaused && (
+                            <span className="ml-1 px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-semibold">
+                              PAUSED
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">
+                          Immediately halts all automatic background uploads and deletions while keeping your cloud session signed in.
+                        </p>
+                      </div>
+                      <ToggleSwitch
+                        checked={syncPaused}
+                        onChange={() => onToggleSyncPaused()}
+                        ariaLabel="Pause Background Sync"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Explicit Sync Mode Selector */}
+                <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <ShieldAlert size={15} className="text-cyan-400" />
+                      Sync Direction &amp; Safety Mode (for Sync Now)
+                    </div>
+                    <span className="text-[10px] text-zinc-400">
+                      Bulk-Delete Guardrail active (&gt;5 deletes require approval)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = { ...config, syncMode: 'merge' as SyncMode };
+                        setConfig(updated);
+                        onUpdateSyncConfig(updated);
+                      }}
+                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
+                        activeSyncMode === 'merge'
+                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
+                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="font-semibold text-[11px] flex items-center gap-1.5">
+                        <ArrowLeftRight size={13} className="text-cyan-400 shrink-0" />
+                        Two-Way Merge
+                      </div>
+                      <p className="text-[10px] text-zinc-400 leading-snug">
+                        Default. Additive merge using rev &amp; timestamps with safe Conflict copies.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = { ...config, syncMode: 'push' as SyncMode };
+                        setConfig(updated);
+                        onUpdateSyncConfig(updated);
+                      }}
+                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
+                        activeSyncMode === 'push'
+                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
+                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="font-semibold text-[11px] flex items-center gap-1.5">
+                        <ArrowUpRight size={13} className="text-emerald-400 shrink-0" />
+                        Push Local → Drive
+                      </div>
+                      <p className="text-[10px] text-zinc-400 leading-snug">
+                        Overwrite cloud with local vault. Confirms before trashing stale Drive files.
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = { ...config, syncMode: 'pull' as SyncMode };
+                        setConfig(updated);
+                        onUpdateSyncConfig(updated);
+                      }}
+                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
+                        activeSyncMode === 'pull'
+                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
+                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
+                      }`}
+                    >
+                      <div className="font-semibold text-[11px] flex items-center gap-1.5">
+                        <ArrowDownLeft size={13} className="text-amber-400 shrink-0" />
+                        Pull Drive → Local
+                      </div>
+                      <p className="text-[10px] text-zinc-400 leading-snug">
+                        Overwrite local IndexedDB to match NoteNotes_Backup exactly.
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Customizable Root Backup Folder + Isolated Profile Subfolder */}
+                <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-white flex items-center gap-1.5">
+                      <Folder size={15} className="text-cyan-400" />
+                      Remote Backup Folder &amp; Profile Isolation
+                    </div>
+                    {activeProfile && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-zinc-900 border border-zinc-700 text-zinc-300">
+                        Vault: <strong className="text-white">{activeProfile.name}</strong>
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Root Backup Folder Name
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={DEFAULT_ROOT_BACKUP_FOLDER}
+                        value={config.rootBackupFolder ?? DEFAULT_ROOT_BACKUP_FOLDER}
+                        onChange={e =>
+                          setConfig({
+                            ...config,
+                            rootBackupFolder: e.target.value,
+                            driveBackupFolderId: undefined,
+                            driveBackupProfileKey: undefined,
+                          })
+                        }
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                    <div className="bg-zinc-900/90 border border-zinc-800 rounded-lg px-3 py-2 space-y-0.5">
+                      <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+                        Active Cloud Subfolder
+                      </div>
+                      <div className="font-mono text-[11px] text-cyan-300 truncate" title={profileRemotePath}>
+                        {profileRemotePath}/
+                      </div>
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-zinc-400">
+                    All queries, <code className="text-zinc-300">manifest.json</code>, notes, and attachments for this profile stay strictly isolated inside <code className="text-cyan-300">{profileRemotePath}/</code>.
+                  </p>
+                </div>
+
                 <div className="space-y-2">
                   <label className="font-semibold text-white flex items-center gap-1.5">
                     <Cloud size={14} className="text-cyan-400" /> Primary Sync Provider
@@ -2125,7 +2321,15 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition"
           >
             <RefreshCw size={14} className={isSyncing ? 'animate-spin text-cyan-400' : ''} />
-            {isSyncing ? `Syncing (${syncProgress.percentage}%)` : 'Sync Now'}
+            {isSyncing
+              ? `Syncing (${syncProgress.percentage}%)`
+              : `Sync Now (${
+                  (config.syncMode || 'merge') === 'push'
+                    ? 'Push'
+                    : (config.syncMode || 'merge') === 'pull'
+                    ? 'Pull'
+                    : 'Merge'
+                })`}
           </button>
           <div className="flex items-center gap-2">
             <button onClick={onClose} className="px-4 py-2 hover:bg-zinc-800 rounded-lg text-zinc-400">Cancel</button>

@@ -134,10 +134,28 @@ export interface CustomHotstring {
   description?: string;
 }
 
+export type ProfileColorId = 'cyan' | 'emerald' | 'amber' | 'violet' | 'rose' | 'blue';
+
+export interface VaultProfile {
+  id: string;
+  slug: string;
+  name: string;
+  color: ProfileColorId;
+  createdAt: number;
+  updatedAt: number;
+  noteCount?: number;
+  pinHash?: string;
+}
+
 export type SyncTargetType = 'local' | 'gdrive' | 'onedrive' | 'dropbox' | 'webdav' | 's3' | 'firebase' | 'none';
+export type SyncMode = 'merge' | 'push' | 'pull';
 
 export interface SyncConfig {
   target: SyncTargetType;
+  syncMode?: SyncMode;
+  rootBackupFolder?: string;
+  profileSlug?: string;
+  driveBackupProfileKey?: string;
   autoSync: boolean;
   autoBackupDriveEdits?: boolean;
   syncIntervalMinutes: number;
@@ -193,10 +211,24 @@ export interface TaskItem {
 }
 
 export interface DriveBackupStatus {
-  state: 'idle' | 'backing-up' | 'up-to-date' | 'pending' | 'error';
+  state: 'idle' | 'paused' | 'backing-up' | 'up-to-date' | 'pending' | 'error';
   pendingCount: number;
   label: string;
   lastRunAt?: number;
+}
+
+export interface BulkDeletePromptState {
+  id: string;
+  target: 'Google Drive' | 'Local Vault';
+  deleteCount: number;
+  mode: SyncMode;
+  summary: string;
+}
+
+export interface EmptyVaultSyncPromptState {
+  id: string;
+  mode: SyncMode;
+  reason: string;
 }
 
 export interface BacklinkInfo {

@@ -1,4 +1,5 @@
-import { openDB, IDBPDatabase } from 'idb';
+import { openDB, deleteDB, IDBPDatabase } from 'idb';
+import { DEFAULT_PROFILE_ID, getActiveProfileId } from '../profileManager';
 
 export const IMAGE_URI_PREFIX = 'notenotes-img://';
 export const SUPPORTED_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
@@ -24,23 +25,67 @@ interface NoteNotesImageDB {
   };
 }
 
-const DB_NAME = 'notenotes_images_db';
+const DEFAULT_IMAGE_DB_NAME = 'notenotes_images_db';
 const DB_VERSION = 1;
 
+let activeImageProfileId: string | null = null;
 let dbPromise: Promise<IDBPDatabase<NoteNotesImageDB>> | null = null;
 const objectUrlCache = new Map<string, string>();
 const inFlightResolutions = new Map<string, Promise<string>>();
 
+export function getImageDbNameForProfile(profileId: string): string {
+  return !profileId || profileId === DEFAULT_PROFILE_ID
+    ? DEFAULT_IMAGE_DB_NAME
+    : `notenotes_images_db_${profileId}`;
+}
+
+function revokeAllCachedObjectUrls(): void {
+  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    for (const url of objectUrlCache.values()) {
+      if (url.startsWith('blob:')) {
+        URL.revokeObjectURL(url);
+      }
+    }
+  }
+  objectUrlCache.clear();
+  inFlightResolutions.clear();
+}
+
+async function openImageDbByName(dbName: string): Promise<IDBPDatabase<NoteNotesImageDB>> {
+  return openDB<NoteNotesImageDB>(dbName, DB_VERSION, {
+    upgrade(db) {
+      if (!db.objectStoreNames.contains('images')) {
+        const store = db.createObjectStore('images', { keyPath: 'id' });
+        store.createIndex('by-driveFileId', 'driveFileId', { unique: false });
+      }
+    },
+  });
+}
+
+export async function setActiveImageStoreProfile(profileId: string): Promise<void> {
+  const nextId = profileId || DEFAULT_PROFILE_ID;
+  if (activeImageProfileId === nextId && dbPromise) return;
+  revokeAllCachedObjectUrls();
+  if (dbPromise) {
+    try {
+      const prevDb = await dbPromise;
+      prevDb.close();
+    } catch {
+      // Ignore close errors
+    }
+    dbPromise = null;
+  }
+  activeImageProfileId = nextId;
+}
+
 function getImageDb(): Promise<IDBPDatabase<NoteNotesImageDB>> {
+  const targetProfileId = activeImageProfileId || getActiveProfileId();
+  if (activeImageProfileId !== targetProfileId) {
+    activeImageProfileId = targetProfileId;
+    dbPromise = null;
+  }
   if (!dbPromise) {
-    dbPromise = openDB<NoteNotesImageDB>(DB_NAME, DB_VERSION, {
-      upgrade(db) {
-        if (!db.objectStoreNames.contains('images')) {
-          const store = db.createObjectStore('images', { keyPath: 'id' });
-          store.createIndex('by-driveFileId', 'driveFileId', { unique: false });
-        }
-      },
-    });
+    dbPromise = openImageDbByName(getImageDbNameForProfile(targetProfileId));
   }
   return dbPromise;
 }
@@ -200,3 +245,56 @@ export async function resolveImageUrl(src: string): Promise<string> {
   inFlightResolutions.set(imageId, promise);
   return promise;
 }
+
+export async function clearAllStoredImages(): Promise<void> {
+  revokeAllCachedObjectUrls();
+  const db = await getImageDb();
+  await db.clear('images');
+}
+
+export async function cloneImageStore(
+  sourceProfileId: string,
+  targetProfileId: string
+): Promise<number> {
+  if (sourceProfileId === targetProfileId) return 0;
+  const srcDb = await openImageDbByName(getImageDbNameForProfile(sourceProfileId));
+  const dstDb = await openImageDbByName(getImageDbNameForProfile(targetProfileId));
+  try {
+    const records = await srcDb.getAll('images');
+    const tx = dstDb.transaction('images', 'readwrite');
+    await tx.store.clear();
+    for (const rec of records) {
+      // Strip source driveFileId so cloned image records remain cleanly isolated
+      await tx.store.put({
+        ...rec,
+        driveFileId: undefined,
+      });
+    }
+    await tx.done;
+    return records.length;
+  } finally {
+    srcDb.close();
+    dstDb.close();
+  }
+}
+
+export async function deleteProfileImageDb(profileId: string): Promise<void> {
+  if (activeImageProfileId === profileId) {
+    revokeAllCachedObjectUrls();
+    if (dbPromise) {
+      try {
+        const current = await dbPromise;
+        current.close();
+      } catch {
+        // Ignore close errors
+      }
+      dbPromise = null;
+    }
+  }
+  try {
+    await deleteDB(getImageDbNameForProfile(profileId));
+  } catch {
+    // Ignore delete errors if DB was never created
+  }
+}
+

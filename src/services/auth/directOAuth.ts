@@ -1,3 +1,10 @@
+import {
+  DEFAULT_PROFILE_ID,
+  getActiveProfileId,
+  readProfileLocalStorage,
+  writeProfileLocalStorage,
+} from '../profileManager';
+
 export type OAuthSyncProvider = 'gdrive' | 'onedrive' | 'dropbox';
 
 export interface PersistedOAuthRecord {
@@ -31,15 +38,20 @@ export interface OAuthCallbackPayload {
 export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 
-const STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
+const LEGACY_STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
 const OAUTH_STATE_PREFIX = 'notenotes_oauth_';
 
 type OAuthTokenStore = Partial<Record<OAuthSyncProvider, PersistedOAuthRecord>>;
 
-function readStore(): OAuthTokenStore {
+function readStore(profileId?: string): OAuthTokenStore {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const id = profileId || getActiveProfileId();
+    const raw = readProfileLocalStorage(
+      id,
+      'direct_oauth_tokens_v1',
+      id === DEFAULT_PROFILE_ID ? LEGACY_STORAGE_KEY : undefined
+    );
     if (!raw) return {};
     const parsed = JSON.parse(raw) as OAuthTokenStore;
     return parsed && typeof parsed === 'object' ? parsed : {};
@@ -48,22 +60,30 @@ function readStore(): OAuthTokenStore {
   }
 }
 
-function writeStore(store: OAuthTokenStore): void {
+function writeStore(store: OAuthTokenStore, profileId?: string): void {
   if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
-  } catch {
-    // Ignore storage quota errors
-  }
+  const id = profileId || getActiveProfileId();
+  writeProfileLocalStorage(
+    id,
+    'direct_oauth_tokens_v1',
+    JSON.stringify(store),
+    id === DEFAULT_PROFILE_ID ? LEGACY_STORAGE_KEY : undefined
+  );
 }
 
-export function getPersistedOAuthRecord(provider: OAuthSyncProvider): PersistedOAuthRecord | null {
-  const store = readStore();
+export function getPersistedOAuthRecord(
+  provider: OAuthSyncProvider,
+  profileId?: string
+): PersistedOAuthRecord | null {
+  const store = readStore(profileId);
   return store[provider] || null;
 }
 
-export function getPersistedOAuthToken(provider: OAuthSyncProvider): string | null {
-  const rec = getPersistedOAuthRecord(provider);
+export function getPersistedOAuthToken(
+  provider: OAuthSyncProvider,
+  profileId?: string
+): string | null {
+  const rec = getPersistedOAuthRecord(provider, profileId);
   return rec?.accessToken?.trim() || null;
 }
 
@@ -75,9 +95,10 @@ export function savePersistedOAuthToken(
     clientId?: string;
     scopeMode?: 'backup' | 'full';
     expiresIn?: number;
+    profileId?: string;
   }
 ): PersistedOAuthRecord {
-  const store = readStore();
+  const store = readStore(options?.profileId);
   const prev = store[provider];
   const cleanToken = extractOAuthTokenFromInput(accessToken);
   const record: PersistedOAuthRecord = {
@@ -93,14 +114,17 @@ export function savePersistedOAuthToken(
     updatedAt: Date.now(),
   };
   store[provider] = record;
-  writeStore(store);
+  writeStore(store, options?.profileId);
   return record;
 }
 
-export function clearPersistedOAuthToken(provider: OAuthSyncProvider): void {
-  const store = readStore();
+export function clearPersistedOAuthToken(
+  provider: OAuthSyncProvider,
+  profileId?: string
+): void {
+  const store = readStore(profileId);
   delete store[provider];
-  writeStore(store);
+  writeStore(store, profileId);
 }
 
 /**

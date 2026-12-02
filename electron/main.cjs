@@ -1,13 +1,54 @@
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, globalShortcut, nativeImage } = require('electron');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const fsSync = require('node:fs');
 
 const GOOGLE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 
+const DEFAULT_TRAY_SETTINGS = {
+  minimizeToTray: true,
+  quickNoteGlobalShortcut: true,
+};
+
 let mainWindow = null;
+let quickNoteWindow = null;
+let tray = null;
+let isQuitting = false;
+let traySettings = { ...DEFAULT_TRAY_SETTINGS };
+
+function getTraySettingsFilePath() {
+  return path.join(app.getPath('userData'), 'notenotes-tray-settings.json');
+}
+
+function loadTraySettingsFromDisk() {
+  try {
+    const filePath = getTraySettingsFilePath();
+    if (!fsSync.existsSync(filePath)) return;
+    const raw = fsSync.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      traySettings = {
+        minimizeToTray: parsed.minimizeToTray !== false,
+        quickNoteGlobalShortcut: parsed.quickNoteGlobalShortcut !== false,
+      };
+    }
+  } catch {
+    traySettings = { ...DEFAULT_TRAY_SETTINGS };
+  }
+}
+
+function saveTraySettingsToDisk() {
+  try {
+    const filePath = getTraySettingsFilePath();
+    fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
+    fsSync.writeFileSync(filePath, JSON.stringify(traySettings, null, 2), 'utf8');
+  } catch {
+    // Ignore settings write failure
+  }
+}
 
 function isSafeExternalUrl(rawUrl) {
   try {
@@ -16,6 +57,77 @@ function isSafeExternalUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function attachSpellcheckContextMenu(win) {
+  win.webContents.on('context-menu', (_event, params) => {
+    const { MenuItem } = require('electron');
+    const { editFlags, dictionarySuggestions, misspelledWord } = params;
+    const menu = new Menu();
+
+    if (misspelledWord && dictionarySuggestions && dictionarySuggestions.length > 0) {
+      for (const suggestion of dictionarySuggestions) {
+        menu.append(new MenuItem({
+          label: suggestion,
+          click: () => win.webContents.replaceMisspelling(suggestion)
+        }));
+      }
+      menu.append(new MenuItem({ type: 'separator' }));
+      menu.append(new MenuItem({
+        label: `Add "${misspelledWord}" to Dictionary`,
+        click: () => win.webContents.session.addWordToSpellCheckerDictionary(misspelledWord)
+      }));
+      menu.append(new MenuItem({ type: 'separator' }));
+    }
+
+    if (editFlags.canCut) menu.append(new MenuItem({ role: 'cut' }));
+    if (editFlags.canCopy) menu.append(new MenuItem({ role: 'copy' }));
+    if (editFlags.canPaste) menu.append(new MenuItem({ role: 'paste' }));
+    if (editFlags.canSelectAll) menu.append(new MenuItem({ role: 'selectAll' }));
+
+    if (menu.items.length > 0) {
+      menu.popup();
+    }
+  });
+}
+
+function showAndFocusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow();
+    return;
+  }
+  if (!mainWindow.isVisible()) {
+    mainWindow.show();
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.focus();
+}
+
+function toggleMainWindowVisibility() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createMainWindow();
+    return;
+  }
+  if (mainWindow.isVisible() && !mainWindow.isMinimized() && mainWindow.isFocused() && traySettings.minimizeToTray) {
+    mainWindow.hide();
+    return;
+  }
+  showAndFocusMainWindow();
+}
+
+function loadAppIconImage() {
+  const iconPath = path.join(__dirname, '../build/icon.ico');
+  try {
+    const img = nativeImage.createFromPath(iconPath);
+    if (img && !img.isEmpty()) {
+      return img;
+    }
+  } catch {
+    // Fallback below
+  }
+  return nativeImage.createEmpty();
 }
 
 function createMainWindow() {
@@ -36,35 +148,7 @@ function createMainWindow() {
     },
   });
 
-  mainWindow.webContents.on('context-menu', (_event, params) => {
-    const { editFlags, dictionarySuggestions, misspelledWord } = params;
-    const { Menu, MenuItem } = require('electron');
-    const menu = new Menu();
-
-    if (misspelledWord && dictionarySuggestions && dictionarySuggestions.length > 0) {
-      for (const suggestion of dictionarySuggestions) {
-        menu.append(new MenuItem({
-          label: suggestion,
-          click: () => mainWindow.webContents.replaceMisspelling(suggestion)
-        }));
-      }
-      menu.append(new MenuItem({ type: 'separator' }));
-      menu.append(new MenuItem({
-        label: `Add "${misspelledWord}" to Dictionary`,
-        click: () => mainWindow.webContents.session.addWordToSpellCheckerDictionary(misspelledWord)
-      }));
-      menu.append(new MenuItem({ type: 'separator' }));
-    }
-
-    if (editFlags.canCut) menu.append(new MenuItem({ role: 'cut' }));
-    if (editFlags.canCopy) menu.append(new MenuItem({ role: 'copy' }));
-    if (editFlags.canPaste) menu.append(new MenuItem({ role: 'paste' }));
-    if (editFlags.canSelectAll) menu.append(new MenuItem({ role: 'selectAll' }));
-
-    if (menu.items.length > 0) {
-      menu.popup();
-    }
-  });
+  attachSpellcheckContextMenu(mainWindow);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) {
@@ -82,9 +166,147 @@ function createMainWindow() {
     mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }
 
+  mainWindow.on('close', (event) => {
+    if (!isQuitting && traySettings.minimizeToTray && tray) {
+      event.preventDefault();
+      mainWindow.hide();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+}
+
+function openOrFocusQuickNoteWindow() {
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    if (!quickNoteWindow.isVisible()) quickNoteWindow.show();
+    if (quickNoteWindow.isMinimized()) quickNoteWindow.restore();
+    quickNoteWindow.focus();
+    try {
+      quickNoteWindow.webContents.send('quick-note:focus');
+    } catch {
+      // Ignore if not ready
+    }
+    return;
+  }
+
+  quickNoteWindow = new BrowserWindow({
+    width: 420,
+    height: 340,
+    minWidth: 340,
+    minHeight: 280,
+    alwaysOnTop: true,
+    resizable: true,
+    autoHideMenuBar: true,
+    title: 'NoteNotes — Quick Note',
+    icon: path.join(__dirname, '../build/icon.ico'),
+    backgroundColor: '#09090b',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      spellcheck: true,
+    },
+  });
+
+  attachSpellcheckContextMenu(quickNoteWindow);
+
+  quickNoteWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  const devUrl = process.env.ELECTRON_START_URL || (!app.isPackaged ? 'http://localhost:3000' : '');
+  if (!app.isPackaged && devUrl) {
+    let quickDevUrl = devUrl;
+    try {
+      const parsed = new URL(devUrl);
+      parsed.searchParams.set('mode', 'quick-note');
+      quickDevUrl = parsed.toString();
+    } catch {
+      quickDevUrl = `${devUrl}${devUrl.includes('?') ? '&' : '?'}mode=quick-note`;
+    }
+    quickNoteWindow.loadURL(quickDevUrl).catch(() => {
+      quickNoteWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+        query: { mode: 'quick-note' },
+      });
+    });
+  } else {
+    quickNoteWindow.loadFile(path.join(__dirname, '../dist/index.html'), {
+      query: { mode: 'quick-note' },
+    });
+  }
+
+  quickNoteWindow.on('closed', () => {
+    quickNoteWindow = null;
+  });
+}
+
+function createSystemTray() {
+  if (tray) return;
+  try {
+    const icon = loadAppIconImage();
+    tray = new Tray(icon);
+    tray.setToolTip('NoteNotes — Click to open');
+
+    const contextMenu = Menu.buildFromTemplate([
+      {
+        label: 'Open NoteNotes',
+        click: () => showAndFocusMainWindow(),
+      },
+      {
+        label: 'Quick Note Mini Window (Ctrl+Alt+N)',
+        click: () => openOrFocusQuickNoteWindow(),
+      },
+      {
+        label: 'Sync Now',
+        click: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('tray:sync-now');
+          } else {
+            showAndFocusMainWindow();
+          }
+        },
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit NoteNotes',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+
+    tray.setContextMenu(contextMenu);
+    tray.on('click', () => {
+      toggleMainWindowVisibility();
+    });
+  } catch {
+    tray = null;
+  }
+}
+
+function syncQuickNoteGlobalShortcut() {
+  try {
+    globalShortcut.unregister('CommandOrControl+Alt+N');
+  } catch {
+    // Ignore unregister errors
+  }
+
+  if (traySettings.quickNoteGlobalShortcut) {
+    try {
+      globalShortcut.register('CommandOrControl+Alt+N', () => {
+        openOrFocusQuickNoteWindow();
+      });
+    } catch {
+      // Ignore shortcut registration failure if taken by OS/other app
+    }
+  }
 }
 
 function buildOAuthCallbackHtml(port) {
@@ -707,18 +929,75 @@ ipcMain.handle('dialog:import-local-folder', async () => {
 
 ipcMain.handle('app:get-version', () => app.getVersion());
 
+ipcMain.handle('tray:get-settings', () => ({ ...traySettings }));
+
+ipcMain.handle('tray:set-settings', (_event, nextSettings) => {
+  if (nextSettings && typeof nextSettings === 'object') {
+    traySettings = {
+      minimizeToTray: nextSettings.minimizeToTray !== false,
+      quickNoteGlobalShortcut: nextSettings.quickNoteGlobalShortcut !== false,
+    };
+    saveTraySettingsToDisk();
+    syncQuickNoteGlobalShortcut();
+  }
+  return { ...traySettings };
+});
+
+ipcMain.handle('quick-note:open', () => {
+  openOrFocusQuickNoteWindow();
+});
+
+ipcMain.handle('quick-note:close', () => {
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    quickNoteWindow.close();
+  }
+});
+
+ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    quickNoteWindow.setAlwaysOnTop(Boolean(pinned));
+  }
+});
+
+ipcMain.handle('quick-note:notify-saved', (_event, payload) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('vault:note-external-update', payload);
+  }
+});
+
+ipcMain.handle('window:open-main', () => {
+  showAndFocusMainWindow();
+});
+
 app.whenReady().then(() => {
+  loadTraySettingsFromDisk();
   createMainWindow();
+  createSystemTray();
+  syncQuickNoteGlobalShortcut();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createMainWindow();
+    } else {
+      showAndFocusMainWindow();
     }
   });
 });
 
+app.on('before-quit', () => {
+  isQuitting = true;
+});
+
+app.on('will-quit', () => {
+  try {
+    globalShortcut.unregisterAll();
+  } catch {
+    // Ignore globalShortcut cleanup errors
+  }
+});
+
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && (!traySettings.minimizeToTray || isQuitting || !mainWindow)) {
     app.quit();
   }
 });

@@ -1,11 +1,15 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { openDB, IDBPDatabase } from 'idb';
+import { IDBPDatabase } from 'idb';
 import {
   Note,
   NoteVersion,
+  ProfileColorId,
   SyncConfig,
+  SyncMode,
   SyncProgress,
   DriveBackupStatus,
+  BulkDeletePromptState,
+  EmptyVaultSyncPromptState,
   TaskItem,
   BacklinkInfo,
   EditorPreferences,
@@ -14,6 +18,7 @@ import {
   CustomHotstring,
   ImportSkippedItem,
   CloudDirectoryImportSummary,
+  VaultProfile,
 } from '../types/note';
 import {
   DEFAULT_EDITOR_PREFS,
@@ -33,12 +38,16 @@ import {
   googleDriveAdapter,
   scanDriveDirectoryForImport,
   importSpecificDriveFiles,
-  ensureNoteNotesDriveFolder,
+  ensureProfileDriveBackupFolder,
   backupNotesToGoogleDrive,
   backupDatedSnapshotToGoogleDrive,
+  listDriveBackupFolderFiles,
+  downloadRemoteDriveBackupNotes,
+  trashDriveFilesBatch,
   DEFAULT_DRIVE_BACKUP_FOLDER,
   DriveBackupUpdate,
   DriveBrowseFile,
+  RemoteDriveBackupEntry,
 } from '../services/sync/adapters/googleDriveAdapter';
 import { oneDriveAdapter, scanOneDriveFolderForImport } from '../services/sync/adapters/oneDriveAdapter';
 import { dropboxAdapter, scanDropboxFolderForImport } from '../services/sync/adapters/dropboxAdapter';
@@ -46,6 +55,40 @@ import { webdavAdapter } from '../services/sync/adapters/webdavAdapter';
 import { s3Adapter } from '../services/sync/adapters/s3Adapter';
 import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
 import { encryptData } from '../services/sync/e2ee';
+import { exportVaultZip } from '../services/sync/zipBackup';
+import { clearAllStoredImages, setActiveImageStoreProfile } from '../services/storage/imageStore';
+import {
+  createProfileRecord,
+  DEFAULT_PROFILE_ID,
+  getActiveProfile,
+  getActiveProfileId,
+  getOrCreateProfileE2eeSalt,
+  hashProfilePin,
+  listProfiles,
+  removeProfileFromRegistry,
+  resolveBackupRootFolderName,
+  resolveProfileRemoteBasePath,
+  setActiveProfileId,
+  updateProfileNoteCount,
+  updateProfileRecord,
+} from '../services/profileManager';
+import {
+  clearProfileQuickCache,
+  cloneProfileVault,
+  closeProfileDatabase,
+  deleteProfileVaultStorage,
+  openProfileDatabase,
+  readProfileQuickCache,
+  seedEmptyProfileVault,
+  writeProfileQuickCache,
+} from '../services/localVault';
+import {
+  exceedsBulkDeleteThreshold,
+  getEffectiveSyncMode,
+  isActiveLocalVaultEmpty,
+  isBackgroundSyncPaused,
+  setBackgroundSyncPaused,
+} from '../services/sync/syncGuardrails';
 import {
   fetchGoogleDriveToken,
   getGoogleDriveAccessToken,
@@ -72,13 +115,19 @@ import {
   normalizeDuplicateTitle,
   normalizeNotebookPathKey,
 } from '../services/duplicateScanner';
+import {
+  getElectronDesktopBridge,
+  VAULT_SYNC_BROADCAST_CHANNEL,
+  VaultExternalUpdatePayload,
+} from '../services/desktopTraySettings';
 
-const QUICK_CACHE_KEY = 'notenotes_quick_cache_v1';
 const AUTO_SNAPSHOT_DEBOUNCE_MS = 5 * 60 * 1000; // 5 minutes idle after last edit
 const AUTO_SNAPSHOT_CHAR_THRESHOLD = 30;
 
 const DEFAULT_SYNC_CONFIG: SyncConfig = {
   target: 'local',
+  syncMode: 'merge',
+  rootBackupFolder: DEFAULT_DRIVE_BACKUP_FOLDER,
   autoSync: false,
   syncIntervalMinutes: 15,
   e2eeEnabled: false,
@@ -129,57 +178,6 @@ const INITIAL_NOTES: Note[] = [
   },
 ];
 
-interface QuickCacheSnapshot {
-  notes?: Note[];
-  activeNoteId?: string;
-  openTabs?: string[];
-  customNotebooks?: string[];
-  editorPrefs?: EditorPreferences;
-}
-
-function readQuickCache(): QuickCacheSnapshot | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(QUICK_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as QuickCacheSnapshot;
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeQuickCache(snapshot: QuickCacheSnapshot): void {
-  if (typeof window === 'undefined') return;
-  try {
-    // Keep quick cache compact (<= 100 recent notes + open tabs) so JSON.stringify stays <3ms
-    // and never overflows localStorage quota on 2,000+ note / 600k+ word vaults; IndexedDB is authoritative.
-    const allNotes = snapshot.notes || [];
-    const openSet = new Set(snapshot.openTabs || []);
-    if (snapshot.activeNoteId) openSet.add(snapshot.activeNoteId);
-
-    const openNotes = allNotes.filter(n => openSet.has(n.id));
-    const otherRecent =
-      allNotes.length <= 100
-        ? allNotes.filter(n => !openSet.has(n.id))
-        : [...allNotes]
-            .filter(n => !openSet.has(n.id))
-            .sort((a, b) => b.updatedAt - a.updatedAt)
-            .slice(0, Math.max(0, 100 - openNotes.length));
-
-    const compactNotes = [...openNotes, ...otherRecent].map(({ history: _h, ...rest }) => rest);
-    window.localStorage.setItem(
-      QUICK_CACHE_KEY,
-      JSON.stringify({
-        ...snapshot,
-        notes: compactNotes,
-      })
-    );
-  } catch {
-    // Ignore localStorage quota exceeded for very large vaults; IndexedDB remains authoritative
-  }
-}
-
 function migrateInboxNotebookPath(nb?: string): string {
   const trimmed = (nb || '').trim();
   if (!trimmed || trimmed === 'Inbox') return '';
@@ -188,7 +186,19 @@ function migrateInboxNotebookPath(nb?: string): string {
 }
 
 export function useNotesVault() {
-  const initialCache = useMemo(() => readQuickCache(), []);
+  const [profiles, setProfiles] = useState<VaultProfile[]>(() => listProfiles());
+  const [activeProfileId, setActiveProfileIdState] = useState<string>(() => getActiveProfileId());
+  const activeProfileIdRef = useRef<string>(activeProfileId);
+  activeProfileIdRef.current = activeProfileId;
+  const activeProfile = useMemo(
+    () => profiles.find(p => p.id === activeProfileId) || profiles[0] || getActiveProfile(),
+    [profiles, activeProfileId]
+  );
+  const activeProfileRef = useRef<VaultProfile>(activeProfile);
+  activeProfileRef.current = activeProfile;
+  const profileLoadGenRef = useRef<number>(0);
+
+  const initialCache = useMemo(() => readProfileQuickCache(getActiveProfileId()), []);
   const isMobileInitial = typeof window !== 'undefined' && window.innerWidth < 768;
 
   const [db, setDb] = useState<IDBPDatabase<NoteNotesDB> | null>(null);
@@ -197,16 +207,27 @@ export function useNotesVault() {
   const [notes, setNotes] = useState<Note[]>(() =>
     initialCache?.notes && initialCache.notes.length > 0
       ? initialCache.notes.map(n => ({ ...n, notebook: migrateInboxNotebookPath(n.notebook) }))
-      : INITIAL_NOTES
+      : activeProfileId === DEFAULT_PROFILE_ID
+      ? INITIAL_NOTES
+      : []
   );
   const notesRef = useRef<Note[]>(notes);
   notesRef.current = notes;
 
-  const [activeNoteId, setActiveNoteId] = useState<string>(() => initialCache?.activeNoteId || 'welcome');
-  const [openTabs, setOpenTabs] = useState<string[]>(() =>
-    initialCache?.openTabs && initialCache.openTabs.length > 0 ? initialCache.openTabs : ['welcome']
+  const [activeNoteId, setActiveNoteId] = useState<string>(() =>
+    initialCache?.activeNoteId || (activeProfileId === DEFAULT_PROFILE_ID ? 'welcome' : '')
   );
-  const [syncConfig, setSyncConfig] = useState<SyncConfig>(DEFAULT_SYNC_CONFIG);
+  const [openTabs, setOpenTabs] = useState<string[]>(() =>
+    initialCache?.openTabs && initialCache.openTabs.length > 0
+      ? initialCache.openTabs
+      : activeProfileId === DEFAULT_PROFILE_ID
+      ? ['welcome']
+      : []
+  );
+  const [syncConfig, setSyncConfig] = useState<SyncConfig>(() => ({
+    ...DEFAULT_SYNC_CONFIG,
+    profileSlug: activeProfile.slug,
+  }));
   const syncConfigRef = useRef<SyncConfig>(syncConfig);
   syncConfigRef.current = syncConfig;
 
@@ -228,6 +249,7 @@ export function useNotesVault() {
   const [isOptionsModalOpen, setIsOptionsModalOpen] = useState<boolean>(false);
   const [isNotePropertiesOpen, setIsNotePropertiesOpen] = useState<boolean>(false);
   const [isImportAppsModalOpen, setIsImportAppsModalOpen] = useState<boolean>(false);
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState<boolean>(false);
   const [editorMode, setEditorMode] = useState<'edit' | 'preview'>('edit');
   const [isFindReplaceOpen, setIsFindReplaceOpen] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
@@ -238,9 +260,17 @@ export function useNotesVault() {
   isBackingUpDriveRef.current = isBackingUpDrive;
   const [driveBackupError, setDriveBackupError] = useState<string | null>(null);
   const [lastDriveBackupAt, setLastDriveBackupAt] = useState<number | null>(null);
+  const [syncPaused, setSyncPausedState] = useState<boolean>(() => isBackgroundSyncPaused(getActiveProfileId()));
+  const syncPausedRef = useRef<boolean>(syncPaused);
+  syncPausedRef.current = syncPaused;
+  const [bulkDeletePrompt, setBulkDeletePrompt] = useState<BulkDeletePromptState | null>(null);
+  const pendingBulkDeleteActionRef = useRef<(() => Promise<void>) | null>(null);
+  const [emptyVaultPrompt, setEmptyVaultPrompt] = useState<EmptyVaultSyncPromptState | null>(null);
   const [syncProgress, setSyncProgress] = useState<SyncProgress>(IDLE_SYNC_PROGRESS);
   const [customNotebooks, setCustomNotebooks] = useState<string[]>(
-    () => initialCache?.customNotebooks || ['Getting Started', 'Guides', 'Work/Projects', 'Personal/Journal']
+    () =>
+      initialCache?.customNotebooks ||
+      (activeProfileId === DEFAULT_PROFILE_ID ? ['Getting Started', 'Guides', 'Work/Projects', 'Personal/Journal'] : [])
   );
   const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() =>
     initialCache?.editorPrefs ? { ...DEFAULT_EDITOR_PREFS, ...initialCache.editorPrefs } : DEFAULT_EDITOR_PREFS
@@ -333,207 +363,260 @@ export function useNotesVault() {
     };
   }, []);
 
-  // Sync lightweight workspace snapshot to localStorage cache when typing has settled (2000ms debounce)
+  // Sync lightweight workspace snapshot to profile-scoped localStorage cache when typing has settled (2000ms debounce)
   useEffect(() => {
+    const profileIdForSave = activeProfileId;
     const handle = setTimeout(() => {
-      writeQuickCache({
+      writeProfileQuickCache(profileIdForSave, {
         notes,
         activeNoteId,
         openTabs,
         customNotebooks,
         editorPrefs,
       });
+      const activeCount = notes.filter(n => !n.trash).length;
+      updateProfileNoteCount(profileIdForSave, activeCount);
+      setProfiles(prev =>
+        prev.some(p => p.id === profileIdForSave && p.noteCount !== activeCount)
+          ? prev.map(p => (p.id === profileIdForSave ? { ...p, noteCount: activeCount } : p))
+          : prev
+      );
     }, 2000);
     return () => clearTimeout(handle);
-  }, [notes, activeNoteId, openTabs, customNotebooks, editorPrefs]);
+  }, [activeProfileId, notes, activeNoteId, openTabs, customNotebooks, editorPrefs]);
 
-  // Initialize IndexedDB (v2 with note_versions store; never loads note_versions at startup)
-  useEffect(() => {
-    async function initDB() {
-      const database = await openDB<NoteNotesDB>('notenotes_desktop_db', 2, {
-        upgrade(upgradeDb) {
-          if (!upgradeDb.objectStoreNames.contains('notes')) {
-            upgradeDb.createObjectStore('notes', { keyPath: 'id' });
-          }
-          if (!upgradeDb.objectStoreNames.contains('config')) {
-            upgradeDb.createObjectStore('config');
-          }
-          if (!upgradeDb.objectStoreNames.contains('note_versions')) {
-            const store = upgradeDb.createObjectStore('note_versions', { keyPath: 'id' });
-            store.createIndex('by_noteId', 'noteId');
-          }
-        },
+  // Load any isolated profile's IndexedDB database + config + OAuth credentials
+  const loadProfileVault = useCallback(async (profileId: string) => {
+    const gen = ++profileLoadGenRef.current;
+    const targetProfile = listProfiles().find(p => p.id === profileId) || getActiveProfile();
+    await setActiveImageStoreProfile(targetProfile.id);
+    const database = await openProfileDatabase(targetProfile.id);
+
+    if (gen !== profileLoadGenRef.current) {
+      closeProfileDatabase(database);
+      return;
+    }
+
+    dbRef.current = database;
+    setDb(database);
+
+    const vaultInitializedRaw = await (
+      database as unknown as { get: (store: string, key: string) => Promise<unknown> }
+    ).get('config', 'vaultInitialized');
+    const vaultInitialized = Boolean(vaultInitializedRaw);
+
+    const tx = database.transaction('notes', 'readonly');
+    const rawNotes = await tx.store.getAll();
+    let loadedAllNotes: Note[];
+
+    if (rawNotes.length === 0 && !vaultInitialized && targetProfile.id === DEFAULT_PROFILE_ID) {
+      const writeTx = database.transaction('notes', 'readwrite');
+      for (const note of INITIAL_NOTES) {
+        await writeTx.store.put(note);
+        versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
+      }
+      await writeTx.done;
+      await (database as unknown as { put: (store: string, val: unknown, key: string) => Promise<unknown> }).put(
+        'config',
+        true,
+        'vaultInitialized'
+      );
+      loadedAllNotes = INITIAL_NOTES;
+      setNotes(INITIAL_NOTES);
+    } else {
+      const notesToMigrate: Note[] = [];
+      loadedAllNotes = rawNotes.map(note => {
+        const nextNotebook = migrateInboxNotebookPath(note.notebook);
+        if (nextNotebook !== note.notebook) {
+          const migrated = { ...note, notebook: nextNotebook };
+          notesToMigrate.push(migrated);
+          return migrated;
+        }
+        return note;
       });
-      dbRef.current = database;
-      setDb(database);
-
-      // Load notes (only notes store — note_versions stays lazy for instant startup)
-      const tx = database.transaction('notes', 'readonly');
-      const rawNotes = await tx.store.getAll();
-      let loadedAllNotes: Note[];
-      if (rawNotes.length === 0) {
-        const writeTx = database.transaction('notes', 'readwrite');
-        for (const note of INITIAL_NOTES) {
-          await writeTx.store.put(note);
-          versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
+      if (notesToMigrate.length > 0) {
+        const migrateTx = database.transaction('notes', 'readwrite');
+        for (const migrated of notesToMigrate) {
+          await migrateTx.store.put(migrated);
         }
-        await writeTx.done;
-        loadedAllNotes = INITIAL_NOTES;
-        setNotes(INITIAL_NOTES);
-      } else {
-        const notesToMigrate: Note[] = [];
-        loadedAllNotes = rawNotes.map(note => {
-          const nextNotebook = migrateInboxNotebookPath(note.notebook);
-          if (nextNotebook !== note.notebook) {
-            const migrated = { ...note, notebook: nextNotebook };
-            notesToMigrate.push(migrated);
-            return migrated;
-          }
-          return note;
-        });
-        if (notesToMigrate.length > 0) {
-          const migrateTx = database.transaction('notes', 'readwrite');
-          for (const migrated of notesToMigrate) {
-            await migrateTx.store.put(migrated);
-          }
-          await migrateTx.done;
-        }
-        for (const note of loadedAllNotes) {
-          versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
-        }
-        setNotes(loadedAllNotes);
+        await migrateTx.done;
       }
-
-      // Load config and hydrate persisted direct OAuth tokens/clientIds across .exe restarts
-      const cfg = await database.get('config', 'syncConfig');
-      const baseCfg: SyncConfig =
-        cfg && !Array.isArray(cfg) && 'target' in cfg ? cfg : DEFAULT_SYNC_CONFIG;
-      const gdriveRec = getPersistedOAuthRecord('gdrive');
-      const oneDriveRec = getPersistedOAuthRecord('onedrive');
-      const dropboxRec = getPersistedOAuthRecord('dropbox');
-      const hydratedCfg: SyncConfig = {
-        ...baseCfg,
-        gdriveAccessToken: baseCfg.gdriveAccessToken || gdriveRec?.accessToken,
-        gdriveClientId: baseCfg.gdriveClientId || gdriveRec?.clientId,
-        oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
-        oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
-        dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
-        dropboxClientId: baseCfg.dropboxClientId || dropboxRec?.clientId,
-      };
-      syncConfigRef.current = hydratedCfg;
-      setSyncConfig(hydratedCfg);
-
-      // Load custom notebooks (migrate/strip legacy 'Inbox' entry)
-      const savedNbs = await database.get('config', 'customNotebooks');
-      if (Array.isArray(savedNbs) && savedNbs.every((x): x is string => typeof x === 'string')) {
-        const cleanedNbs = Array.from(
-          new Set(savedNbs.map(migrateInboxNotebookPath).filter(Boolean))
-        ).sort();
-        if (cleanedNbs.length !== savedNbs.length || cleanedNbs.some((nb, i) => nb !== savedNbs[i])) {
-          await database.put('config', cleanedNbs, 'customNotebooks');
-        }
-        setCustomNotebooks(cleanedNbs);
+      for (const note of loadedAllNotes) {
+        versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
       }
+      setNotes(loadedAllNotes);
+    }
 
-      // Load editor preferences
-      const savedPrefs = await database.get('config', 'editorPrefs');
-      if (savedPrefs && !Array.isArray(savedPrefs) && 'fontSize' in savedPrefs) {
-        setEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...savedPrefs });
+    // Reconcile active note / open tabs against loaded notes
+    const activeLoaded = loadedAllNotes.filter(n => !n.trash);
+    const loadedIdSet = new Set(loadedAllNotes.map(n => n.id));
+    setOpenTabs(prevTabs => {
+      const valid = prevTabs.filter(id => loadedIdSet.has(id));
+      if (valid.length > 0) return valid;
+      return activeLoaded[0] ? [activeLoaded[0].id] : [];
+    });
+    setActiveNoteId(prevActive => {
+      if (prevActive && loadedIdSet.has(prevActive)) return prevActive;
+      return activeLoaded[0]?.id || loadedAllNotes[0]?.id || '';
+    });
+
+    // Ensure profile E2EE salt exists and restore profile-scoped syncPaused state
+    getOrCreateProfileE2eeSalt(targetProfile.id);
+    const nextPaused = isBackgroundSyncPaused(targetProfile.id);
+    syncPausedRef.current = nextPaused;
+    setSyncPausedState(nextPaused);
+
+    // Load config and hydrate persisted direct OAuth tokens/clientIds scoped to this profile
+    const cfg = await database.get('config', 'syncConfig');
+    const baseCfg: SyncConfig =
+      cfg && !Array.isArray(cfg) && 'target' in cfg
+        ? cfg
+        : { ...DEFAULT_SYNC_CONFIG, profileSlug: targetProfile.slug };
+    const gdriveRec = getPersistedOAuthRecord('gdrive', targetProfile.id);
+    const oneDriveRec = getPersistedOAuthRecord('onedrive', targetProfile.id);
+    const dropboxRec = getPersistedOAuthRecord('dropbox', targetProfile.id);
+    const hydratedCfg: SyncConfig = {
+      ...DEFAULT_SYNC_CONFIG,
+      ...baseCfg,
+      rootBackupFolder: baseCfg.rootBackupFolder || DEFAULT_DRIVE_BACKUP_FOLDER,
+      profileSlug: targetProfile.slug,
+      gdriveAccessToken: baseCfg.gdriveAccessToken || gdriveRec?.accessToken,
+      gdriveClientId: baseCfg.gdriveClientId || gdriveRec?.clientId,
+      oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
+      oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
+      dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
+      dropboxClientId: baseCfg.dropboxClientId || dropboxRec?.clientId,
+    };
+    syncConfigRef.current = hydratedCfg;
+    setSyncConfig(hydratedCfg);
+
+    // Load custom notebooks (migrate/strip legacy 'Inbox' entry)
+    const savedNbs = await database.get('config', 'customNotebooks');
+    if (Array.isArray(savedNbs) && savedNbs.every((x): x is string => typeof x === 'string')) {
+      const cleanedNbs = Array.from(
+        new Set(savedNbs.map(migrateInboxNotebookPath).filter(Boolean))
+      ).sort();
+      if (cleanedNbs.length !== savedNbs.length || cleanedNbs.some((nb, i) => nb !== savedNbs[i])) {
+        await database.put('config', cleanedNbs, 'customNotebooks');
       }
+      setCustomNotebooks(cleanedNbs);
+    } else if (targetProfile.id !== DEFAULT_PROFILE_ID) {
+      setCustomNotebooks([]);
+    }
 
-      // Load customizable keyboard shortcuts (migrate untouched legacy defaults to Joplin bindings)
-      const savedShortcuts = await database.get('config', 'shortcuts');
-      if (savedShortcuts && !Array.isArray(savedShortcuts) && 'md.bold' in savedShortcuts) {
-        const merged = { ...getDefaultShortcutMap(), ...(savedShortcuts as ShortcutMap) };
-        let migrated = false;
-        if (merged['app.commandPalette'] === 'Ctrl+K' && merged['md.link'] === 'Alt+K') {
-          merged['app.commandPalette'] = 'Ctrl+Shift+P';
-          merged['md.link'] = 'Ctrl+K';
-          migrated = true;
-        }
-        if (merged['md.inlineCode'] === 'Ctrl+E' && merged['md.codeBlock'] === 'Ctrl+Shift+C') {
-          merged['md.inlineCode'] = 'Ctrl+Shift+C';
-          merged['md.codeBlock'] = 'Ctrl+Alt+C';
-          migrated = true;
-        }
-        if (merged['md.bulletList'] === 'Ctrl+Shift+8') {
-          merged['md.bulletList'] = 'Ctrl+Shift+L';
-          migrated = true;
-        }
-        if (merged['md.orderedList'] === 'Ctrl+Shift+7') {
-          merged['md.orderedList'] = 'Ctrl+Shift+O';
-          migrated = true;
-        }
-        if (merged['md.checkbox'] === 'Ctrl+Shift+9') {
-          merged['md.checkbox'] = 'Ctrl+Shift+X';
-          migrated = true;
-        }
-        if (migrated) {
-          await database.put('config', merged, 'shortcuts');
-        }
-        setShortcuts(merged);
+    // Load editor preferences
+    const savedPrefs = await database.get('config', 'editorPrefs');
+    if (savedPrefs && !Array.isArray(savedPrefs) && 'fontSize' in savedPrefs) {
+      setEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...savedPrefs });
+    } else {
+      setEditorPrefs(DEFAULT_EDITOR_PREFS);
+    }
+
+    // Load customizable keyboard shortcuts (migrate untouched legacy defaults to Joplin bindings)
+    const savedShortcuts = await database.get('config', 'shortcuts');
+    if (savedShortcuts && !Array.isArray(savedShortcuts) && 'md.bold' in savedShortcuts) {
+      const merged = { ...getDefaultShortcutMap(), ...(savedShortcuts as ShortcutMap) };
+      let migrated = false;
+      if (merged['app.commandPalette'] === 'Ctrl+K' && merged['md.link'] === 'Alt+K') {
+        merged['app.commandPalette'] = 'Ctrl+Shift+P';
+        merged['md.link'] = 'Ctrl+K';
+        migrated = true;
       }
-
-      // Load customizable hotstrings
-      const savedHotstrings = await database.get('config', 'hotstrings');
-      if (savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings) {
-        setHotstrings({ ...getDefaultHotstringMap(), ...(savedHotstrings as HotstringMap) });
+      if (merged['md.inlineCode'] === 'Ctrl+E' && merged['md.codeBlock'] === 'Ctrl+Shift+C') {
+        merged['md.inlineCode'] = 'Ctrl+Shift+C';
+        merged['md.codeBlock'] = 'Ctrl+Alt+C';
+        migrated = true;
       }
-
-      // Load custom text-expansion hotstrings
-      const savedCustomHotstrings = await database.get('config', 'customHotstrings');
-      if (Array.isArray(savedCustomHotstrings)) {
-        setCustomHotstrings(
-          savedCustomHotstrings.filter(
-            (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
-          )
-        );
+      if (merged['md.bulletList'] === 'Ctrl+Shift+8') {
+        merged['md.bulletList'] = 'Ctrl+Shift+L';
+        migrated = true;
       }
+      if (merged['md.orderedList'] === 'Ctrl+Shift+7') {
+        merged['md.orderedList'] = 'Ctrl+Shift+O';
+        migrated = true;
+      }
+      if (merged['md.checkbox'] === 'Ctrl+Shift+9') {
+        merged['md.checkbox'] = 'Ctrl+Shift+X';
+        migrated = true;
+      }
+      if (migrated) {
+        await database.put('config', merged, 'shortcuts');
+      }
+      setShortcuts(merged);
+    } else {
+      setShortcuts(getDefaultShortcutMap());
+    }
 
-      // Lazily initialize Firestore persistentLocalCache after local-first mount
-      scheduleLazyFirestoreInit();
+    // Load customizable hotstrings
+    const savedHotstrings = await database.get('config', 'hotstrings');
+    if (savedHotstrings && !Array.isArray(savedHotstrings) && 'md.hr' in savedHotstrings) {
+      setHotstrings({ ...getDefaultHotstringMap(), ...(savedHotstrings as HotstringMap) });
+    } else {
+      setHotstrings(getDefaultHotstringMap());
+    }
 
-      // Lazily backfill missing contentHash metadata after startup render so 1,000+ note boots stay <400ms
-      const missingHashes = loadedAllNotes.filter(n => typeof n.contentHash !== 'string');
-      if (missingHashes.length > 0) {
-        setTimeout(() => {
-          void (async () => {
-            const hashMap = new Map<string, string>();
-            for (let i = 0; i < missingHashes.length; i += 25) {
-              const batch = missingHashes.slice(i, i + 25);
-              await Promise.all(
-                batch.map(async note => {
-                  hashMap.set(note.id, await computeNoteContentHash(note.content));
-                })
-              );
-              // Yield between batches so typing/rendering stays silky smooth
-              await new Promise(resolve => setTimeout(resolve, 0));
-            }
+    // Load custom text-expansion hotstrings
+    const savedCustomHotstrings = await database.get('config', 'customHotstrings');
+    if (Array.isArray(savedCustomHotstrings)) {
+      setCustomHotstrings(
+        savedCustomHotstrings.filter(
+          (x): x is CustomHotstring => typeof x === 'object' && x !== null && 'trigger' in x
+        )
+      );
+    } else {
+      setCustomHotstrings(DEFAULT_CUSTOM_HOTSTRINGS);
+    }
 
-            const toUpdate: Note[] = [];
-            setNotes(prev =>
-              prev.map(n => {
-                const computed = hashMap.get(n.id);
-                if (computed === undefined || typeof n.contentHash === 'string') return n;
-                const next = { ...n, contentHash: computed };
-                toUpdate.push(next);
-                return next;
+    updateProfileNoteCount(targetProfile.id, activeLoaded.length);
+    setProfiles(listProfiles());
+
+    // Lazily initialize Firestore persistentLocalCache after local-first mount
+    scheduleLazyFirestoreInit();
+
+    // Lazily backfill missing contentHash metadata after startup render so 1,000+ note boots stay <400ms
+    const missingHashes = loadedAllNotes.filter(n => typeof n.contentHash !== 'string');
+    if (missingHashes.length > 0) {
+      setTimeout(() => {
+        if (gen !== profileLoadGenRef.current) return;
+        void (async () => {
+          const hashMap = new Map<string, string>();
+          for (let i = 0; i < missingHashes.length; i += 25) {
+            const batch = missingHashes.slice(i, i + 25);
+            await Promise.all(
+              batch.map(async note => {
+                hashMap.set(note.id, await computeNoteContentHash(note.content));
               })
             );
+            await new Promise(resolve => setTimeout(resolve, 0));
+          }
 
-            if (toUpdate.length > 0) {
-              const txWrite = database.transaction('notes', 'readwrite');
-              for (const n of toUpdate) {
-                await txWrite.store.put(n);
-              }
-              await txWrite.done;
+          if (gen !== profileLoadGenRef.current) return;
+          const toUpdate: Note[] = [];
+          setNotes(prev =>
+            prev.map(n => {
+              const computed = hashMap.get(n.id);
+              if (computed === undefined || typeof n.contentHash === 'string') return n;
+              const next = { ...n, contentHash: computed };
+              toUpdate.push(next);
+              return next;
+            })
+          );
+
+          if (toUpdate.length > 0 && dbRef.current === database) {
+            const txWrite = database.transaction('notes', 'readwrite');
+            for (const n of toUpdate) {
+              await txWrite.store.put(n);
             }
-          })();
-        }, 500);
-      }
+            await txWrite.done;
+          }
+        })();
+      }, 500);
     }
-    void initDB();
   }, []);
+
+  useEffect(() => {
+    void loadProfileVault(activeProfileIdRef.current);
+  }, [loadProfileVault]);
 
   // Save notes helper
   const saveNoteToDb = useCallback(async (note: Note) => {
@@ -1080,6 +1163,14 @@ export function useNotesVault() {
       onProgress?: (progress: SyncProgress) => void;
     }): Promise<{ backedUpCount: number; failedCount: number }> => {
       if (opts?.silent) {
+        // 0. Global Pause Switch: immediately halt background Drive uploads while keeping signed in
+        if (syncPausedRef.current) {
+          return { backedUpCount: 0, failedCount: 0 };
+        }
+        // 0b. Empty-Vault Protection: never run background backup on an empty active vault
+        if (isActiveLocalVaultEmpty(notesRef.current)) {
+          return { backedUpCount: 0, failedCount: 0 };
+        }
         // 1. Circuit breaker: if in backoff window, do not run silent auto-backup
         if (Date.now() < driveBackupBackoffUntilRef.current) {
           return { backedUpCount: 0, failedCount: 0 };
@@ -1093,10 +1184,15 @@ export function useNotesVault() {
       }
 
       const cfg = syncConfigRef.current;
+      const profileId = activeProfileIdRef.current;
+      const profileSlug = activeProfileRef.current.slug;
+      const rootBackupFolder = resolveBackupRootFolderName(cfg);
+      const profileRemotePath = resolveProfileRemoteBasePath(cfg, profileSlug);
+
       let token =
         opts?.tokenOverride?.trim() ||
         cfg.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive') ||
+        getPersistedOAuthToken('gdrive', profileId) ||
         getGoogleDriveAccessToken('backup');
 
       if (!token) {
@@ -1125,7 +1221,7 @@ export function useNotesVault() {
             current: 0,
             total: 0,
             percentage: 100,
-            message: `Drive Backup: All notes are already backed up in ${DEFAULT_DRIVE_BACKUP_FOLDER}.`,
+            message: `Drive Backup: All notes are already backed up in ${profileRemotePath}.`,
           });
           showToast('Drive Backup: Up to date', 'info');
         }
@@ -1141,18 +1237,23 @@ export function useNotesVault() {
           current: 0,
           total: dirtyNotes.length,
           percentage: 5,
-          message: `Preparing backup of ${dirtyNotes.length} note(s) to ${DEFAULT_DRIVE_BACKUP_FOLDER}...`,
+          message: `Preparing backup of ${dirtyNotes.length} note(s) to ${profileRemotePath}...`,
         });
       }
       setDriveBackupError(null);
 
       try {
-        let backupRootId = cfg.driveBackupFolderId;
+        let backupRootId =
+          cfg.driveBackupProfileKey === profileRemotePath ? cfg.driveBackupFolderId : undefined;
         if (!backupRootId) {
-          backupRootId = await ensureNoteNotesDriveFolder(token, DEFAULT_DRIVE_BACKUP_FOLDER);
+          const resolved = await ensureProfileDriveBackupFolder(token, rootBackupFolder, profileSlug);
+          backupRootId = resolved.profileFolderId;
           const nextCfg: SyncConfig = {
             ...syncConfigRef.current,
+            rootBackupFolder,
+            profileSlug,
             driveBackupFolderId: backupRootId,
+            driveBackupProfileKey: profileRemotePath,
           };
           syncConfigRef.current = nextCfg;
           setSyncConfig(nextCfg);
@@ -1166,7 +1267,7 @@ export function useNotesVault() {
           token,
           notesRef.current,
           backupRootId,
-          DEFAULT_DRIVE_BACKUP_FOLDER,
+          profileRemotePath,
           opts?.silent ? undefined : opts?.onProgress || (p => setSyncProgress(p))
         );
 
@@ -1180,7 +1281,7 @@ export function useNotesVault() {
           showToast(
             `Backed up ${res.backedUpNotes.length} note${
               res.backedUpNotes.length === 1 ? '' : 's'
-            } to ${DEFAULT_DRIVE_BACKUP_FOLDER}`
+            } to ${profileRemotePath}`
           );
         } else if (res.failedCount === 0) {
           setLastDriveBackupAt(Date.now());
@@ -1197,7 +1298,7 @@ export function useNotesVault() {
             current: res.backedUpNotes.length,
             total: res.backedUpNotes.length + res.failedCount,
             percentage: 100,
-            message: `Drive Backup complete: ${res.backedUpNotes.length} backed up to ${DEFAULT_DRIVE_BACKUP_FOLDER}${
+            message: `Drive Backup complete: ${res.backedUpNotes.length} backed up to ${profileRemotePath}${
               res.failedCount > 0 ? `, ${res.failedCount} failed` : ''
             }.`,
           });
@@ -1253,10 +1354,15 @@ export function useNotesVault() {
   const createDatedDriveSnapshot = useCallback(
     async (tokenOverride?: string): Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }> => {
       const cfg = syncConfigRef.current;
+      const profileId = activeProfileIdRef.current;
+      const profileSlug = activeProfileRef.current.slug;
+      const rootBackupFolder = resolveBackupRootFolderName(cfg);
+      const profileRemotePath = resolveProfileRemoteBasePath(cfg, profileSlug);
+
       let token =
         tokenOverride?.trim() ||
         cfg.gdriveAccessToken?.trim() ||
-        getPersistedOAuthToken('gdrive') ||
+        getPersistedOAuthToken('gdrive', profileId) ||
         getGoogleDriveAccessToken('backup');
 
       if (!token) {
@@ -1272,17 +1378,22 @@ export function useNotesVault() {
         current: 0,
         total: notesRef.current.filter(n => !n.trash).length,
         percentage: 5,
-        message: 'Preparing dated snapshot folder in Google Drive...',
+        message: `Preparing dated snapshot folder in ${profileRemotePath}...`,
       });
       setDriveBackupError(null);
 
       try {
-        let backupRootId = cfg.driveBackupFolderId;
+        let backupRootId =
+          cfg.driveBackupProfileKey === profileRemotePath ? cfg.driveBackupFolderId : undefined;
         if (!backupRootId) {
-          backupRootId = await ensureNoteNotesDriveFolder(token, DEFAULT_DRIVE_BACKUP_FOLDER);
+          const resolved = await ensureProfileDriveBackupFolder(token, rootBackupFolder, profileSlug);
+          backupRootId = resolved.profileFolderId;
           const nextCfg: SyncConfig = {
             ...syncConfigRef.current,
+            rootBackupFolder,
+            profileSlug,
             driveBackupFolderId: backupRootId,
+            driveBackupProfileKey: profileRemotePath,
           };
           syncConfigRef.current = nextCfg;
           setSyncConfig(nextCfg);
@@ -1331,7 +1442,9 @@ export function useNotesVault() {
   );
 
   const scheduleAutoDriveBackup = useCallback(() => {
+    if (syncPausedRef.current) return;
     if (!syncConfigRef.current.autoBackupDriveEdits) return;
+    if (isActiveLocalVaultEmpty(notesRef.current)) return;
     // Halt auto-retries if circuit breaker backoff window is active
     if (Date.now() < driveBackupBackoffUntilRef.current) {
       return;
@@ -1342,7 +1455,9 @@ export function useNotesVault() {
     // Debounce 15 seconds after typing stops so backups run silently in the background
     autoDriveBackupTimerRef.current = setTimeout(() => {
       autoDriveBackupTimerRef.current = null;
+      if (syncPausedRef.current) return;
       if (!syncConfigRef.current.autoBackupDriveEdits) return;
+      if (isActiveLocalVaultEmpty(notesRef.current)) return;
 
       // Do not run if user typed within the last 5 seconds
       const idleTime = Date.now() - lastKeystrokeTimeRef.current;
@@ -1361,6 +1476,36 @@ export function useNotesVault() {
     }, 15_000);
   }, [backupNotesToDrive]);
   scheduleAutoDriveBackupRef.current = scheduleAutoDriveBackup;
+
+  const setSyncPaused = useCallback(
+    (paused: boolean, options?: { silent?: boolean }) => {
+      setBackgroundSyncPaused(paused, activeProfileIdRef.current);
+      syncPausedRef.current = paused;
+      setSyncPausedState(paused);
+
+      if (paused) {
+        if (autoDriveBackupTimerRef.current) {
+          clearTimeout(autoDriveBackupTimerRef.current);
+          autoDriveBackupTimerRef.current = null;
+        }
+        if (!options?.silent) {
+          showToast('Background sync paused (signed-in session preserved)', 'info');
+        }
+      } else {
+        if (!options?.silent) {
+          showToast('Background sync resumed');
+        }
+        if (syncConfigRef.current.autoBackupDriveEdits && !isActiveLocalVaultEmpty(notesRef.current)) {
+          scheduleAutoDriveBackupRef.current();
+        }
+      }
+    },
+    [showToast]
+  );
+
+  const toggleSyncPaused = useCallback(() => {
+    setSyncPaused(!syncPausedRef.current);
+  }, [setSyncPaused]);
 
   const createNote = useCallback(async (title = 'Untitled Note', notebook?: string, content = '', isTodo = false) => {
     const targetNotebook = notebook ?? (selectedNotebook || '');
@@ -2132,32 +2277,50 @@ export function useNotesVault() {
   }, []);
 
   const updateSyncConfig = useCallback(async (newConfig: SyncConfig) => {
-    syncConfigRef.current = newConfig;
-    setSyncConfig(newConfig);
-
-    // Keep direct OAuth localStorage mirror synchronized so tokens survive .exe restarts
-    if (newConfig.gdriveAccessToken?.trim()) {
-      savePersistedOAuthToken('gdrive', newConfig.gdriveAccessToken, {
-        clientId: newConfig.gdriveClientId,
-      });
-    } else if ('gdriveAccessToken' in newConfig && newConfig.gdriveAccessToken === '') {
-      clearPersistedOAuthToken('gdrive');
+    const profileId = activeProfileIdRef.current;
+    const profileSlug = activeProfileRef.current.slug;
+    const prevRemoteBase = resolveProfileRemoteBasePath(syncConfigRef.current, profileSlug);
+    const nextRoot = resolveBackupRootFolderName(newConfig);
+    const normalizedConfig: SyncConfig = {
+      ...newConfig,
+      rootBackupFolder: nextRoot,
+      profileSlug,
+    };
+    const nextRemoteBase = resolveProfileRemoteBasePath(normalizedConfig, profileSlug);
+    if (prevRemoteBase !== nextRemoteBase) {
+      normalizedConfig.driveBackupFolderId = undefined;
+      normalizedConfig.driveBackupProfileKey = undefined;
     }
 
-    if (newConfig.oneDriveAccessToken?.trim()) {
-      savePersistedOAuthToken('onedrive', newConfig.oneDriveAccessToken, {
-        clientId: newConfig.oneDriveClientId,
+    syncConfigRef.current = normalizedConfig;
+    setSyncConfig(normalizedConfig);
+
+    // Keep direct OAuth localStorage mirror synchronized per-profile so tokens survive .exe restarts
+    if (normalizedConfig.gdriveAccessToken?.trim()) {
+      savePersistedOAuthToken('gdrive', normalizedConfig.gdriveAccessToken, {
+        clientId: normalizedConfig.gdriveClientId,
+        profileId,
       });
-    } else if ('oneDriveAccessToken' in newConfig && newConfig.oneDriveAccessToken === '') {
-      clearPersistedOAuthToken('onedrive');
+    } else if ('gdriveAccessToken' in normalizedConfig && normalizedConfig.gdriveAccessToken === '') {
+      clearPersistedOAuthToken('gdrive', profileId);
     }
 
-    if (newConfig.dropboxAccessToken?.trim()) {
-      savePersistedOAuthToken('dropbox', newConfig.dropboxAccessToken, {
-        clientId: newConfig.dropboxClientId,
+    if (normalizedConfig.oneDriveAccessToken?.trim()) {
+      savePersistedOAuthToken('onedrive', normalizedConfig.oneDriveAccessToken, {
+        clientId: normalizedConfig.oneDriveClientId,
+        profileId,
       });
-    } else if ('dropboxAccessToken' in newConfig && newConfig.dropboxAccessToken === '') {
-      clearPersistedOAuthToken('dropbox');
+    } else if ('oneDriveAccessToken' in normalizedConfig && normalizedConfig.oneDriveAccessToken === '') {
+      clearPersistedOAuthToken('onedrive', profileId);
+    }
+
+    if (normalizedConfig.dropboxAccessToken?.trim()) {
+      savePersistedOAuthToken('dropbox', normalizedConfig.dropboxAccessToken, {
+        clientId: normalizedConfig.dropboxClientId,
+        profileId,
+      });
+    } else if ('dropboxAccessToken' in normalizedConfig && normalizedConfig.dropboxAccessToken === '') {
+      clearPersistedOAuthToken('dropbox', profileId);
     }
 
     driveBackupFailureCountRef.current = 0;
@@ -2166,9 +2329,9 @@ export function useNotesVault() {
 
     const activeDb = dbRef.current || db;
     if (activeDb) {
-      await activeDb.put('config', newConfig, 'syncConfig');
+      await activeDb.put('config', normalizedConfig, 'syncConfig');
     }
-    if (newConfig.autoBackupDriveEdits) {
+    if (normalizedConfig.autoBackupDriveEdits) {
       scheduleAutoDriveBackup();
     } else if (autoDriveBackupTimerRef.current) {
       clearTimeout(autoDriveBackupTimerRef.current);
@@ -2176,19 +2339,616 @@ export function useNotesVault() {
     }
   }, [db, scheduleAutoDriveBackup]);
 
+  const approveBulkDeletePrompt = useCallback(async () => {
+    const action = pendingBulkDeleteActionRef.current;
+    pendingBulkDeleteActionRef.current = null;
+    setBulkDeletePrompt(null);
+    if (action) {
+      await action();
+    }
+  }, []);
+
+  const cancelBulkDeletePrompt = useCallback(() => {
+    pendingBulkDeleteActionRef.current = null;
+    setBulkDeletePrompt(null);
+    setSyncProgress({
+      active: false,
+      phase: 'idle',
+      current: 0,
+      total: 0,
+      percentage: 0,
+      message: 'Sync cancelled — no notes were deleted.',
+    });
+    showToast('Sync cancelled — no notes were deleted', 'info');
+  }, [showToast]);
+
+  const dismissEmptyVaultPrompt = useCallback(() => {
+    setEmptyVaultPrompt(null);
+  }, []);
+
+  const pauseSyncFromEmptyVaultPrompt = useCallback(() => {
+    setSyncPaused(true, { silent: true });
+    setEmptyVaultPrompt(null);
+    showToast('Sync paused until you import or create notes', 'info');
+  }, [setSyncPaused, showToast]);
+
+  const executeGoogleDriveSyncWithMode = useCallback(
+    async (
+      mode: SyncMode,
+      effectiveConfig: SyncConfig,
+      options?: { bypassBulkConfirm?: boolean; spanBasePct?: number; spanPct?: number; labelPrefix?: string }
+    ): Promise<{ summary: string; aborted?: boolean }> => {
+      const spanBase = options?.spanBasePct ?? 0;
+      const span = options?.spanPct ?? 100;
+      const prefix = options?.labelPrefix ? `${options.labelPrefix} ` : '';
+      const scalePct = (localPct: number) =>
+        Math.min(99, spanBase + Math.round((Math.max(0, Math.min(100, localPct)) / 100) * span));
+
+      const profileId = activeProfileIdRef.current;
+      const profileSlug = activeProfileRef.current.slug;
+      const rootBackupFolder = resolveBackupRootFolderName(effectiveConfig);
+      const profileRemotePath = resolveProfileRemoteBasePath(effectiveConfig, profileSlug);
+
+      const currentUser = getCurrentUser();
+      let token =
+        effectiveConfig.gdriveAccessToken?.trim() ||
+        getPersistedOAuthToken('gdrive', profileId) ||
+        getGoogleDriveAccessToken('backup');
+      if (!token) {
+        token = await fetchGoogleDriveToken(!currentUser, 'backup');
+      }
+
+      const activeDb = dbRef.current || db;
+      let backupRootId =
+        effectiveConfig.driveBackupProfileKey === profileRemotePath
+          ? effectiveConfig.driveBackupFolderId
+          : undefined;
+      if (!backupRootId) {
+        const resolved = await ensureProfileDriveBackupFolder(token, rootBackupFolder, profileSlug);
+        backupRootId = resolved.profileFolderId;
+        const nextCfg: SyncConfig = {
+          ...syncConfigRef.current,
+          rootBackupFolder,
+          profileSlug,
+          driveBackupFolderId: backupRootId,
+          driveBackupProfileKey: profileRemotePath,
+        };
+        syncConfigRef.current = nextCfg;
+        setSyncConfig(nextCfg);
+        if (activeDb) {
+          await activeDb.put('config', nextCfg, 'syncConfig');
+        }
+      }
+
+      const activeLocalNotes = notesRef.current.filter(
+        n => !n.trash && !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim())
+      );
+
+      // Empty-Vault Protection: NEVER propagate deletions or overwrite Drive when local vault has 0 active notes
+      if ((mode === 'merge' || mode === 'push') && isActiveLocalVaultEmpty(notesRef.current)) {
+        setSyncPaused(true, { silent: true });
+        setEmptyVaultPrompt({
+          id: `empty_${Date.now()}`,
+          mode,
+          reason:
+            `Your local vault has 0 active notes. To prevent wiping ${profileRemotePath} on Google Drive, sync was paused.`,
+        });
+        return { summary: 'Paused: empty local vault protected Google Drive.', aborted: true };
+      }
+
+      const normalizeNotebookSegmentsKey = (nb: string) => {
+        const parts = (nb || '')
+          .replace(/\\/g, '/')
+          .split('/')
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (parts.length > 0 && ['notenotes_backup', rootBackupFolder.toLowerCase(), 'google drive'].includes(parts[0].toLowerCase())) {
+          parts.shift();
+        }
+        if (parts.length > 0 && parts[0].toLowerCase() === profileSlug.toLowerCase()) {
+          parts.shift();
+        }
+        return parts.join('/').toLowerCase();
+      };
+
+      const sanitizeTitleKey = (title: string) =>
+        (title || 'Untitled Note')
+          .replace(/[\\/:*?"<>|]/g, '_')
+          .trim()
+          .replace(/\.md$/i, '')
+          .toLowerCase();
+
+      const makePathKey = (nb: string, title: string) =>
+        `${normalizeNotebookSegmentsKey(nb)}:::${sanitizeTitleKey(title)}`;
+
+      setSyncProgress({
+        active: true,
+        phase: 'scanning',
+        stage: `${prefix}Scanning ${profileRemotePath}…`,
+        current: 0,
+        total: activeLocalNotes.length,
+        percentage: scalePct(8),
+        message: `Inspecting ${profileRemotePath} on Google Drive…`,
+      });
+
+      const remoteEntries = await listDriveBackupFolderFiles(token, backupRootId);
+
+      const localByDriveId = new Map<string, Note>();
+      const localById = new Map<string, Note>();
+      const localByPathKey = new Map<string, Note>();
+      for (const n of activeLocalNotes) {
+        localById.set(n.id, n);
+        if (n.driveBackupFileId) localByDriveId.set(n.driveBackupFileId, n);
+        localByPathKey.set(makePathKey(n.notebook, n.title), n);
+      }
+
+      const findMatchingLocal = (rf: RemoteDriveBackupEntry): Note | undefined => {
+        const byDrive = localByDriveId.get(rf.id);
+        if (byDrive) return byDrive;
+        const baseName = rf.name.replace(/\.(md|markdown|mdown|mkd)$/i, '');
+        return localByPathKey.get(makePathKey(rf.notebook, baseName));
+      };
+
+      if (mode === 'push') {
+        const staleRemoteFiles = remoteEntries.filter(rf => !findMatchingLocal(rf));
+
+        // Confirmation required before Push deletes stale remote notes (always prompt when stale files exist, and always enforce Bulk-Delete guardrail)
+        if (staleRemoteFiles.length > 0 && !options?.bypassBulkConfirm) {
+          setSyncPaused(true, { silent: true });
+          pendingBulkDeleteActionRef.current = async () => {
+            setIsSyncing(true);
+            setIsBackingUpDrive(true);
+            try {
+              const confirmed = await executeGoogleDriveSyncWithMode('push', effectiveConfig, {
+                bypassBulkConfirm: true,
+              });
+              if (!confirmed.aborted) {
+                setSyncProgress({
+                  active: false,
+                  phase: 'done',
+                  stage: 'Push complete',
+                  current: activeLocalNotes.length,
+                  total: activeLocalNotes.length,
+                  percentage: 100,
+                  message: confirmed.summary,
+                });
+                showToast(confirmed.summary);
+              }
+            } finally {
+              setIsBackingUpDrive(false);
+              setIsSyncing(false);
+            }
+          };
+          setBulkDeletePrompt({
+            id: `bulk_${Date.now()}`,
+            target: 'Google Drive',
+            deleteCount: staleRemoteFiles.length,
+            mode: 'push',
+            summary: `Push Local → Drive will upload local changes and move ${staleRemoteFiles.length} stale note${
+              staleRemoteFiles.length === 1 ? '' : 's'
+            } in ${profileRemotePath} to Google Drive Trash.`,
+          });
+          return { summary: 'Awaiting confirmation before deleting stale Drive notes.', aborted: true };
+        }
+
+        // Force update / upload all dirty local notes
+        const backupRes = await backupNotesToGoogleDrive(
+          token,
+          notesRef.current,
+          backupRootId,
+          profileRemotePath,
+          p =>
+            setSyncProgress({
+              ...p,
+              active: true,
+              stage: `${prefix}${p.stage || 'Pushing notes to Drive…'}`,
+              percentage: scalePct(15 + Math.round(p.percentage * 0.65)),
+            })
+        );
+        if (backupRes.backedUpNotes.length > 0) {
+          await applyDriveBackupUpdates(backupRes.backedUpNotes);
+        }
+
+        let trashedRemote = 0;
+        if (staleRemoteFiles.length > 0) {
+          const trashRes = await trashDriveFilesBatch(
+            token,
+            staleRemoteFiles.map(r => r.id),
+            p =>
+              setSyncProgress({
+                ...p,
+                active: true,
+                stage: `${prefix}${p.stage || 'Cleaning stale Drive files…'}`,
+                percentage: scalePct(80 + Math.round(p.percentage * 0.18)),
+              })
+          );
+          trashedRemote = trashRes.trashedCount;
+        }
+
+        setLastDriveBackupAt(Date.now());
+        setDriveBackupError(null);
+        driveBackupFailureCountRef.current = 0;
+        driveBackupBackoffUntilRef.current = 0;
+
+        return {
+          summary: `Push Local → Drive complete: ${backupRes.backedUpNotes.length} uploaded/updated${
+            trashedRemote > 0 ? `, ${trashedRemote} stale removed` : ''
+          }.`,
+        };
+      }
+
+      if (mode === 'pull') {
+        const remoteIdSet = new Set(remoteEntries.map(r => r.id));
+        const remotePathSet = new Set(
+          remoteEntries.map(rf =>
+            makePathKey(rf.notebook, rf.name.replace(/\.(md|markdown|mdown|mkd)$/i, ''))
+          )
+        );
+        const staleLocalNotes = activeLocalNotes.filter(
+          n =>
+            !(n.driveBackupFileId && remoteIdSet.has(n.driveBackupFileId)) &&
+            !remotePathSet.has(makePathKey(n.notebook, n.title))
+        );
+
+        // Bulk-Delete Guardrail: pause & confirm if > 5 local notes would be deleted from IndexedDB
+        if (exceedsBulkDeleteThreshold(staleLocalNotes.length) && !options?.bypassBulkConfirm) {
+          setSyncPaused(true, { silent: true });
+          pendingBulkDeleteActionRef.current = async () => {
+            setIsSyncing(true);
+            setIsBackingUpDrive(true);
+            try {
+              const confirmed = await executeGoogleDriveSyncWithMode('pull', effectiveConfig, {
+                bypassBulkConfirm: true,
+              });
+              if (!confirmed.aborted) {
+                setSyncProgress({
+                  active: false,
+                  phase: 'done',
+                  stage: 'Pull complete',
+                  current: 1,
+                  total: 1,
+                  percentage: 100,
+                  message: confirmed.summary,
+                });
+                showToast(confirmed.summary);
+              }
+            } finally {
+              setIsBackingUpDrive(false);
+              setIsSyncing(false);
+            }
+          };
+          setBulkDeletePrompt({
+            id: `bulk_${Date.now()}`,
+            target: 'Local Vault',
+            deleteCount: staleLocalNotes.length,
+            mode: 'pull',
+            summary: `Pull Drive → Local matches ${remoteEntries.length} remote note(s) and is about to remove ${staleLocalNotes.length} local note(s) not present in ${profileRemotePath}.`,
+          });
+          return { summary: 'Awaiting confirmation before deleting local notes.', aborted: true };
+        }
+
+        const downloadedRemote = await downloadRemoteDriveBackupNotes(token, remoteEntries, p =>
+          setSyncProgress({
+            ...p,
+            active: true,
+            stage: `${prefix}${p.stage || 'Pulling Drive notes…'}`,
+            percentage: scalePct(15 + Math.round(p.percentage * 0.75)),
+          })
+        );
+
+        const remoteFolders = Array.from(new Set(downloadedRemote.map(n => n.notebook).filter(Boolean)));
+        if (remoteFolders.length > 0) {
+          await registerFoldersBatch(remoteFolders);
+        }
+
+        const noteMap = new Map<string, Note>(notesRef.current.map(n => [n.id, n]));
+        const changedIds = new Set<string>();
+        const deleteIds = new Set<string>();
+
+        for (const stale of staleLocalNotes) {
+          await saveNoteVersionSnapshot(activeDb, stale, 'pre-sync', false);
+          noteMap.delete(stale.id);
+          deleteIds.add(stale.id);
+        }
+
+        for (const rNote of downloadedRemote) {
+          const matchedLocal =
+            (rNote.driveBackupFileId ? localByDriveId.get(rNote.driveBackupFileId) : undefined) ||
+            localById.get(rNote.id) ||
+            localByPathKey.get(makePathKey(rNote.notebook, rNote.title));
+
+          if (matchedLocal) {
+            if (matchedLocal.content !== rNote.content || matchedLocal.title !== rNote.title) {
+              await saveNoteVersionSnapshot(activeDb, matchedLocal, 'pre-sync', false);
+            }
+            const merged: Note = {
+              ...matchedLocal,
+              ...rNote,
+              id: matchedLocal.id,
+              trash: false,
+              contentHash: await computeNoteContentHash(rNote.content),
+            };
+            noteMap.set(merged.id, merged);
+            changedIds.add(merged.id);
+          } else {
+            const withHash: Note = {
+              ...rNote,
+              contentHash: await computeNoteContentHash(rNote.content),
+            };
+            noteMap.set(withHash.id, withHash);
+            changedIds.add(withHash.id);
+          }
+        }
+
+        if (activeDb && (changedIds.size > 0 || deleteIds.size > 0)) {
+          const tx = activeDb.transaction('notes', 'readwrite');
+          for (const id of changedIds) {
+            const item = noteMap.get(id);
+            if (item) await tx.store.put(item);
+          }
+          for (const id of deleteIds) {
+            await tx.store.delete(id);
+          }
+          await tx.done;
+        }
+
+        const nextNotes = Array.from(noteMap.values());
+        notesRef.current = nextNotes;
+        setNotes(nextNotes);
+        if (deleteIds.size > 0) {
+          setOpenTabs(prev => prev.filter(id => !deleteIds.has(id)));
+          if (deleteIds.has(activeNoteIdRef.current)) {
+            const fallback = nextNotes.find(n => !n.trash) || nextNotes[0];
+            setActiveNoteId(fallback ? fallback.id : '');
+          }
+        }
+        setLastDriveBackupAt(Date.now());
+        setDriveBackupError(null);
+        return {
+          summary: `Pull Drive → Local complete: synced ${downloadedRemote.length} remote note(s)${
+            staleLocalNotes.length > 0 ? `, removed ${staleLocalNotes.length} local note(s)` : ''
+          }.`,
+        };
+      }
+
+      // Default mode === 'merge' (Two-Way Additive Merge with Conflict Copies)
+      const entriesToFetch = remoteEntries.filter(rf => {
+        const local = findMatchingLocal(rf);
+        if (!local) return true;
+        const remoteModMs = rf.modifiedTime ? new Date(rf.modifiedTime).getTime() : 0;
+        if (local.driveBackupFileId === rf.id && local.lastBackedUpAt && remoteModMs <= local.lastBackedUpAt + 2000) {
+          return false;
+        }
+        return true;
+      });
+
+      const downloadedRemote = await downloadRemoteDriveBackupNotes(token, entriesToFetch, p =>
+        setSyncProgress({
+          ...p,
+          active: true,
+          stage: `${prefix}${p.stage || 'Merging remote changes…'}`,
+          percentage: scalePct(15 + Math.round(p.percentage * 0.4)),
+        })
+      );
+
+      const noteMap = new Map<string, Note>(notesRef.current.map(n => [n.id, n]));
+      const changedIds = new Set<string>();
+      const addedFolders = new Set<string>();
+      let pulledCount = 0;
+      let conflictCount = 0;
+
+      for (const rNote of downloadedRemote) {
+        if (rNote.notebook) addedFolders.add(rNote.notebook);
+        const matchedLocal =
+          (rNote.driveBackupFileId ? localByDriveId.get(rNote.driveBackupFileId) : undefined) ||
+          localById.get(rNote.id) ||
+          localByPathKey.get(makePathKey(rNote.notebook, rNote.title));
+
+        if (!matchedLocal) {
+          const withHash: Note = {
+            ...rNote,
+            contentHash: await computeNoteContentHash(rNote.content),
+          };
+          noteMap.set(withHash.id, withHash);
+          changedIds.add(withHash.id);
+          pulledCount++;
+          continue;
+        }
+
+        const localDirty =
+          Boolean(matchedLocal.lastBackedUpAt) && matchedLocal.updatedAt > (matchedLocal.lastBackedUpAt || 0) + 2000;
+        const contentDiffers =
+          matchedLocal.content.trim() !== rNote.content.trim() ||
+          matchedLocal.title.trim() !== rNote.title.trim();
+
+        if (!contentDiffers) {
+          const linked: Note = {
+            ...matchedLocal,
+            driveBackupFileId: rNote.driveBackupFileId,
+            lastBackedUpAt: Math.max(matchedLocal.lastBackedUpAt || 0, rNote.lastBackedUpAt || Date.now()),
+          };
+          noteMap.set(linked.id, linked);
+          changedIds.add(linked.id);
+          continue;
+        }
+
+        if (!localDirty) {
+          // Remote is newer and local had no pending unbacked edits
+          await saveNoteVersionSnapshot(activeDb, matchedLocal, 'pre-sync', false);
+          const updatedLocal: Note = {
+            ...matchedLocal,
+            ...rNote,
+            id: matchedLocal.id,
+            rev: Math.max(matchedLocal.rev + 1, rNote.rev),
+            contentHash: await computeNoteContentHash(rNote.content),
+          };
+          noteMap.set(updatedLocal.id, updatedLocal);
+          changedIds.add(updatedLocal.id);
+          pulledCount++;
+        } else {
+          // Both changed -> resolve winner by (rev, updatedAt) and preserve loser as Conflict copy
+          const remoteWins =
+            rNote.rev > matchedLocal.rev ||
+            (rNote.rev === matchedLocal.rev && rNote.updatedAt > matchedLocal.updatedAt);
+
+          await saveNoteVersionSnapshot(activeDb, matchedLocal, 'pre-sync', false);
+          const conflictId = `${matchedLocal.id}_conflict_${Date.now().toString(36)}`;
+          if (remoteWins) {
+            const conflictCopy: Note = {
+              ...matchedLocal,
+              id: conflictId,
+              title: `${matchedLocal.title} (Conflict)`,
+              driveBackupFileId: undefined,
+              lastBackedUpAt: undefined,
+              rev: 1,
+              updatedAt: Date.now(),
+            };
+            const winningLocal: Note = {
+              ...matchedLocal,
+              ...rNote,
+              id: matchedLocal.id,
+              rev: Math.max(matchedLocal.rev, rNote.rev) + 1,
+              contentHash: await computeNoteContentHash(rNote.content),
+            };
+            noteMap.set(conflictCopy.id, conflictCopy);
+            noteMap.set(winningLocal.id, winningLocal);
+            changedIds.add(conflictCopy.id);
+            changedIds.add(winningLocal.id);
+            pulledCount++;
+          } else {
+            const conflictCopy: Note = {
+              ...rNote,
+              id: conflictId,
+              title: `${rNote.title} (Conflict)`,
+              driveBackupFileId: undefined,
+              lastBackedUpAt: undefined,
+              rev: 1,
+              updatedAt: Date.now(),
+              contentHash: await computeNoteContentHash(rNote.content),
+            };
+            noteMap.set(conflictCopy.id, conflictCopy);
+            changedIds.add(conflictCopy.id);
+          }
+          conflictCount++;
+        }
+      }
+
+      if (addedFolders.size > 0) {
+        await registerFoldersBatch(Array.from(addedFolders));
+      }
+
+      if (activeDb && changedIds.size > 0) {
+        const tx = activeDb.transaction('notes', 'readwrite');
+        for (const id of changedIds) {
+          const item = noteMap.get(id);
+          if (item) await tx.store.put(item);
+        }
+        await tx.done;
+        const nextNotes = Array.from(noteMap.values());
+        notesRef.current = nextNotes;
+        setNotes(nextNotes);
+      }
+
+      const uploadRes = await backupNotesToGoogleDrive(
+        token,
+        notesRef.current,
+        backupRootId,
+        profileRemotePath,
+        p =>
+          setSyncProgress({
+            ...p,
+            active: true,
+            stage: `${prefix}${p.stage || 'Uploading local changes…'}`,
+            percentage: scalePct(55 + Math.round(p.percentage * 0.43)),
+          })
+      );
+
+      if (uploadRes.backedUpNotes.length > 0) {
+        await applyDriveBackupUpdates(uploadRes.backedUpNotes);
+      }
+
+      setLastDriveBackupAt(Date.now());
+      setDriveBackupError(null);
+      driveBackupFailureCountRef.current = 0;
+      driveBackupBackoffUntilRef.current = 0;
+
+      return {
+        summary: `Two-Way Merge complete (${profileRemotePath}): ${uploadRes.backedUpNotes.length} uploaded, ${pulledCount} pulled${
+          conflictCount > 0 ? `, ${conflictCount} conflict copy created` : ''
+        }.`,
+      };
+    },
+    [db, applyDriveBackupUpdates, registerFoldersBatch, setSyncPaused, showToast]
+  );
+
+  const restoreFromGoogleDriveForEmptyVault = useCallback(async () => {
+    setEmptyVaultPrompt(null);
+    setSyncPaused(false, { silent: true });
+    const cfg = syncConfigRef.current;
+    const profileId = activeProfileIdRef.current;
+    const effectiveConfig: SyncConfig = {
+      ...cfg,
+      rootBackupFolder: resolveBackupRootFolderName(cfg),
+      profileSlug: activeProfileRef.current.slug,
+      gdriveAccessToken:
+        cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', profileId) || undefined,
+    };
+    setIsSyncing(true);
+    setIsBackingUpDrive(true);
+    try {
+      const res = await executeGoogleDriveSyncWithMode('pull', effectiveConfig, {
+        bypassBulkConfirm: true,
+      });
+      if (!res.aborted) {
+        setSyncProgress({
+          active: false,
+          phase: 'done',
+          stage: 'Restore complete',
+          current: 1,
+          total: 1,
+          percentage: 100,
+          message: res.summary,
+        });
+        showToast(res.summary);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to restore notes from Google Drive.';
+      setSyncProgress({
+        active: false,
+        phase: 'error',
+        stage: 'Restore failed',
+        current: 0,
+        total: 0,
+        percentage: 0,
+        message: msg,
+      });
+      showToast(msg, 'info');
+    } finally {
+      setIsBackingUpDrive(false);
+      setIsSyncing(false);
+    }
+  }, [executeGoogleDriveSyncWithMode, setSyncPaused, showToast]);
+
   // Multi-cloud sync execution + optional Secondary Mirror Backup
   const triggerSync = useCallback(async () => {
     const cfg = syncConfigRef.current;
+    const profileId = activeProfileIdRef.current;
+    const profileSlug = activeProfileRef.current.slug;
+    const syncMode = getEffectiveSyncMode(cfg);
     const activeNotes = notesRef.current.filter(n => !n.trash);
     const total = activeNotes.length;
 
     const effectiveConfig: SyncConfig = {
       ...cfg,
-      gdriveAccessToken: cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive') || undefined,
+      rootBackupFolder: resolveBackupRootFolderName(cfg),
+      profileSlug,
+      syncMode,
+      gdriveAccessToken:
+        cfg.gdriveAccessToken?.trim() || getPersistedOAuthToken('gdrive', profileId) || undefined,
       oneDriveAccessToken:
-        cfg.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive') || undefined,
+        cfg.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', profileId) || undefined,
       dropboxAccessToken:
-        cfg.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox') || undefined,
+        cfg.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', profileId) || undefined,
     };
 
     const targets: SyncConfig['target'][] = [effectiveConfig.target];
@@ -2201,9 +2961,19 @@ export function useNotesVault() {
       targets.push(effectiveConfig.secondaryTarget);
     }
 
-    // Fast path: single non-E2EE Google Drive target uses incremental NoteNotes_Backup sync
-    if (targets.length === 1 && targets[0] === 'gdrive' && !effectiveConfig.e2eeEnabled) {
-      await backupToGoogleDrive(effectiveConfig.gdriveAccessToken);
+    // Empty-Vault Protection when primary non-local target would sync empty vault
+    if (
+      isActiveLocalVaultEmpty(notesRef.current) &&
+      syncMode !== 'pull' &&
+      targets.some(t => t !== 'local' && t !== 'none')
+    ) {
+      setSyncPaused(true, { silent: true });
+      setEmptyVaultPrompt({
+        id: `empty_${Date.now()}`,
+        mode: syncMode,
+        reason:
+          'Your local vault has 0 active notes. To prevent wiping cloud backups, background sync was paused.',
+      });
       return;
     }
 
@@ -2217,7 +2987,7 @@ export function useNotesVault() {
       percentage: total === 0 ? 100 : 4,
       message:
         total === 0
-          ? 'Nothing to sync.'
+          ? 'Checking remote vault…'
           : targets.length > 1
           ? `Preparing dual sync (${targets[0]} + ${targets[1]})…`
           : `Preparing ${total} note(s) for sync…`,
@@ -2232,23 +3002,21 @@ export function useNotesVault() {
         const spanPct = Math.round(100 / targets.length);
 
         if (target === 'gdrive' && !effectiveConfig.e2eeEnabled) {
-          const gRes = await backupNotesToDrive({
-            tokenOverride: effectiveConfig.gdriveAccessToken,
-            silent: true,
-            onProgress: (p) => {
-              const scaled = basePct + Math.round((p.percentage / 100) * spanPct);
-              setSyncProgress({
-                ...p,
-                active: true,
-                stage:
-                  targets.length > 1
-                    ? `[${tIdx + 1}/${targets.length}] Google Drive Backup…`
-                    : p.stage,
-                percentage: Math.min(99, scaled),
-              });
-            },
-          });
-          syncedLabels.push(`Google Drive (${gRes.backedUpCount} updated)`);
+          setIsBackingUpDrive(true);
+          try {
+            const gRes = await executeGoogleDriveSyncWithMode(syncMode, effectiveConfig, {
+              spanBasePct: basePct,
+              spanPct,
+              labelPrefix: targets.length > 1 ? `[${tIdx + 1}/${targets.length}]` : '',
+            });
+            if (gRes.aborted) {
+              setSyncProgress(IDLE_SYNC_PROGRESS);
+              return;
+            }
+            syncedLabels.push(gRes.summary);
+          } finally {
+            setIsBackingUpDrive(false);
+          }
           continue;
         }
 
@@ -2360,12 +3128,37 @@ export function useNotesVault() {
           }
         }
 
+        if (target !== 'firebase') {
+          const manifestPayload = {
+            profileId,
+            profileSlug,
+            rootBackupFolder: resolveBackupRootFolderName(runConfig),
+            updatedAt: Date.now(),
+            noteCount: activeNotes.length,
+            files: activeNotes.map(n => ({
+              id: n.id,
+              title: n.title,
+              notebook: n.notebook,
+              updatedAt: n.updatedAt,
+              rev: n.rev,
+            })),
+          };
+          await adapter.uploadFile(runConfig, {
+            path: 'manifest.json',
+            content: JSON.stringify(manifestPayload, null, 2),
+            updatedAt: Date.now(),
+            rev: '1',
+          });
+        }
+
         syncedLabels.push(adapter.name);
       }
 
       const summary =
-        syncedLabels.length > 1
-          ? `Synced ${total} note(s) to ${syncedLabels[0]} + mirrored to ${syncedLabels[1]}.`
+        syncedLabels.length === 1 && targets[0] === 'gdrive' && !effectiveConfig.e2eeEnabled
+          ? syncedLabels[0]
+          : syncedLabels.length > 1
+          ? `Synced ${total} note(s) (${syncedLabels.join(' + ')}).`
           : `Synced ${total} note(s) to ${syncedLabels[0] || 'sync target'}.`;
 
       setSyncProgress({
@@ -2394,7 +3187,83 @@ export function useNotesVault() {
     } finally {
       setIsSyncing(false);
     }
-  }, [importNotesBatch, backupToGoogleDrive, backupNotesToDrive, showToast]);
+  }, [importNotesBatch, executeGoogleDriveSyncWithMode, setSyncPaused, showToast]);
+
+  const safeResetVaultForFreshImport = useCallback(async (): Promise<{
+    exportedCount: number;
+    backupFilename: string;
+  }> => {
+    // Step 1: Automatically pause cloud sync immediately so Google Drive is untouched
+    setSyncPaused(true, { silent: true });
+
+    // Step 2: Export an automatic emergency .zip backup of current vault
+    const currentNotes = notesRef.current;
+    const now = new Date();
+    const pad = (n: number) => n.toString().padStart(2, '0');
+    const backupFilename = `NoteNotes_Emergency_Backup_${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(
+      now.getDate()
+    )}_${pad(now.getHours())}${pad(now.getMinutes())}.zip`;
+
+    const blob = await exportVaultZip(currentNotes);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = backupFilename;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+
+    // Step 3: Cleanly wipe local IndexedDB vault, versions, images, and quick cache
+    for (const timer of versionTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    versionTimersRef.current.clear();
+    for (const timer of contentHashTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    contentHashTimersRef.current.clear();
+    dirtyVersionNoteIdsRef.current.clear();
+    versionBaselineRef.current.clear();
+    wordCountCacheRef.current.clear();
+    wikilinkCacheRef.current.clear();
+
+    const activeDb = dbRef.current || db;
+    if (activeDb) {
+      const tx = activeDb.transaction(['notes', 'note_versions', 'config'], 'readwrite');
+      await tx.objectStore('notes').clear();
+      await tx.objectStore('note_versions').clear();
+      await tx.objectStore('config').put([], 'customNotebooks');
+      await (
+        tx.objectStore('config') as unknown as { put: (val: unknown, key: string) => Promise<unknown> }
+      ).put(true, 'vaultInitialized');
+      await tx.done;
+    }
+
+    await clearAllStoredImages();
+    clearProfileQuickCache(activeProfileIdRef.current);
+    updateProfileNoteCount(activeProfileIdRef.current, 0);
+    setProfiles(listProfiles());
+
+    notesRef.current = [];
+    setNotes([]);
+    setCustomNotebooks([]);
+    setOpenTabs([]);
+    setActiveNoteId('');
+    setSelectedNotebook(null);
+    setSelectedTag(null);
+    setViewFilter('all');
+    setSearchQuery('');
+    setDriveBackupError(null);
+
+    // Step 4: Close options modal and immediately open Universal Importer
+    setIsOptionsModalOpen(false);
+    setIsImportAppsModalOpen(true);
+    showToast('Cloud sync paused, emergency .zip downloaded, and local vault cleared. Ready to import.');
+
+    return {
+      exportedCount: currentNotes.length,
+      backupFilename,
+    };
+  }, [db, setSyncPaused, showToast]);
 
   // Unified Joplin-style explicit manual Cloud Drive directory importer (folders + .md files)
   const importCloudDriveDirectory = useCallback(
@@ -2430,7 +3299,7 @@ export function useNotesVault() {
           let token =
             tokenOverride?.trim() ||
             syncConfig.gdriveAccessToken?.trim() ||
-            getPersistedOAuthToken('gdrive') ||
+            getPersistedOAuthToken('gdrive', activeProfileIdRef.current) ||
             getGoogleDriveAccessToken('full') ||
             (await fetchGoogleDriveToken(!currentUser, 'full'));
 
@@ -2447,7 +3316,7 @@ export function useNotesVault() {
           const token =
             tokenOverride?.trim() ||
             syncConfig.oneDriveAccessToken?.trim() ||
-            getPersistedOAuthToken('onedrive');
+            getPersistedOAuthToken('onedrive', activeProfileIdRef.current);
           if (!token) {
             throw new Error('Enter or grab a OneDrive access token before scanning folders.');
           }
@@ -2460,7 +3329,7 @@ export function useNotesVault() {
           const token =
             tokenOverride?.trim() ||
             syncConfig.dropboxAccessToken?.trim() ||
-            getPersistedOAuthToken('dropbox');
+            getPersistedOAuthToken('dropbox', activeProfileIdRef.current);
           if (!token) {
             throw new Error('Enter or grab a Dropbox access token before scanning folders.');
           }
@@ -2878,6 +3747,15 @@ export function useNotesVault() {
       };
     }
 
+    if (syncPaused) {
+      return {
+        state: 'paused',
+        pendingCount,
+        label: pendingCount > 0 ? `Sync Paused (${pendingCount} local)` : 'Sync Paused',
+        lastRunAt: lastDriveBackupAt ?? undefined,
+      };
+    }
+
     if (driveBackupError) {
       return {
         state: 'error',
@@ -2907,11 +3785,359 @@ export function useNotesVault() {
     return {
       state: 'idle',
       pendingCount,
-      label: 'Drive Backup: Ready',
+      label: `Drive Backup (${activeProfile.slug}): Ready`,
     };
-  }, [notes, isBackingUpDrive, driveBackupError, syncConfig.autoBackupDriveEdits, syncConfig.driveBackupFolderId, lastDriveBackupAt]);
+  }, [notes, isBackingUpDrive, syncPaused, driveBackupError, syncConfig.autoBackupDriveEdits, syncConfig.driveBackupFolderId, lastDriveBackupAt, activeProfile.slug]);
+
+  const flushAndClearTimersForProfileSwitch = useCallback(async () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('notenotes:flush-editor'));
+      await new Promise<void>(resolve => setTimeout(resolve, 45));
+    }
+
+    for (const timer of versionTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    versionTimersRef.current.clear();
+
+    for (const timer of contentHashTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    contentHashTimersRef.current.clear();
+
+    if (autoDriveBackupTimerRef.current) {
+      clearTimeout(autoDriveBackupTimerRef.current);
+      autoDriveBackupTimerRef.current = null;
+    }
+
+    dirtyVersionNoteIdsRef.current.clear();
+    versionBaselineRef.current.clear();
+    wordCountCacheRef.current.clear();
+    wikilinkCacheRef.current.clear();
+  }, []);
+
+  const switchProfile = useCallback(
+    async (targetProfileId: string): Promise<boolean> => {
+      if (targetProfileId === activeProfileIdRef.current) {
+        return true;
+      }
+
+      const targetProfile = listProfiles().find(p => p.id === targetProfileId);
+      if (!targetProfile) return false;
+
+      const previousProfileId = activeProfileIdRef.current;
+
+      // Flush pending draft edits and wait for DB put to settle before closing old DB
+      await flushAndClearTimersForProfileSwitch();
+
+      // Snapshot previous profile quick cache + note count
+      writeProfileQuickCache(previousProfileId, {
+        notes: notesRef.current,
+        activeNoteId: activeNoteIdRef.current,
+        openTabs,
+        customNotebooks,
+        editorPrefs: editorPrefsRef.current,
+      });
+      updateProfileNoteCount(
+        previousProfileId,
+        notesRef.current.filter(n => !n.trash).length
+      );
+
+      // Pause background sync during transition to prevent cross-vault writes
+      syncPausedRef.current = true;
+      setSyncPausedState(true);
+
+      // Close active DB before switching
+      closeProfileDatabase(dbRef.current);
+      dbRef.current = null;
+      setDb(null);
+
+      // Activate target profile
+      setActiveProfileId(targetProfile.id);
+      activeProfileIdRef.current = targetProfile.id;
+      activeProfileRef.current = targetProfile;
+      setActiveProfileIdState(targetProfile.id);
+
+      // Reset transient UI state & open tabs
+      setSelectedNotebook(null);
+      setSelectedTag(null);
+      setViewFilter('all');
+      setSearchQuery('');
+      setDriveBackupError(null);
+      setLastDriveBackupAt(null);
+      setBulkDeletePrompt(null);
+      pendingBulkDeleteActionRef.current = null;
+      setEmptyVaultPrompt(null);
+      setSyncProgress(IDLE_SYNC_PROGRESS);
+      setIsHistoryDrawerOpen(false);
+      setIsNotePropertiesOpen(false);
+      setIsFindReplaceOpen(false);
+
+      // Hydrate quick cache immediately for <100ms UI switch
+      const cachedTarget = readProfileQuickCache(targetProfile.id);
+      const cachedNotes = cachedTarget?.notes || [];
+      const cachedTabs = cachedTarget?.openTabs || [];
+      if (cachedTarget && cachedNotes.length > 0) {
+        const migratedCached = cachedNotes.map(n => ({
+          ...n,
+          notebook: migrateInboxNotebookPath(n.notebook),
+        }));
+        notesRef.current = migratedCached;
+        setNotes(migratedCached);
+        setOpenTabs(
+          cachedTabs.length > 0
+            ? cachedTabs
+            : [migratedCached[0].id]
+        );
+        setActiveNoteId(cachedTarget.activeNoteId || migratedCached[0].id);
+        setCustomNotebooks(cachedTarget.customNotebooks || []);
+        if (cachedTarget.editorPrefs) {
+          setEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...cachedTarget.editorPrefs });
+        }
+      } else {
+        notesRef.current = [];
+        setNotes([]);
+        setOpenTabs([]);
+        setActiveNoteId('');
+        setCustomNotebooks([]);
+      }
+
+      // Load target profile IndexedDB, imageStore, OAuth tokens, and config
+      await loadProfileVault(targetProfile.id);
+      showToast(`Switched to "${targetProfile.name}" vault (${targetProfile.slug})`);
+      return true;
+    },
+    [customNotebooks, flushAndClearTimersForProfileSwitch, loadProfileVault, openTabs, showToast]
+  );
+
+  const createNewProfile = useCallback(
+    async (opts: {
+      name: string;
+      slug?: string;
+      color?: ProfileColorId;
+      pin?: string;
+      switchImmediately?: boolean;
+    }): Promise<VaultProfile> => {
+      let profile = createProfileRecord({
+        name: opts.name,
+        slug: opts.slug,
+        color: opts.color,
+      });
+
+      if (opts.pin?.trim()) {
+        const pinHash = await hashProfilePin(profile.id, opts.pin.trim());
+        if (pinHash) {
+          profile = updateProfileRecord(profile.id, { pinHash }) || { ...profile, pinHash };
+        }
+      }
+
+      await seedEmptyProfileVault(profile);
+
+      setProfiles(listProfiles());
+      if (opts.switchImmediately !== false) {
+        await switchProfile(profile.id);
+      } else {
+        showToast(`Created isolated vault "${profile.name}"`);
+      }
+      return profile;
+    },
+    [showToast, switchProfile]
+  );
+
+  const cloneActiveProfile = useCallback(
+    async (opts: {
+      name: string;
+      slug?: string;
+      color?: ProfileColorId;
+      pin?: string;
+      switchImmediately?: boolean;
+    }): Promise<VaultProfile> => {
+      await flushAndClearTimersForProfileSwitch();
+      const sourceProfile = activeProfileRef.current;
+      let targetProfile = createProfileRecord({
+        name: opts.name,
+        slug: opts.slug,
+        color: opts.color || sourceProfile.color,
+      });
+
+      if (opts.pin?.trim()) {
+        const pinHash = await hashProfilePin(targetProfile.id, opts.pin.trim());
+        if (pinHash) {
+          targetProfile =
+            updateProfileRecord(targetProfile.id, { pinHash }) || { ...targetProfile, pinHash };
+        }
+      }
+
+      const cloned = await cloneProfileVault(sourceProfile.id, targetProfile, dbRef.current);
+      setProfiles(listProfiles());
+
+      if (opts.switchImmediately !== false) {
+        await switchProfile(targetProfile.id);
+        showToast(
+          `Cloned ${cloned.noteCount} note(s) into "${targetProfile.name}" (sync paused for safety)`
+        );
+      } else {
+        showToast(
+          `Cloned ${cloned.noteCount} note(s) into isolated vault "${targetProfile.name}"`
+        );
+      }
+      return targetProfile;
+    },
+    [flushAndClearTimersForProfileSwitch, showToast, switchProfile]
+  );
+
+  const updateProfileDetails = useCallback(
+    async (
+      profileId: string,
+      updates: { name?: string; color?: ProfileColorId; newPin?: string; clearPin?: boolean }
+    ) => {
+      let pinHashUpdate: string | undefined;
+      if (updates.clearPin) {
+        pinHashUpdate = undefined;
+      } else if (updates.newPin?.trim()) {
+        pinHashUpdate = await hashProfilePin(profileId, updates.newPin.trim());
+      }
+
+      const patch: Partial<Omit<VaultProfile, 'id' | 'createdAt'>> = {};
+      if (updates.name !== undefined) patch.name = updates.name.trim();
+      if (updates.color !== undefined) patch.color = updates.color;
+      if (updates.clearPin) patch.pinHash = undefined;
+      else if (pinHashUpdate !== undefined) patch.pinHash = pinHashUpdate;
+
+      updateProfileRecord(profileId, patch);
+      setProfiles(listProfiles());
+      showToast('Vault profile updated');
+    },
+    [showToast]
+  );
+
+  const deleteProfile = useCallback(
+    async (targetProfileId: string): Promise<boolean> => {
+      const all = listProfiles();
+      if (all.length <= 1) {
+        showToast('Cannot delete the last remaining vault profile', 'info');
+        return false;
+      }
+
+      const target = all.find(p => p.id === targetProfileId);
+      if (!target) return false;
+
+      if (targetProfileId === activeProfileIdRef.current) {
+        const fallback = all.find(p => p.id !== targetProfileId);
+        if (!fallback) return false;
+        await switchProfile(fallback.id);
+      }
+
+      await deleteProfileVaultStorage(targetProfileId);
+      removeProfileFromRegistry(targetProfileId);
+      setProfiles(listProfiles());
+      showToast(`Deleted local vault "${target.name}" (cloud backups left untouched)`, 'info');
+      return true;
+    },
+    [showToast, switchProfile]
+  );
+
+  const triggerSyncRef = useRef<() => Promise<void>>(triggerSync);
+  triggerSyncRef.current = triggerSync;
+
+  const applyExternalNoteUpdate = useCallback(
+    (incomingNote: Note, targetProfileId?: string) => {
+      if (targetProfileId && targetProfileId !== activeProfileIdRef.current) {
+        return;
+      }
+
+      const existing = notesRef.current.find(n => n.id === incomingNote.id);
+      if (
+        existing &&
+        existing.rev === incomingNote.rev &&
+        existing.updatedAt >= incomingNote.updatedAt &&
+        existing.content === incomingNote.content &&
+        existing.title === incomingNote.title
+      ) {
+        return;
+      }
+
+      versionBaselineRef.current.set(incomingNote.id, {
+        title: incomingNote.title,
+        content: incomingNote.content,
+      });
+
+      setNotes(prev => {
+        const idx = prev.findIndex(n => n.id === incomingNote.id);
+        let nextList: Note[];
+        if (idx >= 0) {
+          nextList = [...prev];
+          nextList[idx] = incomingNote;
+        } else {
+          nextList = [incomingNote, ...prev];
+        }
+        notesRef.current = nextList;
+        return nextList;
+      });
+
+      if (incomingNote.notebook) {
+        setCustomNotebooks(prev => {
+          if (prev.includes(incomingNote.notebook)) return prev;
+          return [...prev, incomingNote.notebook].sort();
+        });
+      }
+
+      if (syncConfigRef.current.autoBackupDriveEdits && !incomingNote.trash) {
+        scheduleAutoDriveBackupRef.current();
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const api = getElectronDesktopBridge();
+    const unsubTraySync = api?.onTraySyncNow?.(() => {
+      void triggerSyncRef.current();
+    });
+    const unsubExternal = api?.onVaultExternalUpdate?.((payload: VaultExternalUpdatePayload) => {
+      if (payload?.note) {
+        applyExternalNoteUpdate(payload.note, payload.profileId);
+        showToast(`Quick note saved: "${payload.note.title}"`);
+      }
+    });
+
+    let channel: BroadcastChannel | null = null;
+    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(VAULT_SYNC_BROADCAST_CHANNEL);
+        channel.onmessage = (event: MessageEvent) => {
+          const data = event.data as { type?: string; payload?: VaultExternalUpdatePayload } | null;
+          if (data?.type === 'vault:note-external-update' && data.payload?.note) {
+            applyExternalNoteUpdate(data.payload.note, data.payload.profileId);
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
+    return () => {
+      unsubTraySync?.();
+      unsubExternal?.();
+      try {
+        channel?.close();
+      } catch {
+        // Ignore close errors
+      }
+    };
+  }, [applyExternalNoteUpdate, showToast]);
 
   return {
+    profiles,
+    activeProfile,
+    activeProfileId,
+    isProfileModalOpen,
+    setIsProfileModalOpen,
+    switchProfile,
+    createNewProfile,
+    cloneActiveProfile,
+    updateProfileDetails,
+    deleteProfile,
     notes,
     activeNote,
     activeNoteId,
@@ -2920,6 +4146,17 @@ export function useNotesVault() {
     setOpenTabs,
     syncConfig,
     updateSyncConfig,
+    syncPaused,
+    setSyncPaused,
+    toggleSyncPaused,
+    bulkDeletePrompt,
+    approveBulkDeletePrompt,
+    cancelBulkDeletePrompt,
+    emptyVaultPrompt,
+    restoreFromGoogleDriveForEmptyVault,
+    pauseSyncFromEmptyVaultPrompt,
+    dismissEmptyVaultPrompt,
+    safeResetVaultForFreshImport,
     triggerSync,
     backupToGoogleDrive,
     createDatedDriveSnapshot,
@@ -3007,6 +4244,7 @@ export function useNotesVault() {
     importFromOtherApps,
     exportSingleNoteMarkdown,
     exportSingleNoteHtml,
+    applyExternalNoteUpdate,
     allTasks,
     toggleTaskInNote,
     outgoingWikilinks,
