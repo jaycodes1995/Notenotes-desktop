@@ -36,15 +36,15 @@ export default function App() {
         onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
         onCreateNotebook={vault.createNotebook} onRenameNotebook={vault.renameNotebook} onDeleteNotebook={vault.deleteNotebook}
         onEmptyTrash={vault.emptyTrash} onImportMarkdownFiles={vault.importMarkdownFiles}
-        onOpenSyncModal={() => vault.setIsSyncModalOpen(true)} onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
-        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)} onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)}
-        onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)} onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)}
+        onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
+        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)} onOpenOptionsModal={vault.openOptionsModal}
+        onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)}
         onTriggerSync={() => void vault.triggerSync()} isSyncing={vault.isSyncing} syncProgress={vault.syncProgress}
         onDismissSyncProgress={vault.dismissSyncProgress} driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
         syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused} shortcuts={vault.shortcuts} notes={vault.notes}
         profiles={vault.profiles} activeProfile={vault.activeProfile} onSelectProfile={handleSidebarSelectProfile}
         onOpenProfileModal={() => vault.setIsProfileModalOpen(true)} onOpenQuickNote={handleOpenQuickNote}
-        nextAutoSyncAt={vault.nextAutoSyncAt} width={widths.sidebarWidth}
+        nextAutoSyncAt={vault.nextAutoSyncAt} lastNotebookPath={vault.lastNotebookForProfile} width={widths.sidebarWidth}
       />
       {vault.isSidebarOpen && (
         <ResizeHandle
@@ -72,10 +72,10 @@ export default function App() {
         onToggleSidebar={() => vault.setIsSidebarOpen(!vault.isSidebarOpen)}
         isInspectorOpen={vault.isInspectorOpen} onToggleInspector={() => vault.setIsInspectorOpen(!vault.isInspectorOpen)}
         onToggleTask={vault.toggleTaskInNote} onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
-        onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)} onOpenSyncModal={() => vault.setIsSyncModalOpen(true)}
+        onOpenOptionsModal={vault.openOptionsModal}
         onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)} onOpenHistoryDrawer={() => vault.setIsHistoryDrawerOpen(true)}
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty} driveBackupStatus={vault.driveBackupStatus}
-        syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
+        syncConfig={vault.syncConfig} syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
         editorMode={vault.editorMode} setEditorMode={vault.setEditorMode} jumpToHeadingRequest={jumpToHeadingRequest}
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs} shortcuts={vault.shortcuts}

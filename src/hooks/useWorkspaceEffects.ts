@@ -76,7 +76,13 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
         'app.toggleNoteList': () => vault.setIsNoteListOpen(p => !p),
         'app.toggleInspector': () => vault.setIsInspectorOpen(p => !p),
         'app.cycleLayout': () => vault.cycleEditorMode(),
-        'app.openOptions': () => vault.setIsOptionsModalOpen(p => !p),
+        'app.openOptions': () => {
+          if (vault.isOptionsModalOpen) {
+            vault.setIsOptionsModalOpen(false);
+          } else {
+            vault.openOptionsModal('options');
+          }
+        },
         'app.openQuickNote': () => handleOpenQuickNote(),
         'note.newNote': () => vault.createNote('Untitled Note', undefined, '', false),
         'note.newTodo': () => vault.createNote('Untitled To-do', undefined, '', true),

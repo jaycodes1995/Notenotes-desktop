@@ -149,7 +149,7 @@ export interface VaultProfile {
 }
 
 export type SyncTargetType = 'local' | 'gdrive' | 'onedrive' | 'dropbox' | 'webdav' | 's3' | 'firebase' | 'none';
-export type SyncMode = 'merge' | 'push' | 'pull';
+export type SyncMode = 'push' | 'pull';
 
 export interface SyncConfig {
   target: SyncTargetType;
@@ -255,4 +255,6 @@ export interface CloudDirectoryImportSummary {
   scannedSubfoldersCount: number;
   skippedItems: ImportSkippedItem[];
 }
+
+export type OptionsModalTab = 'options' | 'hotkeys' | 'snippets' | 'sync' | 'import';
 

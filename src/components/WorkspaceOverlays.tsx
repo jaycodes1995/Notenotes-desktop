@@ -17,11 +17,9 @@ import { AvailableAppUpdate, checkForUpdatesSilent } from '../lib/updater';
 import { verifyProfilePin } from '../services/profileManager';
 import { CommandPalette } from './CommandPalette';
 import { TaskAggregatorModal } from './TaskAggregatorModal';
-import { SyncSettingsModal } from './SyncSettingsModal';
 import { VaultStatsModal } from './VaultStatsModal';
 import { JoplinOptionsModal } from './JoplinOptionsModal';
 import { NotePropertiesModal } from './NotePropertiesModal';
-import { ImportAppsModal } from './ImportAppsModal';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 import { ProfileSwitcherModal } from './ProfileSwitcherModal';
 import { QuickNoteMiniWindow } from './QuickNoteMiniWindow';
@@ -99,8 +97,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)}
         onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
-        onOpenOptionsModal={() => vault.setIsOptionsModalOpen(true)}
-        onOpenSyncModal={() => vault.setIsSyncModalOpen(true)}
+        onOpenOptionsModal={vault.openOptionsModal}
       />
       <TaskAggregatorModal
         isOpen={vault.isTaskModalOpen}
@@ -132,6 +129,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
       />
       <JoplinOptionsModal
         isOpen={vault.isOptionsModalOpen}
+        initialTab={vault.optionsModalTab}
+        onTabChange={vault.setOptionsModalTab}
         onClose={() => vault.setIsOptionsModalOpen(false)}
         editorPrefs={vault.editorPrefs}
         onUpdateEditorPrefs={vault.updateEditorPrefs}
@@ -146,18 +145,6 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         activeNotesCount={vault.notes.filter(n => !n.trash).length}
         startupUpdate={startupUpdate}
         onOpenQuickNote={onOpenQuickNote}
-      />
-      <NotePropertiesModal
-        isOpen={vault.isNotePropertiesOpen}
-        onClose={() => vault.setIsNotePropertiesOpen(false)}
-        note={vault.activeNote}
-        onUpdateNote={vault.updateNote}
-        onSaveSnapshot={vault.saveRevisionSnapshot}
-        onRestoreRevision={vault.restoreRevision}
-      />
-      <SyncSettingsModal
-        isOpen={vault.isSyncModalOpen}
-        onClose={() => vault.setIsSyncModalOpen(false)}
         activeProfile={vault.activeProfile}
         syncConfig={vault.syncConfig}
         onUpdateSyncConfig={vault.updateSyncConfig}
@@ -173,17 +160,21 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onUpdateSyncProgress={vault.setSyncProgress}
         notes={vault.notes}
         onImportNotes={vault.importNotesBatch}
-        onOpenImportAppsModal={() => vault.setIsImportAppsModalOpen(true)}
-        editorPrefs={vault.editorPrefs}
-        onUpdateEditorPrefs={vault.updateEditorPrefs}
-        onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
         onCreateDatedSnapshot={vault.createDatedDriveSnapshot}
         syncPaused={vault.syncPaused}
         onToggleSyncPaused={vault.toggleSyncPaused}
         driveSessionExpired={vault.driveSessionExpired}
         onReconnectGoogleDrive={vault.reconnectGoogleDrive}
         nextAutoSyncAt={vault.nextAutoSyncAt}
-        onSafeResetVault={vault.safeResetVaultForFreshImport}
+        onImportFiles={vault.importFromOtherApps}
+      />
+      <NotePropertiesModal
+        isOpen={vault.isNotePropertiesOpen}
+        onClose={() => vault.setIsNotePropertiesOpen(false)}
+        note={vault.activeNote}
+        onUpdateNote={vault.updateNote}
+        onSaveSnapshot={vault.saveRevisionSnapshot}
+        onRestoreRevision={vault.restoreRevision}
       />
       <ProfileSwitcherModal
         isOpen={vault.isProfileModalOpen}
@@ -197,13 +188,6 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onCloneActiveProfile={vault.cloneActiveProfile}
         onUpdateProfileDetails={vault.updateProfileDetails}
         onDeleteProfile={vault.deleteProfile}
-      />
-      <ImportAppsModal
-        isOpen={vault.isImportAppsModalOpen}
-        onClose={() => vault.setIsImportAppsModalOpen(false)}
-        onImportFiles={vault.importFromOtherApps}
-        isSyncing={vault.isSyncing}
-        syncProgress={vault.syncProgress}
       />
       <NoteHistoryDrawer
         isOpen={vault.isHistoryDrawerOpen}

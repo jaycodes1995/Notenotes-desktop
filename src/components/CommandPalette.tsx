@@ -3,7 +3,9 @@ import {
   Search,
   Plus,
   CheckSquare,
-  Settings,
+  Cloud,
+  Archive,
+  Keyboard,
   FileText,
   BarChart3,
   ListTodo,
@@ -11,7 +13,7 @@ import {
   Copy,
   Info,
 } from 'lucide-react';
-import { Note, ShortcutMap } from '../types/note';
+import { Note, OptionsModalTab, ShortcutMap } from '../types/note';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -24,8 +26,7 @@ interface CommandPaletteProps {
   onOpenNoteProperties: () => void;
   onOpenTaskModal: () => void;
   onOpenStatsModal: () => void;
-  onOpenOptionsModal: () => void;
-  onOpenSyncModal: () => void;
+  onOpenOptionsModal: (tab?: OptionsModalTab) => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -40,7 +41,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenTaskModal,
   onOpenStatsModal,
   onOpenOptionsModal,
-  onOpenSyncModal,
 }) => {
   const [query, setQuery] = useState('');
 
@@ -65,8 +65,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { icon: Info, label: 'Note Properties & Revision History', shortcut: shortcuts['note.properties'], onClick: onOpenNoteProperties },
     { icon: CheckSquare, label: 'Open Global Tasks Aggregator', shortcut: shortcuts['app.globalTasks'], onClick: onOpenTaskModal },
     { icon: BarChart3, label: 'Open Vault Statistics & Info', shortcut: shortcuts['app.vaultStats'], onClick: onOpenStatsModal },
-    { icon: Sliders, label: 'NoteNotes Preferences, Hotkeys & Snippets', shortcut: shortcuts['app.openOptions'], onClick: onOpenOptionsModal },
-    { icon: Settings, label: 'Sync & Cloud Settings', shortcut: '', onClick: onOpenSyncModal },
+    { icon: Sliders, label: 'NoteNotes Preferences & Options', shortcut: shortcuts['app.openOptions'], onClick: () => onOpenOptionsModal('options') },
+    { icon: Keyboard, label: 'Hotkeys & Hotstrings', shortcut: '', onClick: () => onOpenOptionsModal('hotkeys') },
+    { icon: Cloud, label: 'Sync & Backup Settings', shortcut: '', onClick: () => onOpenOptionsModal('sync') },
+    { icon: Archive, label: 'Import & Export Vaults', shortcut: '', onClick: () => onOpenOptionsModal('import') },
   ].filter(a => !query.trim() || a.label.toLowerCase().includes(query.toLowerCase()));
 
   return (

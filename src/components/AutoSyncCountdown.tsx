@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Clock } from 'lucide-react';
+import { SyncMode } from '../types/note';
 
 interface AutoSyncCountdownProps {
   nextAutoSyncAt: number | null;
   intervalMinutes: number;
   syncPaused: boolean;
   isConfigured: boolean;
+  syncMode?: SyncMode;
   compact?: boolean;
 }
 
@@ -21,11 +23,12 @@ export const AutoSyncCountdown: React.FC<AutoSyncCountdownProps> = ({
   intervalMinutes,
   syncPaused,
   isConfigured,
+  syncMode = 'push',
   compact = false,
 }) => {
   const [now, setNow] = useState(() => Date.now());
   const isCounting = Boolean(
-    nextAutoSyncAt && !syncPaused && intervalMinutes > 0 && isConfigured
+    syncMode === 'push' && nextAutoSyncAt && !syncPaused && intervalMinutes > 0 && isConfigured
   );
 
   useEffect(() => {
@@ -41,7 +44,16 @@ export const AutoSyncCountdown: React.FC<AutoSyncCountdownProps> = ({
     return compact ? null : (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-amber-300">
         <Clock size={12} className="shrink-0" />
-        Auto-sync paused
+        Auto-push paused
+      </span>
+    );
+  }
+
+  if (syncMode === 'pull') {
+    return compact ? null : (
+      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+        <Clock size={12} className="shrink-0" />
+        Pull mode is manual only (no auto-timer)
       </span>
     );
   }
@@ -50,7 +62,7 @@ export const AutoSyncCountdown: React.FC<AutoSyncCountdownProps> = ({
     return compact ? null : (
       <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
         <Clock size={12} className="shrink-0" />
-        Manual only (scheduled sync off)
+        Manual only (scheduled push off)
       </span>
     );
   }
@@ -70,7 +82,7 @@ export const AutoSyncCountdown: React.FC<AutoSyncCountdownProps> = ({
     return (
       <span
         className="font-mono text-[10px] text-cyan-300/90 tabular-nums"
-        title={`Next scheduled auto-sync in ${remaining} (every ${intervalMinutes} min)`}
+        title={`Next scheduled auto-push in ${remaining} (every ${intervalMinutes} min)`}
       >
         {remaining}
       </span>
@@ -81,7 +93,7 @@ export const AutoSyncCountdown: React.FC<AutoSyncCountdownProps> = ({
     <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-cyan-300 tabular-nums">
       <Clock size={12} className="shrink-0 text-cyan-400" />
       <span>
-        Next sync in <strong className="font-mono text-white">{remaining}</strong>
+        Next push in <strong className="font-mono text-white">{remaining}</strong>
       </span>
     </span>
   );

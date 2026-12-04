@@ -13,92 +13,83 @@ export function isLineInsideFence(view: EditorView, lineNumber: number): boolean
 
 export function handleSmartListEnter(view: EditorView): boolean {
   const sel = view.state.selection.main;
-  if (!sel.empty) return false;
+  const doc = view.state.doc;
+  const fromLine = doc.lineAt(sel.from);
+  const toLine = sel.empty ? fromLine : doc.lineAt(sel.to);
 
-  const line = view.state.doc.lineAt(sel.head);
-  if (isLineInsideFence(view, line.number)) return false;
+  // Let multi-line selections behave as a standard deletion/newline
+  if (fromLine.number !== toLine.number) return false;
+  if (isLineInsideFence(view, fromLine.number)) return false;
 
-  const text = line.text;
-  const cursorCol = sel.head - line.from;
+  const lineText = fromLine.text;
+  const beforeCursor = view.state.sliceDoc(fromLine.from, sel.from);
+  const afterCursor = view.state.sliceDoc(sel.to, fromLine.to);
 
-  // 1. Task checkbox (- [ ] item or * [x] item)
-  const taskMatch = text.match(/^(\s*)([-*+])\s+\[([ xX])\](?:\s+(.*))?$/);
-  if (taskMatch) {
-    const indent = taskMatch[1];
-    const marker = taskMatch[2];
-    const body = taskMatch[4] ?? '';
-    const prefixMatch = text.match(/^(\s*[-*+]\s+\[[ xX]\]\s*)/);
-    const prefixLen = prefixMatch ? prefixMatch[1].length : text.length;
-    if (cursorCol < prefixLen && body.trim().length > 0) return false;
+  // 1. Exit list cleanly when pressing Enter on an empty bullet, task, or ordered item
+  if (sel.empty && afterCursor.trim() === '' && /^(\s*)(?:[-*+]\s+\[[ xX]\]|[-*+]|\d+[.)])\s*$/.test(beforeCursor)) {
+    view.dispatch({
+      changes: { from: fromLine.from, to: fromLine.to, insert: '' },
+      selection: { anchor: fromLine.from },
+      scrollIntoView: true,
+    });
+    return true;
+  }
 
-    if (body.trim() === '') {
-      // Exit list cleanly by clearing the empty task prefix
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: { anchor: line.from },
-      });
-      return true;
-    }
-
+  // 2. Task checkbox continuation (- [ ] item or * [x] item -> next line has unchecked [ ])
+  const taskPrefix = beforeCursor.match(/^(\s*)([-*+])\s+\[[ xX]\]\s+/);
+  if (taskPrefix) {
+    const indent = taskPrefix[1];
+    const marker = taskPrefix[2];
     const nextInsert = `\n${indent}${marker} [ ] `;
     view.dispatch({
-      changes: { from: sel.head, to: sel.head, insert: nextInsert },
-      selection: { anchor: sel.head + nextInsert.length },
+      changes: { from: sel.from, to: sel.to, insert: nextInsert },
+      selection: { anchor: sel.from + nextInsert.length },
+      scrollIntoView: true,
     });
     return true;
   }
 
-  // 2. Unordered bullet (- item, * item, + item)
-  const bulletMatch = text.match(/^(\s*)([-*+])(\s+)(.*)$/);
-  if (bulletMatch) {
-    const indent = bulletMatch[1];
-    const marker = bulletMatch[2];
-    const prefixLen = indent.length + marker.length + bulletMatch[3].length;
-    const itemBody = bulletMatch[4];
-    if (cursorCol < prefixLen && itemBody.trim().length > 0) return false;
-
-    if (itemBody.trim() === '') {
-      // Exit list cleanly by clearing the empty bullet prefix
-      view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: { anchor: line.from },
-      });
-      return true;
-    }
-
+  // 3. Unordered bullet continuation (- item, * item, + item)
+  const bulletPrefix = beforeCursor.match(/^(\s*)([-*+])\s+/);
+  if (bulletPrefix) {
+    const indent = bulletPrefix[1];
+    const marker = bulletPrefix[2];
     const nextInsert = `\n${indent}${marker} `;
     view.dispatch({
-      changes: { from: sel.head, to: sel.head, insert: nextInsert },
-      selection: { anchor: sel.head + nextInsert.length },
+      changes: { from: sel.from, to: sel.to, insert: nextInsert },
+      selection: { anchor: sel.from + nextInsert.length },
+      scrollIntoView: true,
     });
     return true;
   }
 
-  // 3. Ordered list (1. item, 2) item)
-  const orderedMatch = text.match(/^(\s*)(\d+)([.)])(\s+)(.*)$/);
-  if (orderedMatch) {
-    const indent = orderedMatch[1];
-    const num = parseInt(orderedMatch[2], 10);
-    const punct = orderedMatch[3];
-    const prefixLen =
-      indent.length + orderedMatch[2].length + punct.length + orderedMatch[4].length;
-    const itemBody = orderedMatch[5];
-    if (cursorCol < prefixLen && itemBody.trim().length > 0) return false;
+  // 4. Ordered list continuation (1. item, 2) item)
+  const orderedPrefix = beforeCursor.match(/^(\s*)(\d+)([.)])\s+/);
+  if (orderedPrefix) {
+    const indent = orderedPrefix[1];
+    const num = parseInt(orderedPrefix[2], 10);
+    const punct = orderedPrefix[3];
+    const nextInsert = `\n${indent}${num + 1}${punct} `;
+    view.dispatch({
+      changes: { from: sel.from, to: sel.to, insert: nextInsert },
+      selection: { anchor: sel.from + nextInsert.length },
+      scrollIntoView: true,
+    });
+    return true;
+  }
 
-    if (itemBody.trim() === '') {
+  // Handle Enter pressed directly after prefix with no trailing text (extra safeguard)
+  if (sel.empty && /^(\s*)(?:[-*+]\s+\[[ xX]\]|[-*+]|\d+[.)])\s*$/.test(lineText)) {
+    const prefixEndMatch = lineText.match(/^(\s*(?:[-*+]\s+\[[ xX]\]|[-*+]|\d+[.)])\s*)/);
+    const prefixEnd = fromLine.from + (prefixEndMatch ? prefixEndMatch[1].length : 0);
+    if (sel.head >= prefixEnd) {
       view.dispatch({
-        changes: { from: line.from, to: line.to, insert: '' },
-        selection: { anchor: line.from },
+        changes: { from: fromLine.from, to: fromLine.to, insert: '' },
+        selection: { anchor: fromLine.from },
+        scrollIntoView: true,
       });
       return true;
     }
-
-    const nextInsert = `\n${indent}${num + 1}${punct} `;
-    view.dispatch({
-      changes: { from: sel.head, to: sel.head, insert: nextInsert },
-      selection: { anchor: sel.head + nextInsert.length },
-    });
-    return true;
   }
 
   return false;

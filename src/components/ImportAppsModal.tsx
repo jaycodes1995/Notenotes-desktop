@@ -10,13 +10,22 @@ import {
   FolderOpen,
   Sparkles,
   Image as ImageIcon,
+  Download,
+  Archive,
 } from 'lucide-react';
-import { SyncProgress } from '../types/note';
+import { Note, SyncProgress, VaultProfile } from '../types/note';
 import {
   ImportAppsOptions,
   ImportSourceApp,
   MultiAppImportResult,
 } from '../services/import/multiAppImporter';
+import {
+  exportActiveVaultZip,
+  exportAllProfilesZip,
+  smartImportZip,
+} from '../services/sync/zipBackup';
+import { getActiveProfile } from '../services/profileManager';
+import { closeProfileDatabase, openProfileDatabase } from '../services/localVault';
 import { ToggleSwitch } from './ToggleSwitch';
 
 interface ImportAppsModalProps {
@@ -30,6 +39,11 @@ interface ImportAppsModalProps {
   ) => Promise<MultiAppImportResult>;
   isSyncing: boolean;
   syncProgress: SyncProgress;
+  embedded?: boolean;
+  activeProfile?: VaultProfile;
+  notes?: Note[];
+  onUpdateSyncProgress?: (progress: SyncProgress) => void;
+  onImportNotes?: (importedNotes: Note[]) => Promise<{ importedCount: number; updatedCount: number } | void> | void;
 }
 
 const APP_PRESETS: {
@@ -148,6 +162,11 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
   onImportFiles,
   isSyncing,
   syncProgress,
+  embedded = false,
+  activeProfile,
+  notes = [],
+  onUpdateSyncProgress,
+  onImportNotes,
 }) => {
   const [selectedApp, setSelectedApp] = useState<ImportSourceApp>('auto');
   const [rootNotebook, setRootNotebook] = useState<string>('');
@@ -156,10 +175,124 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [hasRunInSession, setHasRunInSession] = useState(false);
+  const [isExportingZip, setIsExportingZip] = useState(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
 
-  if (!isOpen) return null;
+  if (!embedded && !isOpen) return null;
 
+  const currentProfile = activeProfile || getActiveProfile();
   const activePreset = APP_PRESETS.find(a => a.id === selectedApp) || APP_PRESETS[0];
+
+  const handleExportActiveZip = async () => {
+    setIsExportingZip(true);
+    setError(null);
+    setExportMessage(null);
+    try {
+      const blob = await exportActiveVaultZip(currentProfile, notes, {
+        onProgress: p => onUpdateSyncProgress?.(p),
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${currentProfile.slug}_vault_backup_${Date.now()}.zip`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setExportMessage(
+        `Exported "${currentProfile.name}" (${notes.length} note(s) + images) to ${a.download}.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export active vault .zip.');
+    } finally {
+      setIsExportingZip(false);
+    }
+  };
+
+  const handleExportAllProfilesZip = async () => {
+    setIsExportingZip(true);
+    setError(null);
+    setExportMessage(null);
+    try {
+      const blob = await exportAllProfilesZip(p => onUpdateSyncProgress?.(p));
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'NoteNotes_Backup.zip';
+      a.click();
+      URL.revokeObjectURL(url);
+      setExportMessage(
+        'Exported all vault profiles, manifests, notes, and images to NoteNotes_Backup.zip.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export all profiles .zip.');
+    } finally {
+      setIsExportingZip(false);
+    }
+  };
+
+  const handleRestoreZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!onImportNotes) {
+      await handleFiles([file]);
+      return;
+    }
+    setError(null);
+    setResult(null);
+    setExportMessage(null);
+    setHasRunInSession(true);
+    try {
+      const res = await smartImportZip(file, p => onUpdateSyncProgress?.(p));
+      if (res.isMultiProfile && res.multiResult) {
+        const activeDb = await openProfileDatabase(currentProfile.id);
+        let activeNotes: Note[] = [];
+        try {
+          activeNotes = await activeDb.getAll('notes');
+        } finally {
+          closeProfileDatabase(activeDb);
+        }
+        await onImportNotes(activeNotes);
+        setExportMessage(res.summary);
+        onUpdateSyncProgress?.({
+          active: false,
+          phase: 'done',
+          stage: 'Multi-profile restore complete',
+          current: res.multiResult.totalNotes,
+          total: res.multiResult.totalNotes,
+          percentage: 100,
+          message: res.summary,
+        });
+      } else {
+        const imported = res.singleNotes || [];
+        const counts = await onImportNotes(imported);
+        const summary = counts
+          ? `Restored ${counts.importedCount} new, ${counts.updatedCount} updated note(s) from "${file.name}".`
+          : `Restored ${imported.length} note(s) from "${file.name}".`;
+        setExportMessage(summary);
+        onUpdateSyncProgress?.({
+          active: false,
+          phase: 'done',
+          stage: 'Restore complete',
+          current: imported.length,
+          total: imported.length,
+          percentage: 100,
+          message: summary,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to restore archive "${file.name}".`;
+      setError(msg);
+      onUpdateSyncProgress?.({
+        active: false,
+        phase: 'error',
+        stage: 'Restore failed',
+        current: 0,
+        total: 0,
+        percentage: 0,
+        message: msg,
+      });
+    }
+  };
 
   const handleFiles = async (files: FileList | File[]) => {
     if (!files || files.length === 0) return;
@@ -195,22 +328,83 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
   const showProgressCard =
     syncProgress.active ||
     isSyncing ||
+    isExportingZip ||
     (hasRunInSession && (syncProgress.phase === 'done' || syncProgress.phase === 'error'));
 
-  return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
-        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
-          <div className="flex items-center gap-2 font-bold text-white text-sm">
-            <FolderInput size={18} className="text-cyan-400" />
-            <span>Import from Obsidian, Joplin & Other Note Apps</span>
+  const bodyContent = (
+    <div className="space-y-4 text-xs text-zinc-300">
+      {/* One-Click Vault .zip Export & Archive Restore */}
+      <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold text-white text-sm flex items-center gap-2">
+              <Archive size={15} className="text-cyan-400" />
+              <span>Export Vaults &amp; Portable .zip Backups</span>
+            </div>
+            <p className="text-zinc-400 mt-0.5">
+              Download an offline-ready <code className="text-cyan-300">.zip</code> archive for{' '}
+              <strong className="text-zinc-200">{currentProfile.name}</strong> or package every vault profile into{' '}
+              <code className="text-cyan-300">NoteNotes_Backup.zip</code>.
+            </p>
           </div>
-          <button onClick={onClose} className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white">
-            <X size={18} />
-          </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-3.5 text-xs text-zinc-300">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleExportActiveZip()}
+            disabled={isExportingZip || isSyncing}
+            className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-100 px-3.5 py-2 rounded-lg font-medium flex items-center gap-2 transition"
+          >
+            {isExportingZip ? (
+              <RefreshCw size={14} className="animate-spin text-cyan-400" />
+            ) : (
+              <Download size={14} className="text-cyan-400" />
+            )}
+            <span>Export Active Vault (.zip)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportAllProfilesZip()}
+            disabled={isExportingZip || isSyncing}
+            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-lg font-medium flex items-center gap-2 transition"
+          >
+            {isExportingZip ? (
+              <RefreshCw size={14} className="animate-spin" />
+            ) : (
+              <Archive size={14} />
+            )}
+            <span>Export All Vault Profiles (NoteNotes_Backup.zip)</span>
+          </button>
+
+          <label
+            className={`bg-zinc-800 hover:bg-zinc-700 text-zinc-100 px-3.5 py-2 rounded-lg font-medium flex items-center gap-2 cursor-pointer transition ${
+              isExportingZip || isSyncing ? 'opacity-50 pointer-events-none' : ''
+            }`}
+          >
+            <Upload size={14} className="text-emerald-400" />
+            <span>Restore .zip Archive</span>
+            <input
+              type="file"
+              accept=".zip"
+              disabled={isExportingZip || isSyncing}
+              onChange={e => void handleRestoreZip(e)}
+              className="hidden"
+            />
+          </label>
+        </div>
+
+        {exportMessage && (
+          <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-3 py-2 rounded-lg flex items-center gap-2">
+            <CheckCircle2 size={14} className="shrink-0" />
+            <span>{exportMessage}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Universal Importer */}
+      <div className="space-y-3.5">
           {/* Compact 4-Pill Source Selector */}
           <div className="space-y-2">
             <div className="font-semibold text-white flex items-center gap-1.5">
@@ -476,7 +670,28 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
               <span>{error}</span>
             </div>
           )}
+      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return bodyContent;
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-3xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+          <div className="flex items-center gap-2 font-bold text-white text-sm">
+            <FolderInput size={18} className="text-cyan-400" />
+            <span>Import &amp; Export Vaults</span>
+          </div>
+          <button onClick={onClose} className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white">
+            <X size={18} />
+          </button>
         </div>
+
+        <div className="flex-1 overflow-y-auto p-4">{bodyContent}</div>
 
         <div className="p-4 border-t border-zinc-800 flex items-center justify-end bg-zinc-900/80">
           <button

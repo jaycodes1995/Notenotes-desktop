@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Folder,
   FolderOpen,
@@ -7,7 +7,6 @@ import {
   Trash2,
   FileText,
   Plus,
-  Settings,
   RefreshCw,
   CheckSquare,
   Search,
@@ -23,15 +22,15 @@ import {
   BarChart3,
   ListTodo,
   Sliders,
-  FolderInput,
   Layers,
   Lock,
   ChevronsUpDown,
+  ChevronsDownUp,
   Zap,
 } from 'lucide-react';
-import { DriveBackupStatus, Note, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
+import { DriveBackupStatus, Note, OptionsModalTab, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
 import { getProfileColorPreset } from '../services/profileManager';
-import { isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
+import { getEffectiveSyncMode, isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
 
 interface SidebarProps {
@@ -51,11 +50,9 @@ interface SidebarProps {
   onDeleteNotebook: (path: string) => void;
   onEmptyTrash: () => Promise<number> | void;
   onImportMarkdownFiles?: (files: FileList) => void;
-  onOpenSyncModal: () => void;
   onOpenTaskModal: () => void;
   onOpenStatsModal: () => void;
-  onOpenOptionsModal: () => void;
-  onOpenImportAppsModal: () => void;
+  onOpenOptionsModal: (tab?: OptionsModalTab) => void;
   onOpenCommandPalette: () => void;
   onTriggerSync: () => void;
   isSyncing: boolean;
@@ -73,6 +70,7 @@ interface SidebarProps {
   onOpenProfileModal?: () => void;
   onOpenQuickNote?: () => void;
   nextAutoSyncAt?: number | null;
+  lastNotebookPath?: string | null;
   width?: number;
 }
 
@@ -83,11 +81,33 @@ interface NotebookTreeNode {
   noteCount: number;
 }
 
+function getNotebookAncestorChain(notebookPath?: string | null): Set<string> {
+  const next = new Set<string>();
+  const trimmed = notebookPath ? notebookPath.trim() : '';
+  if (!trimmed) return next;
+  const parts = trimmed.split('/').filter(Boolean);
+  let current = '';
+  for (let i = 0; i < parts.length; i++) {
+    current = current ? `${current}/${parts[i]}` : parts[i];
+    next.add(current);
+  }
+  return next;
+}
+
 function buildNotebookTree(notebooks: string[], notes: Note[]): NotebookTreeNode[] {
-  const activeNotes = notes.filter(n => !n.trash);
+  const countsByPath = new Map<string, number>();
+  for (const note of notes) {
+    if (note.trash || !note.notebook) continue;
+    const parts = note.notebook.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < parts.length; i++) {
+      prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+      countsByPath.set(prefix, (countsByPath.get(prefix) || 0) + 1);
+    }
+  }
+
   const rootNodes: NotebookTreeNode[] = [];
   const nodeMap = new Map<string, NotebookTreeNode>();
-
   const sorted = [...notebooks].sort((a, b) => a.localeCompare(b));
 
   for (const fullPath of sorted) {
@@ -100,15 +120,11 @@ function buildNotebookTree(notebooks: string[], notes: Note[]): NotebookTreeNode
       currentPath = currentPath ? `${currentPath}/${part}` : part;
 
       if (!nodeMap.has(currentPath)) {
-        const count = activeNotes.filter(
-          n => n.notebook === currentPath || n.notebook.startsWith(`${currentPath}/`)
-        ).length;
-
         const node: NotebookTreeNode = {
           name: part,
           fullPath: currentPath,
           children: [],
-          noteCount: count,
+          noteCount: countsByPath.get(currentPath) || 0,
         };
         nodeMap.set(currentPath, node);
 
@@ -140,11 +156,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onRenameNotebook,
   onDeleteNotebook,
   onEmptyTrash,
-  onOpenSyncModal,
   onOpenTaskModal,
   onOpenStatsModal,
   onOpenOptionsModal,
-  onOpenImportAppsModal,
   onOpenCommandPalette,
   onTriggerSync,
   isSyncing,
@@ -162,9 +176,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenProfileModal,
   onOpenQuickNote,
   nextAutoSyncAt = null,
+  lastNotebookPath = null,
   width = 240,
 }) => {
-  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+  const [expandedNotebooks, setExpandedNotebooks] = useState<Set<string>>(() =>
+    getNotebookAncestorChain(selectedNotebook || lastNotebookPath)
+  );
   const [creatingUnder, setCreatingUnder] = useState<string | null>(null); // '' for root, or parent path
   const [newFolderName, setNewFolderName] = useState<string>('');
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
@@ -172,9 +189,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [confirmingEmpty, setConfirmingEmpty] = useState<'trash' | null>(null);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
 
+  useEffect(() => {
+    setExpandedNotebooks(getNotebookAncestorChain(lastNotebookPath));
+  }, [activeProfile?.id, lastNotebookPath]);
+
   const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
   const activeNotesCount = useMemo(() => notes.filter(n => !n.trash).length, [notes]);
   const activeColorPreset = getProfileColorPreset(activeProfile?.color);
+
+  // Live sync status indicator dot derived from active sync / backup state
+  const hasActiveCloudTarget =
+    Boolean(syncConfig && syncConfig.target !== 'local' && syncConfig.target !== 'none') ||
+    Boolean(
+      syncConfig?.secondaryMirrorEnabled &&
+        syncConfig.secondaryTarget &&
+        syncConfig.secondaryTarget !== 'local' &&
+        syncConfig.secondaryTarget !== 'none'
+    );
+
+  const syncDotClass =
+    isSyncing || driveBackupStatus?.state === 'backing-up'
+      ? 'bg-cyan-400 animate-pulse'
+      : syncPaused || driveBackupStatus?.state === 'paused'
+      ? 'bg-amber-400'
+      : driveBackupStatus?.state === 'error' || syncProgress.phase === 'error'
+      ? 'bg-red-400'
+      : driveBackupStatus?.state === 'pending'
+      ? 'bg-amber-400'
+      : driveBackupStatus?.state === 'up-to-date' || hasActiveCloudTarget
+      ? 'bg-emerald-400'
+      : 'bg-zinc-500';
+
+  const syncTargetLabel =
+    syncConfig?.secondaryMirrorEnabled &&
+    syncConfig.secondaryTarget &&
+    syncConfig.secondaryTarget !== 'none' &&
+    syncConfig.secondaryTarget !== syncConfig.target
+      ? `${syncConfig.target} + ${syncConfig.secondaryTarget}`
+      : syncConfig?.target || '';
+
+  const syncDotTitle =
+    isSyncing || driveBackupStatus?.state === 'backing-up'
+      ? 'Syncing...'
+      : syncPaused
+      ? 'Background sync paused (signed in)'
+      : driveBackupStatus?.label || (syncTargetLabel ? `Sync target: ${syncTargetLabel}` : 'Sync settings');
 
   if (!isOpen) {
     return (
@@ -212,14 +271,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button onClick={onOpenStatsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Vault Statistics (${shortcuts['app.vaultStats']})`}>
           <BarChart3 size={20} />
         </button>
-        <button onClick={onOpenImportAppsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Import Notes & Archives">
-          <FolderInput size={20} />
-        </button>
-        <button onClick={onOpenSyncModal} className="p-2 hover:bg-zinc-800 rounded-lg" title="Sync Settings">
-          <RefreshCw size={20} />
-        </button>
-        <button onClick={onOpenOptionsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Preferences & Shortcuts (${shortcuts['app.openOptions']})`}>
-          <Settings size={20} />
+        <button
+          type="button"
+          onClick={() => onOpenOptionsModal('options')}
+          className="p-2 hover:bg-zinc-800 rounded-lg relative"
+          title={`Options, Sync & Import (${shortcuts['app.openOptions'] || 'Ctrl+,'}) · ${syncDotTitle}`}
+          aria-label="Open Options"
+        >
+          {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
+            <RefreshCw size={20} className="animate-spin text-cyan-400" />
+          ) : (
+            <>
+              <Sliders size={20} />
+              <span className={`w-2 h-2 rounded-full ${syncDotClass} absolute top-1.5 right-1.5`} />
+            </>
+          )}
         </button>
       </div>
     );
@@ -229,11 +295,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const pinnedCount = notes.filter(n => n.pinned && !n.trash).length;
   const openTodosCount = notes.filter(n => n.isTodo && !n.todoCompleted && !n.trash).length;
 
-  const isExpanded = (path: string) => expandedPaths[path] !== false;
+  const isExpanded = (path: string) => expandedNotebooks.has(path);
 
   const toggleExpand = (path: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    setExpandedPaths(prev => ({ ...prev, [path]: !isExpanded(path) }));
+    setExpandedNotebooks(prev => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
   };
 
   const submitCreateFolder = () => {
@@ -241,9 +315,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     if (trimmed) {
       const targetPath = creatingUnder ? `${creatingUnder}/${trimmed}` : trimmed;
       onCreateNotebook(targetPath);
-      if (creatingUnder) {
-        setExpandedPaths(prev => ({ ...prev, [creatingUnder]: true }));
-      }
+      setExpandedNotebooks(getNotebookAncestorChain(targetPath));
     }
     setCreatingUnder(null);
     setNewFolderName('');
@@ -271,6 +343,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div
           onClick={() => {
             if (!isRenaming) {
+              setExpandedNotebooks(getNotebookAncestorChain(node.fullPath));
               setSelectedNotebook(node.fullPath);
               setViewFilter('all');
               selectedTag(null);
@@ -326,7 +399,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     e.stopPropagation();
                     setCreatingUnder(node.fullPath);
                     setNewFolderName('');
-                    setExpandedPaths(prev => ({ ...prev, [node.fullPath]: true }));
+                    setExpandedNotebooks(prev => {
+                      const next = new Set(prev);
+                      for (const anc of getNotebookAncestorChain(node.fullPath)) {
+                        next.add(anc);
+                      }
+                      return next;
+                    });
                   }}
                   className="p-0.5 hover:bg-zinc-700 rounded text-zinc-400 hover:text-cyan-400"
                   title="New Sub-notebook"
@@ -403,44 +482,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       onToggleOpen();
     }
   };
-
-  // Live sync status indicator dot derived from active sync / backup state
-  const hasActiveCloudTarget =
-    Boolean(syncConfig && syncConfig.target !== 'local' && syncConfig.target !== 'none') ||
-    Boolean(
-      syncConfig?.secondaryMirrorEnabled &&
-        syncConfig.secondaryTarget &&
-        syncConfig.secondaryTarget !== 'local' &&
-        syncConfig.secondaryTarget !== 'none'
-    );
-
-  const syncDotClass =
-    isSyncing || driveBackupStatus?.state === 'backing-up'
-      ? 'bg-cyan-400 animate-pulse'
-      : syncPaused || driveBackupStatus?.state === 'paused'
-      ? 'bg-amber-400'
-      : driveBackupStatus?.state === 'error' || syncProgress.phase === 'error'
-      ? 'bg-red-400'
-      : driveBackupStatus?.state === 'pending'
-      ? 'bg-amber-400'
-      : driveBackupStatus?.state === 'up-to-date' || hasActiveCloudTarget
-      ? 'bg-emerald-400'
-      : 'bg-zinc-500';
-
-  const syncTargetLabel =
-    syncConfig?.secondaryMirrorEnabled &&
-    syncConfig.secondaryTarget &&
-    syncConfig.secondaryTarget !== 'none' &&
-    syncConfig.secondaryTarget !== syncConfig.target
-      ? `${syncConfig.target} + ${syncConfig.secondaryTarget}`
-      : syncConfig?.target || '';
-
-  const syncDotTitle =
-    isSyncing || driveBackupStatus?.state === 'backing-up'
-      ? 'Syncing...'
-      : syncPaused
-      ? 'Background sync paused (signed in)'
-      : driveBackupStatus?.label || (syncTargetLabel ? `Sync target: ${syncTargetLabel}` : 'Sync settings');
 
   return (
     <>
@@ -693,7 +734,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">Notebooks</span>
             <div className="flex items-center gap-0.5">
               <button
-                onClick={onOpenSyncModal}
+                type="button"
+                onClick={() => setExpandedNotebooks(new Set())}
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400 transition"
+                title="Collapse All Notebooks"
+                aria-label="Collapse All Notebooks"
+              >
+                <ChevronsDownUp size={13} />
+              </button>
+              <button
+                onClick={() => onOpenOptionsModal('sync')}
                 className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400 transition"
                 title="Import Folder from Cloud Drive (.md)"
               >
@@ -757,7 +807,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      {/* Compact 3-Button Horizontal Footer Bar + Live Sync Progress */}
+      {/* Single Clean Options Footer Button + Live Sync Progress */}
       <div className="p-2.5 border-t border-zinc-800 space-y-2 shrink-0">
         {(syncProgress.active || syncProgress.phase === 'done' || syncProgress.phase === 'error') && (
           <div className="bg-zinc-950/90 border border-zinc-800 rounded-lg p-2 space-y-1.5">
@@ -807,29 +857,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenImportAppsModal}
-            className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 transition"
-            title="Import Notes, Archives & Vaults"
-          >
-            <FolderInput size={14} className="text-cyan-400 shrink-0" />
-            <span>Import</span>
-          </button>
+        <button
+          type="button"
+          onClick={() => onOpenOptionsModal('options')}
+          className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition ${
+            syncPaused
+              ? 'bg-amber-500/10 hover:bg-amber-500/20 text-zinc-100 border border-amber-500/30'
+              : 'bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 border border-transparent hover:border-zinc-700/80'
+          }`}
+          title={`Options, Sync & Import (${shortcuts['app.openOptions'] || 'Ctrl+,'}) · ${syncDotTitle}`}
+          aria-label="Open NoteNotes Options"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Sliders size={14} className="text-cyan-400 shrink-0" />
+            <span className="font-medium truncate">Options</span>
+          </span>
 
-          <button
-            type="button"
-            onClick={onOpenSyncModal}
-            className={`flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
-              syncPaused
-                ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30'
-                : 'bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200'
-            }`}
-            title={syncDotTitle}
-          >
-            <span className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`} />
-            <span>{syncPaused ? 'Paused' : 'Sync'}</span>
+          <span className="flex items-center gap-1.5 shrink-0">
             {!syncPaused && (
               <AutoSyncCountdown
                 compact
@@ -840,20 +884,19 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 )}
                 syncPaused={syncPaused}
                 isConfigured={isSyncTargetConfigured(syncConfig, activeProfile?.id)}
+                syncMode={getEffectiveSyncMode(syncConfig)}
               />
             )}
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenOptionsModal}
-            className="p-1.5 px-2 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-300 hover:text-white transition shrink-0"
-            title={`Preferences, Hotkeys & Snippets (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
-            aria-label="Open NoteNotes Preferences"
-          >
-            <Settings size={14} />
-          </button>
-        </div>
+            {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
+              <RefreshCw size={12} className="animate-spin text-cyan-400 shrink-0" />
+            ) : (
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`}
+                title={syncDotTitle}
+              />
+            )}
+          </span>
+        </button>
       </div>
     </div>
     </>

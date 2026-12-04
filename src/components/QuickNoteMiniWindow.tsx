@@ -7,24 +7,36 @@ import { EditorView, placeholder } from '@codemirror/view';
 import { Prec } from '@codemirror/state';
 import {
   Bold,
+  Brackets,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Clock,
+  Code,
   Edit3,
   ExternalLink,
   Eye,
+  FileCode2,
   Folder,
+  Heading1,
+  Heading2,
+  Heading3,
+  Highlighter,
   Italic,
   Link2,
   List,
+  ListOrdered,
   Minus,
   Pin,
   PinOff,
   Plus,
+  Quote,
   Save,
   Sparkles,
+  Strikethrough,
+  Table,
+  Type,
   X,
 } from 'lucide-react';
 import { CustomHotstring, HotstringMap, Note, ShortcutActionId, VaultProfile } from '../types/note';
@@ -154,7 +166,13 @@ const QUICK_MD_HOTSTRING_COMMANDS: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.wikilink', 'wikilink'],
   ['md.table', 'table'],
   ['md.hr', 'hr'],
+  ['md.mathInline', 'mathInline'],
+  ['md.mathBlock', 'mathBlock'],
+  ['md.mermaid', 'mermaid'],
   ['md.callout', 'callout'],
+  ['md.footnote', 'footnote'],
+  ['md.subscript', 'subscript'],
+  ['md.superscript', 'superscript'],
   ['md.toc', 'toc'],
   ['md.timestamp', 'timestamp'],
 ];
@@ -177,6 +195,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [profilesList, setProfilesList] = useState<VaultProfile[]>(() => listProfiles());
   const [targetProfileId, setTargetProfileId] = useState<string>(() => propProfileId || getActiveProfileId());
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
+  const [isFormatMenuOpen, setIsFormatMenuOpen] = useState<boolean>(false);
   const [isLoadingProfileVault, setIsLoadingProfileVault] = useState<boolean>(false);
   const [loadedNotebooks, setLoadedNotebooks] = useState<string[]>([]);
   const [loadedNotes, setLoadedNotes] = useState<Note[]>([]);
@@ -259,6 +278,21 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       : 'dark'
   );
 
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const syncTheme = () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      setQuickTheme(prev => (prev === next ? prev : next));
+    };
+    syncTheme();
+    const observer = new MutationObserver(syncTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   const [captureMode, setCaptureMode] = useState<CaptureMode>('new');
   const [viewMode, setViewMode] = useState<QuickViewMode>('edit');
   const [selectedFolder, setSelectedFolder] = useState<string>(
@@ -332,6 +366,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const cmViewRef = useRef<EditorView | null>(null);
   const pendingCommandRef = useRef<((view: EditorView) => void) | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
+  const formatMenuRef = useRef<HTMLDivElement | null>(null);
+  const isFormatMenuOpenRef = useRef<boolean>(isFormatMenuOpen);
+  isFormatMenuOpenRef.current = isFormatMenuOpen;
   const initializedFolderRef = useRef<boolean>(false);
   const hasManualProfileSwitchRef = useRef<boolean>(false);
   const bodyInputRef = useRef<string>('');
@@ -430,6 +467,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setIsProfileMenuOpen(false);
       }
@@ -441,6 +479,30 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       document.removeEventListener('keydown', handleEsc, true);
     };
   }, [isProfileMenuOpen]);
+
+  // Close Format popover on outside click or Escape (without closing Quick Note window)
+  useEffect(() => {
+    if (!isFormatMenuOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (formatMenuRef.current && !formatMenuRef.current.contains(e.target as Node)) {
+        setIsFormatMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsFormatMenuOpen(false);
+        cmViewRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEsc, true);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEsc, true);
+    };
+  }, [isFormatMenuOpen]);
 
   // Startup profile reconciliation for standalone Quick Note window
   useEffect(() => {
@@ -523,6 +585,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       setTimeout(() => {
         cmViewRef.current?.focus();
       }, 30);
+    } else {
+      cmViewRef.current = null;
     }
   }, [viewMode]);
 
@@ -585,22 +649,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [viewMode]
   );
 
-  const handleBold = useCallback(() => {
-    runEditorCommand(view => applyRichMarkdownCommand(view, 'bold'));
-  }, [runEditorCommand]);
-
-  const handleItalic = useCallback(() => {
-    runEditorCommand(view => applyRichMarkdownCommand(view, 'italic'));
-  }, [runEditorCommand]);
-
-  const handleInsertLink = useCallback(() => {
-    runEditorCommand(view => applyRichMarkdownCommand(view, 'link'));
-  }, [runEditorCommand]);
-
-  const handleBullet = useCallback(() => {
-    runEditorCommand(view => applyRichMarkdownCommand(view, 'bulletList'));
-  }, [runEditorCommand]);
-
   const handleTask = useCallback(() => {
     runEditorCommand(view => applyRichMarkdownCommand(view, 'checkbox'));
   }, [runEditorCommand]);
@@ -620,6 +668,176 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       view.focus();
     });
   }, [runEditorCommand]);
+
+  const applyFormatCommand = useCallback(
+    (cmd: RichMarkdownCommand, options?: { rows?: number; cols?: number }) => {
+      setIsFormatMenuOpen(false);
+      runEditorCommand(view => applyRichMarkdownCommand(view, cmd, options));
+    },
+    [runEditorCommand]
+  );
+
+  const handleTimestampFromMenu = useCallback(() => {
+    setIsFormatMenuOpen(false);
+    handleTimestamp();
+  }, [handleTimestamp]);
+
+  const formatMenuSections = useMemo(() => {
+    const hs = (id: ShortcutActionId, fallback?: string): string => {
+      const val = (resolvedHotstrings[id] || '').trim();
+      return val || fallback || '';
+    };
+    return [
+      {
+        title: 'Text Styles',
+        items: [
+          {
+            id: 'h1',
+            label: 'H1 Heading',
+            hint: 'Ctrl+1',
+            icon: <Heading1 size={13} className="text-cyan-400 shrink-0" />,
+            onClick: () => applyFormatCommand('h1'),
+          },
+          {
+            id: 'h2',
+            label: 'H2 Heading',
+            hint: 'Ctrl+2',
+            icon: <Heading2 size={13} className="text-cyan-400 shrink-0" />,
+            onClick: () => applyFormatCommand('h2'),
+          },
+          {
+            id: 'h3',
+            label: 'H3 Heading',
+            hint: 'Ctrl+3',
+            icon: <Heading3 size={13} className="text-cyan-400 shrink-0" />,
+            onClick: () => applyFormatCommand('h3'),
+          },
+          {
+            id: 'bold',
+            label: 'Bold',
+            hint: 'Ctrl+B',
+            icon: <Bold size={13} className="text-zinc-200 shrink-0" />,
+            onClick: () => applyFormatCommand('bold'),
+          },
+          {
+            id: 'italic',
+            label: 'Italic',
+            hint: 'Ctrl+I',
+            icon: <Italic size={13} className="text-zinc-200 shrink-0" />,
+            onClick: () => applyFormatCommand('italic'),
+          },
+          {
+            id: 'strikethrough',
+            label: 'Strikethrough',
+            hint: hs('md.strikethrough', '~~'),
+            icon: <Strikethrough size={13} className="text-zinc-300 shrink-0" />,
+            onClick: () => applyFormatCommand('strikethrough'),
+          },
+          {
+            id: 'highlight',
+            label: 'Highlight',
+            hint: hs('md.highlight', '=='),
+            icon: <Highlighter size={13} className="text-amber-300 shrink-0" />,
+            onClick: () => applyFormatCommand('highlight'),
+          },
+          {
+            id: 'inlineCode',
+            label: 'Inline Code',
+            hint: 'Ctrl+Shift+C',
+            icon: <Code size={13} className="text-emerald-300 shrink-0" />,
+            onClick: () => applyFormatCommand('inlineCode'),
+          },
+        ],
+      },
+      {
+        title: 'Lists & Blocks',
+        items: [
+          {
+            id: 'bulletList',
+            label: 'Bullet List',
+            hint: 'Ctrl+Shift+L',
+            icon: <List size={13} className="text-zinc-200 shrink-0" />,
+            onClick: () => applyFormatCommand('bulletList'),
+          },
+          {
+            id: 'orderedList',
+            label: 'Numbered List',
+            hint: hs('md.orderedList', '1.'),
+            icon: <ListOrdered size={13} className="text-zinc-200 shrink-0" />,
+            onClick: () => applyFormatCommand('orderedList'),
+          },
+          {
+            id: 'checkbox',
+            label: 'Task Checkbox',
+            hint: 'Ctrl+Shift+X',
+            icon: <CheckSquare size={13} className="text-cyan-300 shrink-0" />,
+            onClick: () => applyFormatCommand('checkbox'),
+          },
+          {
+            id: 'blockquote',
+            label: 'Blockquote',
+            hint: hs('md.blockquote', '> '),
+            icon: <Quote size={13} className="text-zinc-300 shrink-0" />,
+            onClick: () => applyFormatCommand('blockquote'),
+          },
+          {
+            id: 'codeBlock',
+            label: 'Code Block',
+            hint: hs('md.codeBlock', '```'),
+            icon: <FileCode2 size={13} className="text-emerald-300 shrink-0" />,
+            onClick: () => applyFormatCommand('codeBlock'),
+          },
+          {
+            id: 'hr',
+            label: 'Divider',
+            hint: hs('md.hr', ';l;'),
+            icon: <Minus size={13} className="text-zinc-300 shrink-0" />,
+            onClick: () => applyFormatCommand('hr'),
+          },
+        ],
+      },
+      {
+        title: 'Links & Tables',
+        items: [
+          {
+            id: 'link',
+            label: 'Link',
+            hint: 'Ctrl+K',
+            icon: <Link2 size={13} className="text-cyan-300 shrink-0" />,
+            onClick: () => applyFormatCommand('link'),
+          },
+          {
+            id: 'wikilink',
+            label: 'WikiLink',
+            hint: hs('md.wikilink', '[['),
+            icon: <Brackets size={13} className="text-purple-300 shrink-0" />,
+            onClick: () => applyFormatCommand('wikilink'),
+          },
+          {
+            id: 'table2x2',
+            label: '2×2 Table',
+            hint: '2×2',
+            icon: <Table size={13} className="text-zinc-300 shrink-0" />,
+            onClick: () => applyFormatCommand('table', { rows: 2, cols: 2 }),
+          },
+          {
+            id: 'table3x3',
+            label: '3×3 Table',
+            hint: hs('md.table', '3×3'),
+            icon: <Table size={13} className="text-cyan-300 shrink-0" />,
+            onClick: () => applyFormatCommand('table', { rows: 3, cols: 3 }),
+          },
+          {
+            id: 'timestamp',
+            label: 'Video Timestamp',
+            hint: hs('md.timestamp', 'HH:MM'),
+            icon: <Clock size={13} className="text-cyan-300 shrink-0" />,
+            onClick: handleTimestampFromMenu,
+          },
+        ],
+      },
+    ];
+  }, [resolvedHotstrings, applyFormatCommand, handleTimestampFromMenu]);
 
   const handleCmBodyChange = useCallback((nextVal: string) => {
     bodyInputRef.current = nextVal;
@@ -759,7 +977,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
   const cmExtensions = useMemo(() => {
     return [
-      markdown(),
+      markdown({ addKeymap: false }),
       liveMarkdownExtension,
       EditorView.lineWrapping,
       placeholder(editorPlaceholder),
@@ -777,6 +995,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               e.stopPropagation();
               void handleSaveRef.current(e.shiftKey ? 'new' : 'close');
               return true;
+            }
+
+            const targetEl = e.target as HTMLElement | null;
+            if (targetEl?.closest('.cm-nn-table-widget')) {
+              return false;
             }
 
             if (mod && !e.shiftKey && !e.altKey) {
@@ -797,6 +1020,12 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 e.preventDefault();
                 e.stopPropagation();
                 applyRichMarkdownCommand(view, 'link');
+                return true;
+              }
+              if (e.key === '1' || e.key === '2' || e.key === '3') {
+                e.preventDefault();
+                e.stopPropagation();
+                applyRichMarkdownCommand(view, e.key === '1' ? 'h1' : e.key === '2' ? 'h2' : 'h3');
                 return true;
               }
             }
@@ -829,7 +1058,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               }
             }
 
-            if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && !view.composing) {
+            if (e.key === 'Enter' && !e.shiftKey && !mod && !e.altKey && !e.isComposing && !view.composing) {
               if (handleSmartListEnter(view)) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -848,6 +1077,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             if (e.key === 'Escape') {
               e.preventDefault();
               e.stopPropagation();
+              if (isFormatMenuOpenRef.current) {
+                setIsFormatMenuOpen(false);
+                return true;
+              }
               handleCloseWindowRef.current();
               return true;
             }
@@ -982,6 +1215,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             <button
               type="button"
               onClick={() => {
+                setIsFormatMenuOpen(false);
                 setProfilesList(listProfiles());
                 setIsProfileMenuOpen(prev => !prev);
               }}
@@ -1343,6 +1577,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 void handleSave(e.shiftKey ? 'new' : 'close');
               } else if (e.key === 'Escape') {
                 e.preventDefault();
+                if (isFormatMenuOpen) {
+                  setIsFormatMenuOpen(false);
+                  return;
+                }
                 handleCloseWindow();
               }
             }}
@@ -1372,64 +1610,100 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         )}
       </div>
 
-      {/* Quick Formatting Bar + Edit | Preview Toggle */}
-      <div className="px-3 py-1 bg-zinc-900/30 border-b border-zinc-800/70 flex items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-0.5 overflow-x-auto">
-          <button
-            type="button"
-            onMouseDown={e => e.preventDefault()}
-            onClick={handleBold}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
-            title="Bold (Ctrl+B)"
-            aria-label="Bold"
-          >
-            <Bold size={12} />
-          </button>
-          <button
-            type="button"
-            onMouseDown={e => e.preventDefault()}
-            onClick={handleItalic}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
-            title="Italic (Ctrl+I)"
-            aria-label="Italic"
-          >
-            <Italic size={12} />
-          </button>
-          <button
-            type="button"
-            onMouseDown={e => e.preventDefault()}
-            onClick={handleInsertLink}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
-            title="Insert / Wrap Link (Ctrl+K)"
-            aria-label="Insert Link"
-          >
-            <Link2 size={12} />
-          </button>
-          <button
-            type="button"
-            onMouseDown={e => e.preventDefault()}
-            onClick={handleBullet}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center transition"
-            title="Bullet List (Ctrl+Shift+L)"
-            aria-label="Bullet List"
-          >
-            <List size={12} />
-          </button>
+      {/* Quick Formatting Bar + Format Popover + Edit | Preview Toggle */}
+      <div className="px-3 py-1 bg-zinc-900/30 border-b border-zinc-800/70 relative flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1 min-w-0">
+          <div ref={formatMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => {
+                setIsProfileMenuOpen(false);
+                setActiveBreadcrumbPath(null);
+                setIsFormatMenuOpen(prev => !prev);
+              }}
+              aria-haspopup="menu"
+              aria-expanded={isFormatMenuOpen}
+              className={`px-2 py-1 rounded-md border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition ${
+                isFormatMenuOpen
+                  ? 'bg-cyan-600/20 border-cyan-500/50 text-cyan-200'
+                  : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-700/80 text-zinc-200 hover:text-white'
+              }`}
+              title="Open Rich Markdown Format & Insert Menu"
+            >
+              <Type size={12} className="text-cyan-400 shrink-0" />
+              <span>Format</span>
+              <ChevronDown
+                size={11}
+                className={`text-zinc-400 transition-transform duration-150 ${
+                  isFormatMenuOpen ? 'rotate-180 text-cyan-300' : ''
+                }`}
+              />
+            </button>
+
+            {isFormatMenuOpen && (
+              <div
+                role="menu"
+                aria-label="Rich Markdown Format Menu"
+                className="absolute left-0 top-full mt-1.5 z-50 w-[396px] max-w-[calc(100vw-32px)] bg-zinc-900 border border-zinc-700/90 rounded-xl shadow-2xl p-2"
+              >
+                <div
+                  className={`${
+                    mode === 'overlay' ? 'max-h-[164px]' : 'max-h-[300px]'
+                  } overflow-y-auto pr-0.5 space-y-2.5`}
+                >
+                  {formatMenuSections.map((section, sectionIdx) => (
+                    <div
+                      key={section.title}
+                      className={sectionIdx > 0 ? 'pt-2 border-t border-zinc-800/80' : undefined}
+                    >
+                      <div className="px-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                        {section.title}
+                      </div>
+                      <div className="grid grid-cols-2 gap-1">
+                        {section.items.map(item => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            role="menuitem"
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={item.onClick}
+                            className="w-full px-2 py-1.5 rounded-md hover:bg-zinc-800 text-left text-xs text-zinc-200 hover:text-white flex items-center justify-between gap-2 transition duration-150"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              {item.icon}
+                              <span className="truncate font-medium">{item.label}</span>
+                            </span>
+                            {item.hint && (
+                              <span className="text-[10px] font-mono text-zinc-500 shrink-0">
+                                {item.hint}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onMouseDown={e => e.preventDefault()}
             onClick={handleTask}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 transition"
+            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 whitespace-nowrap transition"
             title="Task Checkbox - [ ] (Ctrl+Shift+X)"
           >
             <CheckSquare size={12} />
-            <span className="text-[11px] hidden sm:inline">Task</span>
+            <span className="text-[11px]">Task</span>
           </button>
           <button
             type="button"
             onMouseDown={e => e.preventDefault()}
             onClick={handleDivider}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 transition"
+            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white text-xs flex items-center gap-1 whitespace-nowrap transition"
             title="Insert Horizontal Divider --- (;l; or Ctrl+Shift+-)"
             aria-label="Insert Horizontal Divider"
           >
@@ -1440,7 +1714,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             type="button"
             onMouseDown={e => e.preventDefault()}
             onClick={handleTimestamp}
-            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-cyan-300 hover:text-cyan-200 text-xs flex items-center gap-1 transition"
+            className="px-1.5 py-1 rounded hover:bg-zinc-800 text-cyan-300 hover:text-cyan-200 text-xs flex items-center gap-1 whitespace-nowrap transition"
             title="Insert current timestamp [HH:MM]"
           >
             <Clock size={12} />
@@ -1448,7 +1722,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
         </div>
 
-        {/* Compact Edit | Preview Pill Toggle */}
+        {/* Compact Edit | Preview Segmented Toggle */}
         <div className="inline-flex items-center p-0.5 bg-zinc-950 border border-zinc-800 rounded-md text-[11px] shrink-0">
           <button
             type="button"
@@ -1482,7 +1756,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       {/* Live Inline Markdown Editor or Rendered Preview */}
       <div className="flex-1 min-h-0 p-2.5 flex flex-col">
         {viewMode === 'edit' ? (
-          <div className="w-full h-full flex-1 min-h-0 nn-quicknote-editor bg-zinc-900/40 border border-zinc-800/80 rounded-lg overflow-hidden focus-within:border-cyan-500 select-text">
+          <div
+            spellCheck={true}
+            className="w-full h-full flex-1 min-h-0 nn-quicknote-editor bg-zinc-900/40 border border-zinc-800/80 rounded-lg overflow-hidden focus-within:border-cyan-500 select-text"
+          >
             <CodeMirror
               value={bodyInput}
               height="100%"
@@ -1515,10 +1792,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             {bodyInput.trim() ? (
               <div
                 className={`${
-                  typeof document !== 'undefined' &&
-                  document.documentElement.getAttribute('data-theme') === 'light'
-                    ? 'prose'
-                    : 'prose prose-invert'
+                  quickTheme === 'light' ? 'prose' : 'prose prose-invert'
                 } prose-sm max-w-none text-xs leading-relaxed`}
               >
                 <ReactMarkdown

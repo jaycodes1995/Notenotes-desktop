@@ -21,6 +21,8 @@ import {
   FolderInput,
   Monitor,
   Zap,
+  Cloud,
+  Archive,
 } from 'lucide-react';
 import {
   AvailableAppUpdate,
@@ -34,16 +36,23 @@ import {
 } from '../lib/updater';
 import {
   AppThemePreset,
+  CloudDirectoryImportSummary,
   CustomHotstring,
+  DriveBackupStatus,
   EditorFontFamily,
   EditorPreferences,
   EditorWidthMode,
   HotstringMap,
+  Note,
   NoteSortBy,
   NoteSortOrder,
+  OptionsModalTab,
   ShortcutActionId,
   ShortcutCategory,
   ShortcutMap,
+  SyncConfig,
+  SyncProgress,
+  VaultProfile,
 } from '../types/note';
 import {
   DEFAULT_CUSTOM_HOTSTRINGS,
@@ -62,10 +71,19 @@ import {
   getTrayBehaviorSettings,
   saveTrayBehaviorSettings,
 } from '../services/desktopTraySettings';
+import { DriveBrowseFile } from '../services/sync/adapters/googleDriveAdapter';
+import {
+  ImportAppsOptions,
+  ImportSourceApp,
+  MultiAppImportResult,
+} from '../services/import/multiAppImporter';
+import { SyncSettingsModal } from './SyncSettingsModal';
+import { ImportAppsModal } from './ImportAppsModal';
 
 interface JoplinOptionsModalProps {
   isOpen: boolean;
-  initialTab?: 'options' | 'shortcuts' | 'hotstrings';
+  initialTab?: OptionsModalTab;
+  onTabChange?: (tab: OptionsModalTab) => void;
   onClose: () => void;
   editorPrefs: EditorPreferences;
   onUpdateEditorPrefs: (next: EditorPreferences) => void;
@@ -80,11 +98,50 @@ interface JoplinOptionsModalProps {
   activeNotesCount?: number;
   startupUpdate?: AvailableAppUpdate | null;
   onOpenQuickNote?: () => void;
+  // Unified Sync & Import Props
+  activeProfile?: VaultProfile;
+  syncConfig?: SyncConfig;
+  onUpdateSyncConfig?: (config: SyncConfig) => void;
+  onTriggerSync?: () => void;
+  onBackupToGoogleDrive?: (tokenOverride?: string) => Promise<{ backedUpCount: number; failedCount: number }>;
+  driveBackupStatus?: DriveBackupStatus;
+  onScanGoogleDrive?: (folderId?: string, folderName?: string) => Promise<number>;
+  onImportCloudDirectory?: (
+    provider: 'gdrive' | 'onedrive' | 'dropbox',
+    folderRef?: string,
+    folderName?: string,
+    tokenOverride?: string,
+    destinationNotebook?: string
+  ) => Promise<CloudDirectoryImportSummary>;
+  onImportSpecificDriveFiles?: (
+    files: DriveBrowseFile[],
+    notebookName?: string,
+    tokenOverride?: string
+  ) => Promise<CloudDirectoryImportSummary>;
+  notebooks?: string[];
+  isSyncing?: boolean;
+  syncProgress?: SyncProgress;
+  onUpdateSyncProgress?: (progress: SyncProgress) => void;
+  notes?: Note[];
+  onImportNotes?: (importedNotes: Note[]) => Promise<{ importedCount: number; updatedCount: number } | void> | void;
+  onCreateDatedSnapshot?: (tokenOverride?: string) => Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }>;
+  syncPaused?: boolean;
+  onToggleSyncPaused?: () => void;
+  driveSessionExpired?: boolean;
+  onReconnectGoogleDrive?: () => Promise<void>;
+  nextAutoSyncAt?: number | null;
+  onImportFiles?: (
+    files: FileList | File[] | any[],
+    sourceApp: ImportSourceApp,
+    rootNotebook?: string,
+    options?: ImportAppsOptions
+  ) => Promise<MultiAppImportResult>;
 }
 
 export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   isOpen,
   initialTab = 'options',
+  onTabChange,
   onClose,
   editorPrefs,
   onUpdateEditorPrefs,
@@ -99,8 +156,30 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   activeNotesCount = 0,
   startupUpdate = null,
   onOpenQuickNote,
+  activeProfile,
+  syncConfig,
+  onUpdateSyncConfig,
+  onTriggerSync,
+  onBackupToGoogleDrive,
+  driveBackupStatus,
+  onScanGoogleDrive,
+  onImportCloudDirectory,
+  onImportSpecificDriveFiles,
+  notebooks = [],
+  isSyncing = false,
+  syncProgress = { active: false, phase: 'idle', stage: '', current: 0, total: 0, percentage: 0, message: '' },
+  onUpdateSyncProgress,
+  notes = [],
+  onImportNotes,
+  onCreateDatedSnapshot,
+  syncPaused = false,
+  onToggleSyncPaused,
+  driveSessionExpired = false,
+  onReconnectGoogleDrive,
+  nextAutoSyncAt = null,
+  onImportFiles,
 }) => {
-  const [tab, setTab] = useState<'options' | 'shortcuts' | 'hotstrings'>(initialTab);
+  const [tab, setTab] = useState<OptionsModalTab>(initialTab);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory>('all');
   const [search, setSearch] = useState('');
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
@@ -237,6 +316,22 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     return () => window.removeEventListener('keydown', handleCapture, true);
   }, [recordingId, shortcuts, onUpdateShortcuts]);
 
+  useEffect(() => {
+    if (!isOpen || recordingId || recordingQuickNoteHotkey) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isOpen, recordingId, recordingQuickNoteHotkey, onClose]);
+
+  const handleSelectTab = (next: OptionsModalTab) => {
+    setTab(next);
+    onTabChange?.(next);
+  };
+
   if (!isOpen) return null;
 
   const handleHotstringChange = (id: ShortcutActionId, rawVal: string) => {
@@ -299,52 +394,92 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
         {/* Header */}
         <div className="p-4 border-b border-zinc-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 font-bold text-white text-sm">
             <Sliders size={17} className="text-cyan-400" />
-            <span>NoteNotes Preferences, Hotkeys & Snippets</span>
+            <span>NoteNotes Preferences, Hotkeys &amp; Snippets</span>
           </div>
           <button
+            type="button"
             onClick={onClose}
             className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white"
+            aria-label="Close options"
           >
             <X size={18} />
           </button>
         </div>
 
-        {/* Mode Tabs */}
+        {/* Unified 5-Tab Top Pill-Tab Bar */}
         <div className="px-4 py-2.5 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-2 bg-zinc-950/40">
-          <div className="flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-900/90 border border-zinc-800 rounded-xl">
             <button
-              onClick={() => setTab('options')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                tab === 'options' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              type="button"
+              onClick={() => handleSelectTab('options')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+                tab === 'options'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
               }`}
             >
-              <Sliders size={13} /> Note & Editor Options
+              <Sliders size={13} /> Note &amp; Editor Options
             </button>
             <button
-              onClick={() => setTab('shortcuts')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                tab === 'shortcuts' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              type="button"
+              onClick={() => handleSelectTab('hotkeys')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+                tab === 'hotkeys'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
               }`}
             >
-              <Keyboard size={13} /> Hotkeys & Hotstrings ({SHORTCUT_DEFINITIONS.length})
+              <Keyboard size={13} /> Hotkeys &amp; Hotstrings ({SHORTCUT_DEFINITIONS.length})
             </button>
             <button
-              onClick={() => setTab('hotstrings')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                tab === 'hotstrings' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
+              type="button"
+              onClick={() => handleSelectTab('snippets')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+                tab === 'snippets'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
               }`}
             >
               <Sparkles size={13} /> Custom Snippets ({customHotstrings.length})
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('sync')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+                tab === 'sync'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Cloud size={13} />
+              <span>Sync &amp; Backup</span>
+              {isSyncing ? (
+                <RefreshCw size={11} className="animate-spin shrink-0" />
+              ) : syncPaused ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+              ) : null}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('import')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+                tab === 'import'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Archive size={13} /> Import &amp; Export
+            </button>
           </div>
 
-          {tab === 'shortcuts' && (
+          {tab === 'hotkeys' && (
             <button
+              type="button"
               onClick={() => {
                 onUpdateShortcuts(getDefaultShortcutMap());
                 onUpdateHotstrings(getDefaultHotstringMap());
@@ -357,14 +492,16 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
           )}
           {tab === 'options' && (
             <button
+              type="button"
               onClick={() => onUpdateEditorPrefs(DEFAULT_EDITOR_PREFS)}
               className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs flex items-center gap-1.5 transition"
             >
               <RotateCcw size={12} /> Reset Options
             </button>
           )}
-          {tab === 'hotstrings' && (
+          {tab === 'snippets' && (
             <button
+              type="button"
               onClick={() => onUpdateCustomHotstrings(DEFAULT_CUSTOM_HOTSTRINGS)}
               className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg text-xs flex items-center gap-1.5 transition"
             >
@@ -1139,7 +1276,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
             </div>
           )}
 
-          {tab === 'shortcuts' && (
+          {tab === 'hotkeys' && (
             <div className="space-y-4">
               {/* Hotstring Quick Info */}
               <div className="bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 px-3.5 py-2.5 rounded-xl flex items-center justify-between gap-3">
@@ -1303,7 +1440,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
             </div>
           )}
 
-          {tab === 'hotstrings' && (
+          {tab === 'snippets' && (
             <div className="space-y-5">
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
                 <div className="font-semibold text-white text-sm">Create Custom Text-Expansion Hotstring</div>
@@ -1391,6 +1528,64 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {tab === 'sync' &&
+            syncConfig &&
+            onUpdateSyncConfig &&
+            onTriggerSync &&
+            onBackupToGoogleDrive &&
+            driveBackupStatus &&
+            onScanGoogleDrive &&
+            onImportCloudDirectory &&
+            onImportNotes &&
+            onCleanDuplicatesNow && (
+              <SyncSettingsModal
+                embedded
+                isOpen={isOpen}
+                onClose={onClose}
+                activeProfile={activeProfile}
+                syncConfig={syncConfig}
+                onUpdateSyncConfig={onUpdateSyncConfig}
+                onTriggerSync={onTriggerSync}
+                onBackupToGoogleDrive={onBackupToGoogleDrive}
+                driveBackupStatus={driveBackupStatus}
+                onScanGoogleDrive={onScanGoogleDrive}
+                onImportCloudDirectory={onImportCloudDirectory}
+                onImportSpecificDriveFiles={onImportSpecificDriveFiles}
+                notebooks={notebooks}
+                isSyncing={isSyncing}
+                syncProgress={syncProgress}
+                onUpdateSyncProgress={onUpdateSyncProgress}
+                notes={notes}
+                onImportNotes={onImportNotes}
+                onOpenImportTab={() => handleSelectTab('import')}
+                editorPrefs={editorPrefs}
+                onUpdateEditorPrefs={onUpdateEditorPrefs}
+                onCleanDuplicatesNow={onCleanDuplicatesNow}
+                onCreateDatedSnapshot={onCreateDatedSnapshot}
+                syncPaused={syncPaused}
+                onToggleSyncPaused={onToggleSyncPaused}
+                driveSessionExpired={driveSessionExpired}
+                onReconnectGoogleDrive={onReconnectGoogleDrive}
+                nextAutoSyncAt={nextAutoSyncAt}
+                onSafeResetVault={onSafeResetVault}
+              />
+            )}
+
+          {tab === 'import' && onImportFiles && (
+            <ImportAppsModal
+              embedded
+              isOpen={isOpen}
+              onClose={onClose}
+              onImportFiles={onImportFiles}
+              isSyncing={isSyncing}
+              syncProgress={syncProgress}
+              activeProfile={activeProfile}
+              notes={notes}
+              onUpdateSyncProgress={onUpdateSyncProgress}
+              onImportNotes={onImportNotes}
+            />
           )}
         </div>
       </div>

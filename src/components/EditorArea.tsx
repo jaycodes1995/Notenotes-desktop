@@ -45,12 +45,15 @@ import {
   HotstringMap,
   Note,
   NoteSortBy,
+  OptionsModalTab,
   ShortcutActionId,
   ShortcutMap,
+  SyncConfig,
 } from '../types/note';
 import { RichMarkdownToolbar } from './RichMarkdownToolbar';
 import { MarkdownEditor } from './MarkdownEditor';
 import { applyRichMarkdownCommand, remarkJoplinExtensions } from '../services/markdownTools';
+import { formatSyncStatusBadgeLabel, getEffectiveSyncMode } from '../services/sync/syncGuardrails';
 import {
   extractImageIdFromUri,
   getCachedImageObjectUrl,
@@ -353,12 +356,12 @@ interface EditorAreaProps {
   onToggleInspector: () => void;
   onToggleTask: (noteId: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
-  onOpenOptionsModal: () => void;
-  onOpenSyncModal?: () => void;
+  onOpenOptionsModal: (tab?: OptionsModalTab) => void;
   onOpenNoteProperties: () => void;
   onOpenHistoryDrawer: () => void;
   onFlushVersionSnapshot: (noteId: string) => void;
   driveBackupStatus?: DriveBackupStatus;
+  syncConfig?: SyncConfig;
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
   editorMode: 'edit' | 'split' | 'preview';
@@ -418,11 +421,11 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onToggleTask,
   onOpenStatsModal,
   onOpenOptionsModal,
-  onOpenSyncModal,
   onOpenNoteProperties,
   onOpenHistoryDrawer,
   onFlushVersionSnapshot,
   driveBackupStatus,
+  syncConfig,
   syncPaused = false,
   onToggleSyncPaused,
   editorMode,
@@ -778,7 +781,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 </button>
               )}
               <button
-                onClick={onOpenOptionsModal}
+                onClick={() => onOpenOptionsModal('options')}
                 className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-cyan-400"
                 title={`NoteNotes Preferences & Shortcuts (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
               >
@@ -1228,7 +1231,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             hotstrings={hotstrings}
             disabled={Boolean(activeNote.locked)}
             onCommand={(cmd, opts) => applyRichMarkdownCommand(editorViewRef.current, cmd, opts)}
-            onOpenShortcutsModal={onOpenOptionsModal}
+            onOpenShortcutsModal={() => onOpenOptionsModal('hotkeys')}
             showFindReplace={isFindReplaceOpen}
             onToggleFindReplace={() => setIsFindReplaceOpen(prev => !prev)}
           />
@@ -1454,7 +1457,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             {driveBackupStatus && (
               <button
                 type="button"
-                onClick={onOpenSyncModal}
+                onClick={() => onOpenOptionsModal('sync')}
                 className="flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition"
                 title="Sync & Google Drive Backup Settings (NoteNotes_Backup)"
               >
@@ -1479,6 +1482,22 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 <span className={`hidden sm:inline ${driveBackupStatus.state === 'paused' ? 'text-amber-300 font-medium' : ''}`}>
                   {driveBackupStatus.label}
                 </span>
+              </button>
+            )}
+            {syncConfig && (
+              <button
+                type="button"
+                onClick={() => onOpenOptionsModal('sync')}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition ${
+                  syncPaused
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                    : getEffectiveSyncMode(syncConfig) === 'push'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                    : 'bg-zinc-800/80 border-zinc-700/80 text-zinc-300 hover:text-white hover:bg-zinc-700/80'
+                }`}
+                title={`Sync Mode: ${formatSyncStatusBadgeLabel(syncConfig, syncPaused)} — Click to configure`}
+              >
+                <span>{formatSyncStatusBadgeLabel(syncConfig, syncPaused)}</span>
               </button>
             )}
             {onToggleSyncPaused && (

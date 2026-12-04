@@ -31,7 +31,6 @@ import {
   Trash2,
   PauseCircle,
   ShieldAlert,
-  ArrowLeftRight,
   ArrowUpRight,
   ArrowDownLeft,
   Clock,
@@ -152,6 +151,8 @@ interface SyncSettingsModalProps {
   onReconnectGoogleDrive?: () => Promise<void>;
   nextAutoSyncAt?: number | null;
   onSafeResetVault?: () => Promise<{ exportedCount: number; backupFilename: string }>;
+  embedded?: boolean;
+  onOpenImportTab?: () => void;
 }
 
 export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
@@ -183,6 +184,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   onReconnectGoogleDrive,
   nextAutoSyncAt = null,
   onSafeResetVault,
+  embedded = false,
+  onOpenImportTab,
 }) => {
   const activeProfileId = activeProfile?.id;
   const [config, setConfig] = useState<SyncConfig>(syncConfig);
@@ -227,6 +230,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
   const [showSafeResetConfirm, setShowSafeResetConfirm] = useState<boolean>(false);
   const [isResettingVault, setIsResettingVault] = useState<boolean>(false);
+  const [savedFeedback, setSavedFeedback] = useState<boolean>(false);
 
   useEffect(() => {
     setConfig(syncConfig);
@@ -311,7 +315,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     };
   }, [folderSearchQuery, allDriveFoldersCache, isOpen, activeTab, activeProfileId, hasFullDriveToken]);
 
-  if (!isOpen) return null;
+  if (!embedded && !isOpen) return null;
 
   const isLocalBackupTarget = config.target === 'local';
   const currentFolder = folderStack[folderStack.length - 1];
@@ -328,6 +332,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleSave = () => {
     onUpdateSyncConfig(config);
+    if (embedded) {
+      setSavedFeedback(true);
+      window.setTimeout(() => setSavedFeedback(false), 2000);
+      return;
+    }
     onClose();
   };
 
@@ -951,53 +960,47 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  return (
-    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
-        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
-          <div className="flex items-center gap-2 font-bold text-white">
-            <Settings size={18} className="text-cyan-400" />
-            <span>Sync, Cloud Providers & E2EE Settings</span>
-          </div>
-          <button onClick={onClose} className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white">
-            <X size={18} />
-          </button>
-        </div>
+  const subTabsBar = (
+    <div className="inline-flex items-center gap-1 p-1 bg-zinc-900/90 border border-zinc-800 rounded-xl">
+      <button
+        type="button"
+        onClick={() => setActiveTab('cloud')}
+        className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+          activeTab === 'cloud'
+            ? 'bg-sky-500 text-zinc-950 font-semibold'
+            : 'font-medium text-zinc-400 hover:text-white'
+        }`}
+      >
+        <Cloud size={13} /> Cloud Providers &amp; Sync
+      </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab('import')}
+        className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+          activeTab === 'import'
+            ? 'bg-sky-500 text-zinc-950 font-semibold'
+            : 'font-medium text-zinc-400 hover:text-white'
+        }`}
+      >
+        <FolderSearch size={13} /> Drive Folder Import
+      </button>
+      <button
+        type="button"
+        onClick={() => setActiveTab('security')}
+        className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+          activeTab === 'security'
+            ? 'bg-sky-500 text-zinc-950 font-semibold'
+            : 'font-medium text-zinc-400 hover:text-white'
+        }`}
+      >
+        <Lock size={13} /> Security &amp; Duplicates
+      </button>
+    </div>
+  );
 
-        {/* 3 Horizontal Modal Tabs */}
-        <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-950/40">
-          <div className="inline-flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setActiveTab('cloud')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                activeTab === 'cloud' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <Cloud size={13} /> Cloud & Backup
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('import')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                activeTab === 'import' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <FolderSearch size={13} /> Drive Import
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('security')}
-              className={`px-3 py-1.5 text-xs font-medium rounded-md flex items-center gap-1.5 transition ${
-                activeTab === 'security' ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <Lock size={13} /> Security & Duplicates
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs text-zinc-300">
+  const innerContent = (
+    <div className="space-y-5 text-xs text-zinc-300">
+      {embedded && <div className="flex flex-wrap items-center justify-between gap-2">{subTabsBar}</div>}
           {/* Sync / Import Percentage Progress Bar */}
           {(syncProgress.active || syncProgress.phase !== 'idle') && (
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-2">
@@ -1663,7 +1666,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       Pre-push <code className="text-zinc-300">manifest.backup</code> &amp; &gt;5 bulk-delete guardrail active
                     </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
                       onClick={() => {
@@ -1687,29 +1690,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         </span>
                       </div>
                       <p className="text-[10px] text-zinc-400 leading-snug">
-                        Safe Restore. Restores cloud notes to local IndexedDB without overwriting remote files.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const updated = { ...config, syncMode: 'merge' as SyncMode };
-                        setConfig(updated);
-                        onUpdateSyncConfig(updated);
-                      }}
-                      className={`text-left p-2.5 rounded-lg border transition space-y-1 ${
-                        activeSyncMode === 'merge'
-                          ? 'bg-cyan-600/15 border-cyan-500 text-white'
-                          : 'bg-zinc-900/70 border-zinc-800 text-zinc-300 hover:border-zinc-700'
-                      }`}
-                    >
-                      <div className="font-semibold text-[11px] flex items-center gap-1.5">
-                        <ArrowLeftRight size={13} className="text-cyan-400 shrink-0" />
-                        Two-Way Merge
-                      </div>
-                      <p className="text-[10px] text-zinc-400 leading-snug">
-                        Additive merge using <code className="text-zinc-300">rev</code> &amp; timestamps with safe Conflict copies.
+                        Manual restore only. Downloads cloud notes into local IndexedDB without modifying Drive or running on an auto-timer.
                       </p>
                     </button>
 
@@ -1731,24 +1712,25 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         Push Local → Drive
                       </div>
                       <p className="text-[10px] text-zinc-400 leading-snug">
-                        Snapshots <code className="text-zinc-300">manifest.backup</code> first, then syncs deltas &amp; confirms deletes.
+                        Mirrors local changes outward on manual click or 5–15 min schedule. Snapshots <code className="text-zinc-300">manifest.backup</code> first &amp; confirms deletes.
                       </p>
                     </button>
                   </div>
                 </div>
 
-                {/* User-Configurable Scheduled Auto-Sync Cadence & Delta Uploads */}
+                {/* User-Configurable Scheduled Auto-Push Cadence & Delta Uploads */}
                 <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-white flex items-center gap-1.5">
                       <Clock size={15} className="text-cyan-400" />
-                      Scheduled Auto-Sync Interval
+                      Scheduled Auto-Push Interval
                     </div>
                     <AutoSyncCountdown
                       nextAutoSyncAt={nextAutoSyncAt}
                       intervalMinutes={effectiveInterval}
                       syncPaused={syncPaused}
                       isConfigured={targetConfigured}
+                      syncMode={activeSyncMode}
                     />
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -1790,7 +1772,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     })}
                   </div>
                   <p className="text-[10px] text-zinc-400">
-                    Delta-only uploads compare note <code className="text-zinc-300">rev</code> &amp; <code className="text-zinc-300">updatedAt</code> so unchanged notes are skipped. Empty local vaults never delete remote cloud notes.
+                    Scheduled timers run only in <code className="text-zinc-300">Push Local → Drive</code> mode (and pause when hidden to tray). Delta uploads compare <code className="text-zinc-300">rev</code> &amp; <code className="text-zinc-300">updatedAt</code>, and empty local vaults never delete Drive files.
                   </p>
                 </div>
 
@@ -2446,8 +2428,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
             </div>
           )}
 
-          {/* E2EE Section */}
-          {activeTab === 'security' && (
+          {/* E2EE Section (Always visible in Cloud & Backup and Security tabs) */}
+          {(activeTab === 'cloud' || activeTab === 'security') && (
           <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 font-semibold text-white">
@@ -2571,8 +2553,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         try {
                           await onSafeResetVault();
                           setShowSafeResetConfirm(false);
-                          onClose();
-                          onOpenImportAppsModal?.();
+                          if (onOpenImportTab) {
+                            onOpenImportTab();
+                          } else {
+                            onClose();
+                            onOpenImportAppsModal?.();
+                          }
                         } finally {
                           setIsResettingVault(false);
                         }
@@ -2587,33 +2573,74 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               )}
             </div>
           )}
+    </div>
+  );
+
+  const actionFooter = (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <button
+        type="button"
+        onClick={() => {
+          onUpdateSyncConfig(config);
+          onTriggerSync();
+        }}
+        disabled={isSyncing}
+        className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-2 transition"
+      >
+        <RefreshCw size={14} className={isSyncing ? 'animate-spin text-cyan-400' : ''} />
+        {isSyncing
+          ? `Syncing (${syncProgress.percentage}%)`
+          : `Sync Now (${getEffectiveSyncMode(config) === 'push' ? 'Push' : 'Pull'})`}
+      </button>
+      <div className="flex items-center gap-2">
+        {savedFeedback && (
+          <span className="flex items-center gap-1 text-emerald-400 text-xs font-medium">
+            <CheckCircle2 size={14} /> Sync settings saved
+          </span>
+        )}
+        {!embedded && (
+          <button type="button" onClick={onClose} className="px-4 py-2 hover:bg-zinc-800 rounded-lg text-zinc-400">
+            Cancel
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={handleSave}
+          className="bg-sky-500 hover:bg-sky-400 text-zinc-950 px-4 py-2 rounded-lg text-xs font-semibold transition"
+        >
+          Save Sync Settings
+        </button>
+      </div>
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <div className="space-y-5">
+        {innerContent}
+        <div className="pt-4 border-t border-zinc-800">{actionFooter}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div className="bg-zinc-900 border border-zinc-700/80 rounded-xl w-full max-w-2xl max-h-[88vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+          <div className="flex items-center gap-2 font-bold text-white">
+            <Settings size={18} className="text-cyan-400" />
+            <span>Sync, Cloud Providers &amp; E2EE Settings</span>
+          </div>
+          <button onClick={onClose} className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white">
+            <X size={18} />
+          </button>
         </div>
 
-        <div className="p-4 border-t border-zinc-800 flex items-center justify-between bg-zinc-900/80">
-          <button
-            onClick={() => {
-              onUpdateSyncConfig(config);
-              onTriggerSync();
-            }}
-            disabled={isSyncing}
-            className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg flex items-center gap-2 transition"
-          >
-            <RefreshCw size={14} className={isSyncing ? 'animate-spin text-cyan-400' : ''} />
-            {isSyncing
-              ? `Syncing (${syncProgress.percentage}%)`
-              : `Sync Now (${
-                  getEffectiveSyncMode(config) === 'push'
-                    ? 'Push'
-                    : getEffectiveSyncMode(config) === 'pull'
-                    ? 'Pull'
-                    : 'Merge'
-                })`}
-          </button>
-          <div className="flex items-center gap-2">
-            <button onClick={onClose} className="px-4 py-2 hover:bg-zinc-800 rounded-lg text-zinc-400">Cancel</button>
-            <button onClick={handleSave} className="bg-cyan-600 hover:bg-cyan-500 text-white px-5 py-2 rounded-lg font-medium transition">Save Settings</button>
-          </div>
-        </div>
+        <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-950/40">{subTabsBar}</div>
+
+        <div className="flex-1 overflow-y-auto p-6">{innerContent}</div>
+
+        <div className="p-4 border-t border-zinc-800 bg-zinc-900/80">{actionFooter}</div>
       </div>
     </div>
   );

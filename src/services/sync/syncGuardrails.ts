@@ -35,10 +35,19 @@ export function setBackgroundSyncPaused(paused: boolean, profileId?: string): vo
   }
 }
 
+export function hasLegacyMergeSyncMode(config?: SyncConfig | null): boolean {
+  const rawMode = (config as { syncMode?: string } | null | undefined)?.syncMode;
+  return rawMode === 'merge' || rawMode === 'two-way';
+}
+
 export function getEffectiveSyncMode(config?: SyncConfig | null): SyncMode {
-  const mode = config?.syncMode;
-  if (mode === 'merge' || mode === 'push' || mode === 'pull') {
-    return mode;
+  const rawMode = (config as { syncMode?: string } | null | undefined)?.syncMode;
+  if (rawMode === 'push' || rawMode === 'pull') {
+    return rawMode;
+  }
+  // Cleanly migrate legacy Two-Way Merge configs to Push Local -> Drive
+  if (rawMode === 'merge' || rawMode === 'two-way') {
+    return 'push';
   }
   // Safe Pull-First default so newly connected accounts never overwrite remote Drive files
   return 'pull';
@@ -106,6 +115,16 @@ export function exceedsBulkDeleteThreshold(deleteCount: number): boolean {
 
 export function formatSyncModeLabel(mode: SyncMode): string {
   if (mode === 'push') return 'Push Local → Drive';
-  if (mode === 'pull') return 'Pull Drive → Local (Safe Restore)';
-  return 'Two-Way Merge';
+  return 'Pull Drive → Local (Safe Restore)';
+}
+
+export function formatSyncStatusBadgeLabel(
+  config?: SyncConfig | null,
+  syncPaused = false
+): string {
+  if (syncPaused) return 'Sync Paused';
+  const mode = getEffectiveSyncMode(config);
+  if (mode === 'pull') return 'Pull Mode';
+  const interval = normalizeSyncIntervalMinutes(config?.syncIntervalMinutes, config?.autoSync);
+  return interval > 0 ? `Auto-Push (${interval}m)` : 'Manual Push';
 }
