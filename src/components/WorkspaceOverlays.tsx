@@ -141,8 +141,6 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         customHotstrings={vault.customHotstrings}
         onUpdateCustomHotstrings={vault.updateCustomHotstrings}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
-        onSafeResetVault={vault.safeResetVaultForFreshImport}
-        activeNotesCount={vault.notes.filter(n => !n.trash).length}
         startupUpdate={startupUpdate}
         onOpenQuickNote={onOpenQuickNote}
         activeProfile={vault.activeProfile}

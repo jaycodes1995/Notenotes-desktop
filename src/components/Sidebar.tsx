@@ -27,6 +27,8 @@ import {
   ChevronsUpDown,
   ChevronsDownUp,
   Zap,
+  Cloud,
+  Settings,
 } from 'lucide-react';
 import { DriveBackupStatus, Note, OptionsModalTab, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
 import { getProfileColorPreset } from '../services/profileManager';
@@ -79,6 +81,34 @@ interface NotebookTreeNode {
   fullPath: string;
   children: NotebookTreeNode[];
   noteCount: number;
+}
+
+function formatSyncTargetName(target?: string): string {
+  switch (target) {
+    case 'gdrive':
+      return 'Google Drive';
+    case 'dropbox':
+      return 'Dropbox';
+    case 'onedrive':
+      return 'OneDrive';
+    case 'webdav':
+      return 'WebDAV';
+    case 's3':
+      return 'S3';
+    case 'firebase':
+      return 'Firebase';
+    case 'local':
+      return 'Local Folder';
+    default:
+      return '';
+  }
+}
+
+function formatCountdownMmSs(remainingMs: number): string {
+  const totalSec = Math.max(0, Math.ceil(remainingMs / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
 }
 
 function getNotebookAncestorChain(notebookPath?: string | null): Set<string> {
@@ -220,13 +250,46 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? 'bg-emerald-400'
       : 'bg-zinc-500';
 
-  const syncTargetLabel =
+  const syncIntervalMinutes = normalizeSyncIntervalMinutes(
+    syncConfig?.syncIntervalMinutes,
+    syncConfig?.autoSync
+  );
+  const effectiveSyncMode = getEffectiveSyncMode(syncConfig);
+  const isPrimaryConfigured = isSyncTargetConfigured(syncConfig, activeProfile?.id);
+  const isCountingCollapsed = Boolean(
+    !isOpen &&
+      effectiveSyncMode === 'push' &&
+      nextAutoSyncAt &&
+      !syncPaused &&
+      syncIntervalMinutes > 0 &&
+      isPrimaryConfigured
+  );
+  const [collapsedNow, setCollapsedNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isCountingCollapsed) return;
+    setCollapsedNow(Date.now());
+    const id = window.setInterval(() => {
+      setCollapsedNow(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [isCountingCollapsed, nextAutoSyncAt]);
+
+  const connectedTargetNames: string[] = [];
+  const primaryDisplayName = formatSyncTargetName(syncConfig?.target);
+  if (primaryDisplayName && syncConfig?.target !== 'none') {
+    connectedTargetNames.push(primaryDisplayName);
+  }
+  if (
     syncConfig?.secondaryMirrorEnabled &&
     syncConfig.secondaryTarget &&
     syncConfig.secondaryTarget !== 'none' &&
     syncConfig.secondaryTarget !== syncConfig.target
-      ? `${syncConfig.target} + ${syncConfig.secondaryTarget}`
-      : syncConfig?.target || '';
+  ) {
+    const secondaryDisplayName = formatSyncTargetName(syncConfig.secondaryTarget);
+    if (secondaryDisplayName) connectedTargetNames.push(secondaryDisplayName);
+  }
+  const syncTargetLabel = connectedTargetNames.join(' + ');
 
   const syncDotTitle =
     isSyncing || driveBackupStatus?.state === 'backing-up'
@@ -234,6 +297,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
       : syncPaused
       ? 'Background sync paused (signed in)'
       : driveBackupStatus?.label || (syncTargetLabel ? `Sync target: ${syncTargetLabel}` : 'Sync settings');
+
+  const collapsedCountdownText =
+    isSyncing || driveBackupStatus?.state === 'backing-up'
+      ? 'Syncing now...'
+      : syncPaused || driveBackupStatus?.state === 'paused'
+      ? 'Paused'
+      : driveBackupStatus?.state === 'error' || syncProgress.phase === 'error'
+      ? `Error: ${driveBackupStatus?.label || syncProgress.message || 'Sync failed'}`
+      : isCountingCollapsed && nextAutoSyncAt
+      ? `Next auto-push: ${formatCountdownMmSs(nextAutoSyncAt - collapsedNow)}`
+      : driveBackupStatus?.label || 'Ready';
+
+  const collapsedSyncTooltip = [
+    `Sync & Backup — Profile: ${activeProfile?.name || 'Main Vault'}`,
+    `Targets: ${syncTargetLabel || 'Not configured'}`,
+    collapsedCountdownText,
+  ].join(' · ');
 
   if (!isOpen) {
     return (
@@ -271,22 +351,34 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <button onClick={onOpenStatsModal} className="p-2 hover:bg-zinc-800 rounded-lg" title={`Vault Statistics (${shortcuts['app.vaultStats']})`}>
           <BarChart3 size={20} />
         </button>
-        <button
-          type="button"
-          onClick={() => onOpenOptionsModal('options')}
-          className="p-2 hover:bg-zinc-800 rounded-lg relative"
-          title={`Options, Sync & Import (${shortcuts['app.openOptions'] || 'Ctrl+,'}) · ${syncDotTitle}`}
-          aria-label="Open Options"
-        >
-          {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
-            <RefreshCw size={20} className="animate-spin text-cyan-400" />
-          ) : (
-            <>
-              <Sliders size={20} />
-              <span className={`w-2 h-2 rounded-full ${syncDotClass} absolute top-1.5 right-1.5`} />
-            </>
-          )}
-        </button>
+
+        <div className="mt-auto pt-3 border-t border-zinc-800/80 w-full flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onOpenOptionsModal('sync')}
+            className={`p-2 hover:bg-zinc-800 rounded-lg relative transition ${
+              syncPaused ? 'text-amber-300' : 'text-zinc-300 hover:text-cyan-300'
+            }`}
+            title={collapsedSyncTooltip}
+            aria-label="Open Sync & Backup"
+          >
+            {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
+              <RefreshCw size={19} className="animate-spin text-cyan-400" />
+            ) : (
+              <Cloud size={19} />
+            )}
+            <span className={`w-2 h-2 rounded-full ${syncDotClass} absolute top-1.5 right-1.5`} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenOptionsModal('options')}
+            className="p-2 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white transition"
+            title={`Options & Preferences (${shortcuts['app.openOptions'] || 'Ctrl+,'})`}
+            aria-label="Open Options & Preferences"
+          >
+            <Settings size={19} />
+          </button>
+        </div>
       </div>
     );
   }

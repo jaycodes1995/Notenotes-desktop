@@ -218,6 +218,21 @@ export interface DriveBackupStatus {
   lastRunAt?: number;
 }
 
+export type SyncChannelPhase = 'idle' | 'syncing' | 'up-to-date' | 'paused' | 'error';
+
+export interface SyncChannelStatus {
+  target: SyncTargetType;
+  label: string;
+  status: SyncChannelPhase;
+  statusText: string;
+  progress: number;
+  current: number;
+  total: number;
+  isPaused: boolean;
+  lastSyncAt?: number;
+  error?: string;
+}
+
 export interface BulkDeletePromptState {
   id: string;
   target: string;
@@ -256,5 +271,4 @@ export interface CloudDirectoryImportSummary {
   skippedItems: ImportSkippedItem[];
 }
 
-export type OptionsModalTab = 'options' | 'hotkeys' | 'snippets' | 'sync' | 'import';
-
+export type OptionsModalTab = 'options' | 'hotkeys' | 'sync' | 'import';

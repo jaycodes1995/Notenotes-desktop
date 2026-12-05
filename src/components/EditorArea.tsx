@@ -31,10 +31,6 @@ import {
   FolderTree,
   Sliders,
   Menu,
-  Cloud,
-  RefreshCw,
-  PauseCircle,
-  PlayCircle,
   Columns2,
 } from 'lucide-react';
 import { ResizeHandle } from './ResizeHandle';
@@ -48,12 +44,13 @@ import {
   OptionsModalTab,
   ShortcutActionId,
   ShortcutMap,
+  SyncChannelStatus,
   SyncConfig,
 } from '../types/note';
 import { RichMarkdownToolbar } from './RichMarkdownToolbar';
 import { MarkdownEditor } from './MarkdownEditor';
+import { DualSyncStatusBar } from './DualSyncStatusBar';
 import { applyRichMarkdownCommand, remarkJoplinExtensions } from '../services/markdownTools';
-import { formatSyncStatusBadgeLabel, getEffectiveSyncMode } from '../services/sync/syncGuardrails';
 import {
   extractImageIdFromUri,
   getCachedImageObjectUrl,
@@ -364,6 +361,14 @@ interface EditorAreaProps {
   syncConfig?: SyncConfig;
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
+  activeProfileName?: string;
+  primarySync?: SyncChannelStatus;
+  secondarySync?: SyncChannelStatus | null;
+  nextAutoSyncAt?: number | null;
+  isSyncing?: boolean;
+  onPushPrimarySync?: () => void;
+  onPushSecondarySync?: () => void;
+  onToggleSecondarySyncPaused?: () => void;
   editorMode: 'edit' | 'split' | 'preview';
   setEditorMode: (m: 'edit' | 'split' | 'preview') => void;
   jumpToHeadingRequest?: { text: string; lineIndex: number; nonce: number } | null;
@@ -424,10 +429,18 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onOpenNoteProperties,
   onOpenHistoryDrawer,
   onFlushVersionSnapshot,
-  driveBackupStatus,
+  driveBackupStatus: _driveBackupStatus,
   syncConfig,
-  syncPaused = false,
+  syncPaused: _syncPaused = false,
   onToggleSyncPaused,
+  activeProfileName = 'main',
+  primarySync,
+  secondarySync = null,
+  nextAutoSyncAt = null,
+  isSyncing = false,
+  onPushPrimarySync,
+  onPushSecondarySync,
+  onToggleSecondarySyncPaused,
   editorMode,
   setEditorMode,
   jumpToHeadingRequest,
@@ -1437,95 +1450,51 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
         </div>
 
         {/* Bottom Word & Vault Status Bar */}
-        <div className="h-7 px-3 bg-zinc-900/90 border-t border-zinc-800 flex items-center justify-between text-[11px] text-zinc-400 shrink-0 select-none tabular-nums">
-          <div className="flex items-center gap-3 truncate">
+        <div className="h-7 px-3 bg-zinc-900/90 border-t border-zinc-800 flex items-center justify-between gap-2 text-[11px] text-zinc-400 shrink-0 select-none tabular-nums">
+          <div className="flex items-center gap-2.5 min-w-0 truncate">
             {activeNote ? (
               <>
-                <span className="text-zinc-200 font-medium">{activeWordStats.words.toLocaleString()} words</span>
-                <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>{activeWordStats.chars.toLocaleString()} chars ({activeWordStats.charsNoSpaces.toLocaleString()} no spaces)</span>
-                <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>{activeWordStats.lines.toLocaleString()} lines</span>
-                <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>~{activeWordStats.readMin} min read</span>
+                <span className="text-zinc-200 font-medium shrink-0">{activeWordStats.words.toLocaleString()} words</span>
+                <span aria-hidden="true" className="text-zinc-600 hidden xl:inline">·</span>
+                <span className="hidden xl:inline truncate">
+                  {activeWordStats.chars.toLocaleString()} chars ({activeWordStats.charsNoSpaces.toLocaleString()} no spaces)
+                </span>
+                <span aria-hidden="true" className="text-zinc-600 hidden lg:inline">·</span>
+                <span className="hidden lg:inline shrink-0">{activeWordStats.lines.toLocaleString()} lines</span>
+                <span aria-hidden="true" className="text-zinc-600 hidden md:inline">·</span>
+                <span className="hidden md:inline shrink-0">~{activeWordStats.readMin} min read</span>
               </>
             ) : (
               <span>No note selected</span>
             )}
           </div>
-          <div className="flex items-center gap-2.5 shrink-0">
-            {driveBackupStatus && (
-              <button
-                type="button"
-                onClick={() => onOpenOptionsModal('sync')}
-                className="flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition"
-                title="Sync & Google Drive Backup Settings (NoteNotes_Backup)"
-              >
-                {driveBackupStatus.state === 'backing-up' ? (
-                  <RefreshCw size={11} className="animate-spin text-cyan-400" />
-                ) : driveBackupStatus.state === 'paused' ? (
-                  <PauseCircle size={11} className="text-amber-400" />
-                ) : (
-                  <Cloud
-                    size={11}
-                    className={
-                      driveBackupStatus.state === 'up-to-date'
-                        ? 'text-emerald-400'
-                        : driveBackupStatus.state === 'pending'
-                        ? 'text-amber-400'
-                        : driveBackupStatus.state === 'error'
-                        ? 'text-red-400'
-                        : 'text-zinc-500'
-                    }
-                  />
-                )}
-                <span className={`hidden sm:inline ${driveBackupStatus.state === 'paused' ? 'text-amber-300 font-medium' : ''}`}>
-                  {driveBackupStatus.label}
-                </span>
-              </button>
-            )}
-            {syncConfig && (
-              <button
-                type="button"
-                onClick={() => onOpenOptionsModal('sync')}
-                className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition ${
-                  syncPaused
-                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
-                    : getEffectiveSyncMode(syncConfig) === 'push'
-                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
-                    : 'bg-zinc-800/80 border-zinc-700/80 text-zinc-300 hover:text-white hover:bg-zinc-700/80'
-                }`}
-                title={`Sync Mode: ${formatSyncStatusBadgeLabel(syncConfig, syncPaused)} — Click to configure`}
-              >
-                <span>{formatSyncStatusBadgeLabel(syncConfig, syncPaused)}</span>
-              </button>
-            )}
-            {onToggleSyncPaused && (
-              <button
-                type="button"
-                onClick={onToggleSyncPaused}
-                className={`flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium transition ${
-                  syncPaused
-                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
-                    : 'bg-zinc-800/80 border-zinc-700/80 text-zinc-300 hover:text-white hover:bg-zinc-700/80'
-                }`}
-                title={
-                  syncPaused
-                    ? 'Background sync is paused (click to resume automatic cloud sync)'
-                    : 'Pause background cloud sync while keeping signed in'
-                }
-              >
-                {syncPaused ? <PlayCircle size={10} /> : <PauseCircle size={10} />}
-                <span>{syncPaused ? 'Resume Sync' : 'Pause Sync'}</span>
-              </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {primarySync && (
+              <DualSyncStatusBar
+                profileId={profileId}
+                activeProfileName={activeProfileName}
+                primarySync={primarySync}
+                secondarySync={secondarySync}
+                syncConfig={syncConfig}
+                nextAutoSyncAt={nextAutoSyncAt}
+                isSyncing={isSyncing}
+                onPushPrimary={() => onPushPrimarySync?.()}
+                onPushSecondary={() => onPushSecondarySync?.()}
+                onTogglePrimaryPaused={() => onToggleSyncPaused?.()}
+                onToggleSecondaryPaused={() => onToggleSecondarySyncPaused?.()}
+                onOpenSyncSettings={() => onOpenOptionsModal('sync')}
+              />
             )}
             <button
               onClick={onOpenStatsModal}
-              className="flex items-center gap-1.5 text-zinc-400 hover:text-cyan-400 transition shrink-0"
+              className="flex items-center gap-1.5 text-zinc-400 hover:text-cyan-400 transition shrink-0 border-l border-zinc-800 pl-2"
               title={`Open Vault Statistics (${shortcuts['app.vaultStats'] || 'Alt+S'})`}
             >
               <BarChart3 size={12} className="text-cyan-400" />
-              <span>Vault: {vaultWordStats.notesCount} notes · {vaultWordStats.words.toLocaleString()} words</span>
+              <span>
+                <span className="hidden xl:inline">Vault: </span>
+                {vaultWordStats.notesCount} notes · {vaultWordStats.words.toLocaleString()} words
+              </span>
             </button>
           </div>
         </div>

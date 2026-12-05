@@ -21,6 +21,45 @@ interface DropboxEntry {
   rev?: string;
 }
 
+const ILLEGAL_DROPBOX_PATH_CHARS_RE = /[\\:*?"<>|\x00-\x1f\x7f]/g;
+
+/**
+ * Normalizes Dropbox API v2 paths:
+ * - Joins segments
+ * - Strips illegal Dropbox characters (\, :, *, ?, ", <, >, |)
+ * - Collapses duplicate slashes (// -> /)
+ * - Trims leading/trailing slashes and segment whitespace
+ * - Returns "" for root (never "/") and "/..." for any non-root path
+ */
+export function normalizeDropboxPath(...segments: string[]): string {
+  const joined = segments
+    .filter((seg): seg is string => typeof seg === 'string' && seg.length > 0)
+    .join('/');
+
+  const sanitizedParts = joined
+    .replace(ILLEGAL_DROPBOX_PATH_CHARS_RE, '')
+    .replace(/\/+/g, '/')
+    .split('/')
+    .map(part => part.trim())
+    .filter(part => part.length > 0 && part !== '.' && part !== '..');
+
+  if (sanitizedParts.length === 0) {
+    return '';
+  }
+
+  return `/${sanitizedParts.join('/')}`;
+}
+
+function encodeDropboxApiArg(arg: Record<string, unknown>): string {
+  return JSON.stringify(arg).replace(/[\u007f-\uffff]/g, ch =>
+    '\\u' + ('0000' + ch.charCodeAt(0).toString(16)).slice(-4)
+  );
+}
+
+function isDropboxNotFound409(status: number, errBody: string): boolean {
+  return status === 409 && errBody.includes('not_found');
+}
+
 function resolveSyncProfileId(config?: SyncConfig): string {
   if (config?.profileSlug) {
     const match = listProfiles().find(p => p.slug === config.profileSlug);
@@ -54,7 +93,7 @@ async function fetchDropboxWithAutoRefresh(
   const token = await resolveDropboxToken(config, false);
   if (!token) {
     throw new Error(
-      'Dropbox access token is missing. Use "Sign In & Grab OAuth Token" in Options → Sync & Backup.'
+      'Dropbox access token is missing. Use "Sign in with Dropbox" in Options → Sync & Backup.'
     );
   }
   let res = await fetch(url, makeInit(token));
@@ -67,17 +106,135 @@ async function fetchDropboxWithAutoRefresh(
   return res;
 }
 
+async function createFolder(config: SyncConfig, folderPath: string): Promise<void> {
+  const normalizedPath = normalizeDropboxPath(folderPath);
+  if (!normalizedPath) return;
+
+  const res = await fetchDropboxWithAutoRefresh(
+    config,
+    'https://api.dropboxapi.com/2/files/create_folder_v2',
+    tok => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ path: normalizedPath, autorename: false }),
+    })
+  );
+
+  if (res.status === 409) {
+    const errBody = await res.text().catch(() => '');
+    if (errBody.includes('conflict/folder') || errBody.includes('conflict')) {
+      return;
+    }
+    throw new Error(`Dropbox create_folder_v2 error (409): ${errBody}`);
+  }
+  if (!res.ok) {
+    throw new Error(
+      `Dropbox create_folder_v2 failed (${res.status}): ${await res.text().catch(() => '')}`
+    );
+  }
+}
+
+async function downloadFile(config: SyncConfig, filePath: string): Promise<string | null> {
+  const normalizedPath = normalizeDropboxPath(filePath);
+  if (!normalizedPath) return null;
+
+  const res = await fetchDropboxWithAutoRefresh(
+    config,
+    'https://content.dropboxapi.com/2/files/download',
+    tok => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Dropbox-API-Arg': encodeDropboxApiArg({ path: normalizedPath }),
+      },
+    })
+  );
+
+  if (res.status === 409) {
+    const errBody = await res.text().catch(() => '');
+    if (isDropboxNotFound409(res.status, errBody)) {
+      return null;
+    }
+    throw new Error(`Dropbox download error (409): ${errBody}`);
+  }
+  if (!res.ok) {
+    return null;
+  }
+  return res.text();
+}
+
+async function listFolder(config: SyncConfig, folderPath: string): Promise<DropboxEntry[]> {
+  const normalizedPath = normalizeDropboxPath(folderPath);
+  const entries: DropboxEntry[] = [];
+
+  let res = await fetchDropboxWithAutoRefresh(
+    config,
+    'https://api.dropboxapi.com/2/files/list_folder',
+    tok => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ path: normalizedPath, recursive: true }),
+    })
+  );
+
+  if (res.status === 409) {
+    const errBody = await res.text().catch(() => '');
+    if (isDropboxNotFound409(res.status, errBody)) {
+      if (normalizedPath) {
+        await createFolder(config, normalizedPath).catch(() => {
+          // Ignore folder bootstrap failure on read
+        });
+      }
+      return [];
+    }
+    throw new Error(`Dropbox list_folder error (409): ${errBody}`);
+  }
+  if (!res.ok) {
+    throw new Error(
+      `Dropbox list_folder failed (${res.status}): ${await res.text().catch(() => '')}`
+    );
+  }
+
+  let data = await res.json();
+  entries.push(...(data.entries || []));
+
+  while (data.has_more && data.cursor) {
+    res = await fetchDropboxWithAutoRefresh(
+      config,
+      'https://api.dropboxapi.com/2/files/list_folder/continue',
+      tok => ({
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tok}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ cursor: data.cursor }),
+      })
+    );
+    if (!res.ok) {
+      throw new Error(`Dropbox list_folder/continue failed (${res.status})`);
+    }
+    data = await res.json();
+    entries.push(...(data.entries || []));
+  }
+
+  return entries;
+}
+
 export async function scanDropboxFolderForImport(
   token: string,
   folderPath = '',
   onProgress?: (progress: SyncProgress) => void,
   refreshOptions?: { profileId?: string; clientId?: string }
 ): Promise<CloudImportResult> {
-  const normalizedPath = folderPath.trim()
-    ? folderPath.trim().startsWith('/')
-      ? folderPath.trim()
-      : `/${folderPath.trim()}`
-    : '';
+  // Blank or "/" resolves strictly to "" for Dropbox root list_folder; non-root starts with a single "/"
+  const normalizedPath = normalizeDropboxPath(folderPath);
   const rootLabel = normalizedPath ? normalizedPath.replace(/^\/+/, '') : 'Dropbox';
 
   let activeToken = token.trim();
@@ -124,6 +281,21 @@ export async function scanDropboxFolderForImport(
     body: JSON.stringify({ path: normalizedPath, recursive: true }),
   }));
 
+  if (res.status === 409) {
+    const errBody = await res.text().catch(() => '');
+    if (isDropboxNotFound409(res.status, errBody)) {
+      onProgress?.({
+        active: false,
+        phase: 'done',
+        current: 0,
+        total: 0,
+        percentage: 100,
+        message: `Dropbox folder "${rootLabel}" does not exist yet (0 notes found).`,
+      });
+      return { notes: [], folders: [] };
+    }
+    throw new Error(`Dropbox API error (409): ${errBody}`);
+  }
   if (!res.ok) {
     throw new Error(`Dropbox API error (${res.status}): ${await res.text()}`);
   }
@@ -149,19 +321,25 @@ export async function scanDropboxFolderForImport(
   const mdFiles: { pathDisplay: string; name: string; notebook: string; modified?: string }[] = [];
 
   for (const entry of entries) {
-    const rel = (entry.path_display || entry.name).replace(/^\/+/, '');
+    const rawRel = (entry.path_display || entry.name).replace(/^\/+/, '');
+    const rel = rawRel.replace(/\/+/g, '/');
     if (entry['.tag'] === 'folder') {
       if (rel) discoveredFolders.add(rel);
     } else if (entry['.tag'] === 'file' && entry.name.toLowerCase().endsWith('.md')) {
       const lastSlash = rel.lastIndexOf('/');
       const notebook = lastSlash > 0 ? rel.slice(0, lastSlash) : rootLabel;
       discoveredFolders.add(notebook);
-      mdFiles.push({
-        pathDisplay: entry.path_display || `/${entry.name}`,
-        name: entry.name,
-        notebook,
-        modified: entry.server_modified,
-      });
+      const safeDownloadPath = entry.path_display
+        ? normalizeDropboxPath(entry.path_display)
+        : normalizeDropboxPath(normalizedPath, entry.name);
+      if (safeDownloadPath) {
+        mdFiles.push({
+          pathDisplay: safeDownloadPath,
+          name: entry.name,
+          notebook,
+          modified: entry.server_modified,
+        });
+      }
     }
   }
 
@@ -182,7 +360,7 @@ export async function scanDropboxFolderForImport(
       method: 'POST',
       headers: {
         Authorization: `Bearer ${tok}`,
-        'Dropbox-API-Arg': JSON.stringify({ path: file.pathDisplay }),
+        'Dropbox-API-Arg': encodeDropboxApiArg({ path: normalizeDropboxPath(file.pathDisplay) }),
       },
     }));
     if (!dlRes.ok) continue;
@@ -211,13 +389,17 @@ export async function scanDropboxFolderForImport(
 }
 
 function buildDropboxProfileRoot(config: SyncConfig): string {
-  const base = resolveProfileRemoteBasePath(config).replace(/^\/+|\/+$/g, '');
-  return `/${base}`;
+  const normalized = normalizeDropboxPath(resolveProfileRemoteBasePath(config));
+  return normalized || '/NoteNotes_Backup/main';
 }
 
-function joinDropboxPath(root: string, relPath: string): string {
-  const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  return cleanRel ? `${root}/${cleanRel}` : root;
+function sanitizeRelativeUploadPath(relPath: string): string {
+  const normalized = normalizeDropboxPath(relPath).replace(/^\/+/, '');
+  if (!normalized || normalized === '.md' || normalized === '.enc') {
+    const ext = normalized.endsWith('.enc') ? '.enc' : '.md';
+    return `Untitled Note${ext}`;
+  }
+  return normalized;
 }
 
 function shouldDownloadDropboxPayload(relPath: string): boolean {
@@ -249,59 +431,14 @@ export const dropboxAdapter: SyncTargetAdapter = {
   async listFiles(config: SyncConfig): Promise<RemoteFile[]> {
     const profileRoot = buildDropboxProfileRoot(config);
     const rootLowerPrefix = `${profileRoot.toLowerCase()}/`;
-    const entries: DropboxEntry[] = [];
-
-    let res = await fetchDropboxWithAutoRefresh(
-      config,
-      'https://api.dropboxapi.com/2/files/list_folder',
-      tok => ({
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${tok}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ path: profileRoot, recursive: true }),
-      })
-    );
-
-    if (res.status === 409) {
-      const errBody = await res.text().catch(() => '');
-      if (errBody.includes('not_found')) {
-        return [];
-      }
-      throw new Error(`Dropbox list_folder error (409): ${errBody}`);
-    }
-    if (!res.ok) {
-      throw new Error(`Dropbox list_folder failed (${res.status}): ${await res.text().catch(() => '')}`);
-    }
-
-    let data = await res.json();
-    entries.push(...(data.entries || []));
-
-    while (data.has_more && data.cursor) {
-      res = await fetchDropboxWithAutoRefresh(
-        config,
-        'https://api.dropboxapi.com/2/files/list_folder/continue',
-        tok => ({
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${tok}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ cursor: data.cursor }),
-        })
-      );
-      if (!res.ok) {
-        throw new Error(`Dropbox list_folder/continue failed (${res.status})`);
-      }
-      data = await res.json();
-      entries.push(...(data.entries || []));
-    }
+    const entries = await listFolder(config, profileRoot);
 
     const mapped = entries
       .filter((entry: DropboxEntry) => entry['.tag'] === 'file')
       .map((entry: DropboxEntry) => {
-        const display = entry.path_display || joinDropboxPath(profileRoot, entry.name);
+        const display = normalizeDropboxPath(
+          entry.path_display || normalizeDropboxPath(profileRoot, entry.name)
+        );
         const relPath = display.toLowerCase().startsWith(rootLowerPrefix)
           ? display.slice(rootLowerPrefix.length)
           : entry.name;
@@ -323,19 +460,9 @@ export const dropboxAdapter: SyncTargetAdapter = {
       const batch = toDownload.slice(i, i + BATCH_SIZE);
       await Promise.all(
         batch.map(async item => {
-          const dlRes = await fetchDropboxWithAutoRefresh(
-            config,
-            'https://content.dropboxapi.com/2/files/download',
-            tok => ({
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${tok}`,
-                'Dropbox-API-Arg': JSON.stringify({ path: item.displayPath }),
-              },
-            })
-          );
-          if (dlRes.ok) {
-            item.remoteFile.content = await dlRes.text();
+          const text = await downloadFile(config, item.displayPath);
+          if (text !== null) {
+            item.remoteFile.content = text;
           }
         })
       );
@@ -345,7 +472,11 @@ export const dropboxAdapter: SyncTargetAdapter = {
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
     const profileRoot = buildDropboxProfileRoot(config);
-    const targetPath = joinDropboxPath(profileRoot, file.path);
+    const safeRel = sanitizeRelativeUploadPath(file.path);
+    const targetPath = normalizeDropboxPath(profileRoot, safeRel);
+    if (!targetPath) {
+      throw new Error('Cannot upload to Dropbox root without a filename.');
+    }
     const res = await fetchDropboxWithAutoRefresh(
       config,
       'https://content.dropboxapi.com/2/files/upload',
@@ -353,7 +484,7 @@ export const dropboxAdapter: SyncTargetAdapter = {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${tok}`,
-          'Dropbox-API-Arg': JSON.stringify({
+          'Dropbox-API-Arg': encodeDropboxApiArg({
             path: targetPath,
             mode: 'overwrite',
             autorename: false,
@@ -369,7 +500,9 @@ export const dropboxAdapter: SyncTargetAdapter = {
   },
   async deleteFile(config: SyncConfig, path: string): Promise<void> {
     const profileRoot = buildDropboxProfileRoot(config);
-    const targetPath = joinDropboxPath(profileRoot, path);
+    const targetPath = normalizeDropboxPath(profileRoot, path);
+    if (!targetPath) return;
+
     const res = await fetchDropboxWithAutoRefresh(
       config,
       'https://api.dropboxapi.com/2/files/delete_v2',
@@ -384,7 +517,7 @@ export const dropboxAdapter: SyncTargetAdapter = {
     );
     if (res.status === 409) {
       const body = await res.text().catch(() => '');
-      if (body.includes('not_found')) return;
+      if (isDropboxNotFound409(res.status, body)) return;
       throw new Error(`Dropbox delete failed (409): ${body}`);
     }
     if (!res.ok) {

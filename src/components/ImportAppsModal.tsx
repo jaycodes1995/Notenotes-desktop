@@ -12,8 +12,15 @@ import {
   Image as ImageIcon,
   Download,
   Archive,
+  FolderSearch,
 } from 'lucide-react';
-import { Note, SyncProgress, VaultProfile } from '../types/note';
+import {
+  CloudDirectoryImportSummary,
+  Note,
+  SyncConfig,
+  SyncProgress,
+  VaultProfile,
+} from '../types/note';
 import {
   ImportAppsOptions,
   ImportSourceApp,
@@ -24,9 +31,11 @@ import {
   exportAllProfilesZip,
   smartImportZip,
 } from '../services/sync/zipBackup';
+import { DriveBrowseFile } from '../services/sync/adapters/googleDriveAdapter';
 import { getActiveProfile } from '../services/profileManager';
 import { closeProfileDatabase, openProfileDatabase } from '../services/localVault';
 import { ToggleSwitch } from './ToggleSwitch';
+import { GoogleDriveFolderImportCard } from './GoogleDriveFolderImportCard';
 
 interface ImportAppsModalProps {
   isOpen: boolean;
@@ -44,6 +53,22 @@ interface ImportAppsModalProps {
   notes?: Note[];
   onUpdateSyncProgress?: (progress: SyncProgress) => void;
   onImportNotes?: (importedNotes: Note[]) => Promise<{ importedCount: number; updatedCount: number } | void> | void;
+  syncConfig?: SyncConfig;
+  onUpdateSyncConfig?: (config: SyncConfig) => void;
+  onImportCloudDirectory?: (
+    provider: 'gdrive' | 'onedrive' | 'dropbox',
+    folderRef?: string,
+    folderName?: string,
+    tokenOverride?: string,
+    destinationNotebook?: string
+  ) => Promise<CloudDirectoryImportSummary>;
+  onImportSpecificDriveFiles?: (
+    files: DriveBrowseFile[],
+    notebookName?: string,
+    tokenOverride?: string
+  ) => Promise<CloudDirectoryImportSummary>;
+  notebooks?: string[];
+  driveSessionExpired?: boolean;
 }
 
 const APP_PRESETS: {
@@ -167,7 +192,14 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
   notes = [],
   onUpdateSyncProgress,
   onImportNotes,
+  syncConfig,
+  onUpdateSyncConfig,
+  onImportCloudDirectory,
+  onImportSpecificDriveFiles,
+  notebooks = [],
+  driveSessionExpired = false,
 }) => {
+  const [importSourceMode, setImportSourceMode] = useState<'local' | 'gdrive'>('local');
   const [selectedApp, setSelectedApp] = useState<ImportSourceApp>('auto');
   const [rootNotebook, setRootNotebook] = useState<string>('');
   const [includeTxt, setIncludeTxt] = useState<boolean>(true);
@@ -403,8 +435,51 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
         )}
       </div>
 
-      {/* Universal Importer */}
-      <div className="space-y-3.5">
+      {/* Import Source Toggle: Local Files/Archives vs Google Drive Folder Import */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="inline-flex items-center gap-1 p-1 bg-zinc-900/90 border border-zinc-800 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setImportSourceMode('local')}
+            className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+              importSourceMode === 'local'
+                ? 'bg-sky-500 text-zinc-950 font-semibold'
+                : 'font-medium text-zinc-400 hover:text-white'
+            }`}
+          >
+            <FolderOpen size={13} /> Local Files / Archives (.zip, .jex, .md, Obsidian)
+          </button>
+          <button
+            type="button"
+            onClick={() => setImportSourceMode('gdrive')}
+            className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+              importSourceMode === 'gdrive'
+                ? 'bg-sky-500 text-zinc-950 font-semibold'
+                : 'font-medium text-zinc-400 hover:text-white'
+            }`}
+          >
+            <FolderSearch size={13} /> Google Drive Folder Import
+          </button>
+        </div>
+      </div>
+
+      {importSourceMode === 'gdrive' ? (
+        <GoogleDriveFolderImportCard
+          isOpen={embedded || isOpen}
+          activeProfile={currentProfile}
+          syncConfig={syncConfig}
+          onUpdateSyncConfig={onUpdateSyncConfig}
+          onImportCloudDirectory={onImportCloudDirectory}
+          onImportSpecificDriveFiles={onImportSpecificDriveFiles}
+          notebooks={notebooks}
+          notes={notes}
+          isSyncing={isSyncing}
+          syncProgress={syncProgress}
+          driveSessionExpired={driveSessionExpired}
+        />
+      ) : (
+        /* Universal Importer */
+        <div className="space-y-3.5">
           {/* Compact 4-Pill Source Selector */}
           <div className="space-y-2">
             <div className="font-semibold text-white flex items-center gap-1.5">
@@ -670,7 +745,8 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
               <span>{error}</span>
             </div>
           )}
-      </div>
+        </div>
+      )}
     </div>
   );
 

@@ -76,6 +76,12 @@ export default function App() {
         onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)} onOpenHistoryDrawer={() => vault.setIsHistoryDrawerOpen(true)}
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty} driveBackupStatus={vault.driveBackupStatus}
         syncConfig={vault.syncConfig} syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
+        activeProfileName={vault.activeProfile.slug || vault.activeProfile.name}
+        primarySync={vault.primarySync} secondarySync={vault.secondarySync}
+        nextAutoSyncAt={vault.nextAutoSyncAt} isSyncing={vault.isSyncing}
+        onPushPrimarySync={() => void vault.pushPrimarySync()}
+        onPushSecondarySync={() => void vault.pushSecondarySync()}
+        onToggleSecondarySyncPaused={vault.toggleSecondarySyncPaused}
         editorMode={vault.editorMode} setEditorMode={vault.setEditorMode} jumpToHeadingRequest={jumpToHeadingRequest}
         isFindReplaceOpen={vault.isFindReplaceOpen} setIsFindReplaceOpen={vault.setIsFindReplaceOpen}
         editorPrefs={vault.editorPrefs} onUpdateEditorPrefs={vault.updateEditorPrefs} shortcuts={vault.shortcuts}
