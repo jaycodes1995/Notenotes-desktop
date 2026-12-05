@@ -1,6 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import CodeMirror from '@uiw/react-codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { EditorView, placeholder } from '@codemirror/view';
@@ -71,7 +69,6 @@ import {
 } from '../services/shortcuts';
 import {
   applyRichMarkdownCommand,
-  remarkJoplinExtensions,
   RichMarkdownCommand,
 } from '../services/markdownTools';
 import { liveMarkdownExtension } from '../services/editor/liveMarkdownExtension';
@@ -79,6 +76,7 @@ import {
   handleSmartListEnter,
   handleSmartTabIndent,
 } from '../services/editor/markdownKeymapHelpers';
+import { MarkdownPreview } from './MarkdownPreview';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -97,20 +95,6 @@ export interface QuickNoteMiniWindowProps {
 
 type CaptureMode = 'new' | 'append';
 type QuickViewMode = 'edit' | 'preview';
-
-const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
-
-function allowQuickPreviewUrlTransform(url: string): string {
-  const trimmed = (url || '').trim();
-  if (
-    trimmed.startsWith('notenotes-img://') ||
-    trimmed.startsWith('blob:') ||
-    SAFE_IMAGE_DATA_URL_RE.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  return defaultUrlTransform(url);
-}
 
 function formatQuickDateTime(ts: number): string {
   const d = new Date(ts);
@@ -1196,8 +1180,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       ? 'h-screen w-screen bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden select-none'
       : 'fixed bottom-5 right-5 z-[85] w-[440px] max-w-[calc(100vw-24px)] h-[380px] max-h-[calc(100vh-40px)] bg-zinc-950 border border-zinc-700/90 rounded-xl shadow-2xl text-zinc-100 flex flex-col overflow-hidden';
 
-  let checkboxRenderIdx = 0;
-
   return (
     <div
       role={mode === 'overlay' ? 'dialog' : undefined}
@@ -1788,48 +1770,13 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             />
           </div>
         ) : (
-          <div className="w-full h-full flex-1 overflow-y-auto bg-zinc-900/40 border border-zinc-800/80 rounded-lg p-3 select-text">
+          <div className="w-full h-full flex-1 overflow-y-auto bg-zinc-900/40 border border-zinc-800/80 rounded-lg p-3.5 select-text">
             {bodyInput.trim() ? (
-              <div
-                className={`${
-                  quickTheme === 'light' ? 'prose' : 'prose prose-invert'
-                } prose-sm max-w-none text-xs leading-relaxed`}
-              >
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
-                  urlTransform={allowQuickPreviewUrlTransform}
-                  components={{
-                    hr: () => <hr className="my-3 border-t-2 border-zinc-700/80 rounded-full" />,
-                    a: ({ href, children, ...props }) => (
-                      <a
-                        href={href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300"
-                        {...props}
-                      >
-                        {children}
-                      </a>
-                    ),
-                    input: ({ node: _node, ...props }) => {
-                      if (props.type === 'checkbox') {
-                        const idx = checkboxRenderIdx++;
-                        return (
-                          <input
-                            type="checkbox"
-                            checked={Boolean(props.checked)}
-                            onChange={() => togglePreviewTaskCheckbox(idx)}
-                            className="cursor-pointer accent-cyan-500 mr-1.5 align-middle"
-                          />
-                        );
-                      }
-                      return <input {...props} />;
-                    },
-                  }}
-                >
-                  {bodyInput}
-                </ReactMarkdown>
-              </div>
+              <MarkdownPreview
+                compact
+                content={bodyInput}
+                onToggleCheckbox={togglePreviewTaskCheckbox}
+              />
             ) : (
               <div className="h-full flex items-center justify-center text-[11px] text-zinc-500">
                 Nothing to preview yet — switch to Edit to write Markdown.

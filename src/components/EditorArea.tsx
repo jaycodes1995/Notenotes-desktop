@@ -1,7 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorView } from '@codemirror/view';
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   Search,
   Pin,
@@ -49,13 +47,9 @@ import {
 } from '../types/note';
 import { RichMarkdownToolbar } from './RichMarkdownToolbar';
 import { MarkdownEditor } from './MarkdownEditor';
+import { MarkdownPreview } from './MarkdownPreview';
 import { DualSyncStatusBar } from './DualSyncStatusBar';
-import { applyRichMarkdownCommand, remarkJoplinExtensions } from '../services/markdownTools';
-import {
-  extractImageIdFromUri,
-  getCachedImageObjectUrl,
-  resolveImageUrl,
-} from '../services/storage/imageStore';
+import { applyRichMarkdownCommand } from '../services/markdownTools';
 
 function stripMarkdownPreview(raw: string): string {
   if (!raw) return '';
@@ -209,112 +203,6 @@ const NoteListItem = React.memo<NoteListItemProps>(({
     </div>
   );
 });
-
-const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
-
-function allowLocalImageUrlTransform(url: string): string {
-  const trimmed = (url || '').trim();
-  if (
-    trimmed.startsWith('notenotes-img://') ||
-    trimmed.startsWith('blob:') ||
-    SAFE_IMAGE_DATA_URL_RE.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  return defaultUrlTransform(url);
-}
-
-const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
-  src,
-  alt,
-  title,
-  className,
-  ...props
-}) => {
-  const imageId = extractImageIdFromUri(src);
-  const [resolvedSrc, setResolvedSrc] = useState<string>(() => {
-    if (!src) return '';
-    if (imageId) return getCachedImageObjectUrl(imageId) || '';
-    return src;
-  });
-  const [status, setStatus] = useState<'loading' | 'ready' | 'missing'>(() => {
-    if (!src) return 'missing';
-    if (!imageId) return 'ready';
-    return getCachedImageObjectUrl(imageId) ? 'ready' : 'loading';
-  });
-
-  useEffect(() => {
-    let cancelled = false;
-    if (!src) {
-      setResolvedSrc('');
-      setStatus('missing');
-      return;
-    }
-    if (!imageId) {
-      setResolvedSrc(src);
-      setStatus('ready');
-      return;
-    }
-
-    const cached = getCachedImageObjectUrl(imageId);
-    if (cached) {
-      setResolvedSrc(cached);
-      setStatus('ready');
-      return;
-    }
-
-    setStatus('loading');
-    void resolveImageUrl(src)
-      .then((url) => {
-        if (cancelled) return;
-        if (url) {
-          setResolvedSrc(url);
-          setStatus('ready');
-        } else {
-          setResolvedSrc('');
-          setStatus('missing');
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setResolvedSrc('');
-          setStatus('missing');
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [src, imageId]);
-
-  if (status === 'loading') {
-    return (
-      <span className="inline-flex items-center gap-2 px-3 py-2 my-2 rounded-lg border border-zinc-800 bg-zinc-900/70 text-xs text-zinc-400">
-        Loading image{alt ? `: ${alt}` : ''}...
-      </span>
-    );
-  }
-
-  if (status === 'missing' || !resolvedSrc) {
-    return (
-      <span className="inline-flex items-center gap-2 px-3 py-2 my-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-xs text-amber-300">
-        Missing local image{alt ? ` (${alt})` : ''}
-      </span>
-    );
-  }
-
-  return (
-    <img
-      src={resolvedSrc}
-      alt={alt || 'image'}
-      title={title}
-      loading="lazy"
-      onError={() => setStatus('missing')}
-      className={className || 'max-w-full rounded-lg border border-zinc-800/80 my-3 shadow-md'}
-      {...props}
-    />
-  );
-};
 
 interface EditorAreaProps {
   profileId?: string;
@@ -649,8 +537,6 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     const escaped = findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return (activeNote.content.match(new RegExp(escaped, 'gi')) || []).length;
   }, [isFindReplaceOpen, activeNote, findQuery]);
-
-  let checkboxRenderIdx = 0;
 
   return (
     <div className="flex-1 flex h-full overflow-hidden bg-zinc-950 text-zinc-100">
@@ -1301,73 +1187,33 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             const renderPreview = () => (
               <div
                 ref={previewContainerRef}
-                className="w-full h-full overflow-y-auto p-4 sm:p-8 bg-zinc-950"
+                className="w-full h-full overflow-y-auto p-4 sm:p-8 bg-zinc-950 select-text"
               >
                 <div
                   className={`${
-                    editorPrefs.theme === 'light' ? 'prose' : 'prose prose-invert'
-                  } ${
                     editorPrefs.editorFont === 'mono' ? 'font-mono' : 'font-sans'
                   } ${
                     editorPrefs.editorWidth === 'full' ? 'max-w-none' : 'max-w-[720px] mx-auto'
                   }`}
                   style={{ fontSize: `${editorPrefs.fontSize}px` }}
                 >
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm, remarkJoplinExtensions]}
-                    urlTransform={allowLocalImageUrlTransform}
-                    components={{
-                      img: MarkdownImage,
-                      a: ({ href, children, ...props }) => {
-                        if (href?.startsWith('#wikilink:')) {
-                          const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
-                          return (
-                            <button
-                              type="button"
-                              onClick={() => onSelectNoteByTitle(targetTitle)}
-                              className="text-cyan-400 underline decoration-cyan-500/50 hover:text-cyan-300 font-medium"
-                            >
-                              {children}
-                            </button>
-                          );
+                  <MarkdownPreview
+                    content={activeNote.content}
+                    onSelectWikiLink={onSelectNoteByTitle}
+                    onToggleCheckbox={(currentTaskIdx) => {
+                      const lines = activeNote.content.split('\n');
+                      let seen = 0;
+                      for (let i = 0; i < lines.length; i++) {
+                        if (/^\s*[-*+]\s+\[[ xX]\]/.test(lines[i])) {
+                          if (seen === currentTaskIdx) {
+                            onToggleTask(activeNote.id, i);
+                            break;
+                          }
+                          seen++;
                         }
-                        return (
-                          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                            {children}
-                          </a>
-                        );
-                      },
-                      input: ({ node, ...props }) => {
-                        if (props.type === 'checkbox') {
-                          const currentTaskIdx = checkboxRenderIdx++;
-                          return (
-                            <input
-                              type="checkbox"
-                              checked={Boolean(props.checked)}
-                              onChange={() => {
-                                const lines = activeNote.content.split('\n');
-                                let seen = 0;
-                                for (let i = 0; i < lines.length; i++) {
-                                  const t = lines[i].trim();
-                                  if (t.startsWith('- [ ]') || t.startsWith('- [x]')) {
-                                    if (seen === currentTaskIdx) {
-                                      onToggleTask(activeNote.id, i);
-                                      break;
-                                    }
-                                    seen++;
-                                  }
-                                }
-                              }}
-                              className="cursor-pointer accent-cyan-500 mr-2"
-                            />
-                          );
-                        }
-                        return <input {...props} />;
-                      },
+                      }
                     }}
-                  >
-                    {activeNote.content}
-                  </ReactMarkdown>
+                  />
                 </div>
               </div>
             );

@@ -474,3 +474,35 @@ function splitInlineJoplinTokens(text: string): any[] {
   }
   return nodes.length > 0 ? nodes : [{ type: 'text', value: text }];
 }
+
+/**
+ * Remark plugin that preserves single-newline soft line breaks inside paragraphs
+ * and inline phrasing nodes without affecting fenced code blocks or list splits.
+ */
+export function remarkSoftLineBreaks() {
+  return (tree: any) => {
+    const visit = (node: any) => {
+      if (!Array.isArray(node.children)) return;
+      const nextChildren: any[] = [];
+      for (const child of node.children) {
+        if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('\n')) {
+          const parts = child.value.split(/\r?\n/);
+          for (let i = 0; i < parts.length; i++) {
+            if (parts[i]) {
+              nextChildren.push({ type: 'text', value: parts[i] });
+            }
+            if (i < parts.length - 1) {
+              nextChildren.push({ type: 'break' });
+            }
+          }
+        } else {
+          visit(child);
+          nextChildren.push(child);
+        }
+      }
+      node.children = nextChildren;
+    };
+    visit(tree);
+  };
+}
+
