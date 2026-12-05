@@ -11,16 +11,23 @@ export interface PersistedOAuthRecord {
   provider: OAuthSyncProvider;
   accessToken: string;
   refreshToken?: string;
+  hasRefreshToken?: boolean;
   clientId?: string;
   scopeMode?: 'backup' | 'full';
   expiresAt?: number;
+  accountName?: string;
+  accountEmail?: string;
   updatedAt: number;
 }
 
 export interface DirectOAuthResult {
   accessToken: string;
   refreshToken?: string;
+  hasRefreshToken?: boolean;
   expiresIn?: number;
+  expiresAt?: number;
+  accountName?: string;
+  accountEmail?: string;
   clientId: string;
   redirectUri: string;
 }
@@ -37,6 +44,13 @@ export interface OAuthCallbackPayload {
 
 export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+
+const ENV_DROPBOX_APP_KEY = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_DROPBOX_APP_KEY || ''
+).trim();
+export const DEFAULT_DROPBOX_APP_KEY = ENV_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
+export const DROPBOX_OAUTH_PORT = 42813;
+export const DROPBOX_ELECTRON_REDIRECT_URI = `http://localhost:${DROPBOX_OAUTH_PORT}/callback`;
 
 const LEGACY_STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
 const OAUTH_STATE_PREFIX = 'notenotes_oauth_';
@@ -92,25 +106,36 @@ export function savePersistedOAuthToken(
   accessToken: string,
   options?: {
     refreshToken?: string;
+    hasRefreshToken?: boolean;
     clientId?: string;
     scopeMode?: 'backup' | 'full';
     expiresIn?: number;
+    expiresAt?: number;
+    accountName?: string;
+    accountEmail?: string;
     profileId?: string;
   }
 ): PersistedOAuthRecord {
   const store = readStore(options?.profileId);
   const prev = store[provider];
   const cleanToken = extractOAuthTokenFromInput(accessToken);
+  const nextRefreshToken = options?.refreshToken ?? prev?.refreshToken;
+  const computedExpiresAt =
+    typeof options?.expiresAt === 'number' && Number.isFinite(options.expiresAt)
+      ? options.expiresAt
+      : options?.expiresIn && options.expiresIn > 0
+      ? Date.now() + options.expiresIn * 1000
+      : prev?.expiresAt;
   const record: PersistedOAuthRecord = {
     provider,
     accessToken: cleanToken,
-    refreshToken: options?.refreshToken ?? prev?.refreshToken,
+    refreshToken: nextRefreshToken,
+    hasRefreshToken: options?.hasRefreshToken ?? (Boolean(nextRefreshToken) || prev?.hasRefreshToken),
     clientId: options?.clientId ?? prev?.clientId,
     scopeMode: options?.scopeMode ?? prev?.scopeMode,
-    expiresAt:
-      options?.expiresIn && options.expiresIn > 0
-        ? Date.now() + options.expiresIn * 1000
-        : prev?.expiresAt,
+    expiresAt: computedExpiresAt,
+    accountName: options?.accountName ?? prev?.accountName,
+    accountEmail: options?.accountEmail ?? prev?.accountEmail,
     updatedAt: Date.now(),
   };
   store[provider] = record;
@@ -122,9 +147,19 @@ export function clearPersistedOAuthToken(
   provider: OAuthSyncProvider,
   profileId?: string
 ): void {
-  const store = readStore(profileId);
+  const pid = profileId || getActiveProfileId();
+  const store = readStore(pid);
   delete store[provider];
-  writeStore(store, profileId);
+  writeStore(store, pid);
+
+  if (provider === 'dropbox' && typeof window !== 'undefined') {
+    const bridge = (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI;
+    if (bridge?.clearDropboxRefreshToken) {
+      void bridge.clearDropboxRefreshToken(pid).catch(() => {
+        // Ignore Electron safeStorage cleanup failure
+      });
+    }
+  }
 }
 
 /**
@@ -319,8 +354,13 @@ export function handleWebOAuthPopupReturnIfPresent(): boolean {
   return true;
 }
 
-export function getExpectedWebRedirectUri(): string {
-  if (typeof window === 'undefined') return 'http://localhost:3000/';
+export function getExpectedWebRedirectUri(provider?: OAuthSyncProvider): string {
+  if (typeof window === 'undefined') {
+    return provider === 'dropbox' ? 'http://localhost:3000' : 'http://localhost:3000/';
+  }
+  if (provider === 'dropbox') {
+    return window.location.origin;
+  }
   return `${window.location.origin}${window.location.pathname}`;
 }
 
@@ -330,6 +370,7 @@ interface ElectronOAuthBridge {
     provider: OAuthSyncProvider;
     clientId: string;
     state: string;
+    profileId?: string;
     driveScopeMode?: 'backup' | 'full';
     codeChallenge?: string;
     codeVerifier?: string;
@@ -337,20 +378,240 @@ interface ElectronOAuthBridge {
   }) => Promise<{
     accessToken: string;
     refreshToken?: string;
+    hasRefreshToken?: boolean;
     expiresIn?: number;
+    expiresAt?: number;
     redirectUri: string;
   }>;
+  refreshDropboxAccessToken?: (payload: {
+    profileId?: string;
+    clientId?: string;
+  }) => Promise<{
+    accessToken: string;
+    expiresIn?: number;
+    expiresAt?: number;
+    clientId?: string;
+  }>;
+  getDropboxRefreshTokenStatus?: (profileId?: string) => Promise<{
+    hasRefreshToken: boolean;
+    clientId?: string;
+    safeStorageAvailable?: boolean;
+  }>;
+  getDropboxSession?: (profileId?: string) => Promise<{
+    accessToken?: string;
+    expiresAt?: number;
+    hasRefreshToken: boolean;
+    clientId?: string;
+    accountName?: string;
+    accountEmail?: string;
+    safeStorageAvailable?: boolean;
+  }>;
+  saveDropboxSession?: (payload: {
+    profileId?: string;
+    accessToken?: string;
+    expiresAt?: number;
+    refreshToken?: string;
+    clientId?: string;
+    accountName?: string;
+    accountEmail?: string;
+  }) => Promise<{ ok: boolean; encrypted?: boolean }>;
+  clearDropboxRefreshToken?: (profileId?: string) => Promise<{ ok: boolean } | void>;
+}
+
+const inFlightDropboxRefreshByProfile = new Map<string, Promise<string | null>>();
+
+export function isDropboxAccessTokenExpired(rec: PersistedOAuthRecord | null): boolean {
+  if (!rec || !rec.accessToken?.trim()) return true;
+  if (typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt)) {
+    return Date.now() >= rec.expiresAt - 60_000;
+  }
+  return false;
+}
+
+export async function hydrateDropboxSessionFromSafeStorage(
+  profileId?: string
+): Promise<PersistedOAuthRecord | null> {
+  const pid = profileId || getActiveProfileId();
+  const existing = getPersistedOAuthRecord('dropbox', pid);
+  const electronBridge =
+    typeof window !== 'undefined'
+      ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
+      : undefined;
+  if (!electronBridge?.getDropboxSession) {
+    return existing;
+  }
+  try {
+    const safeSession = await electronBridge.getDropboxSession(pid);
+    if (!safeSession) return existing;
+    const token = safeSession.accessToken?.trim() || existing?.accessToken || '';
+    if (!token && !safeSession.hasRefreshToken) {
+      return existing;
+    }
+    const merged = savePersistedOAuthToken('dropbox', token, {
+      hasRefreshToken: safeSession.hasRefreshToken || existing?.hasRefreshToken,
+      clientId: safeSession.clientId || existing?.clientId || DEFAULT_DROPBOX_APP_KEY,
+      expiresAt: safeSession.expiresAt ?? existing?.expiresAt,
+      accountName: safeSession.accountName || existing?.accountName,
+      accountEmail: safeSession.accountEmail || existing?.accountEmail,
+      profileId: pid,
+    });
+    return merged;
+  } catch {
+    return existing;
+  }
+}
+
+export async function fetchDropboxAccountProfile(
+  accessToken: string
+): Promise<{ accountName?: string; accountEmail?: string }> {
+  if (!accessToken.trim()) return {};
+  try {
+    const res = await fetch('https://api.dropboxapi.com/2/users/get_current_account', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken.trim()}` },
+    });
+    if (!res.ok) return {};
+    const data = (await res.json()) as {
+      email?: string;
+      name?: { display_name?: string };
+    };
+    return {
+      accountName: data.name?.display_name?.trim() || undefined,
+      accountEmail: data.email?.trim() || undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+export async function ensureFreshDropboxAccessToken(
+  profileId?: string,
+  clientId?: string,
+  forceRefresh = false
+): Promise<string | null> {
+  const pid = profileId || getActiveProfileId();
+  let rec = getPersistedOAuthRecord('dropbox', pid);
+  if (!rec || (!rec.accessToken?.trim() && !rec.refreshToken)) {
+    rec = await hydrateDropboxSessionFromSafeStorage(pid);
+  }
+  const expired = forceRefresh || isDropboxAccessTokenExpired(rec);
+
+  if (!expired && rec?.accessToken?.trim()) {
+    return rec.accessToken.trim();
+  }
+
+  const inflightKey = `${pid}::${forceRefresh ? 'force' : 'auto'}`;
+  const existingPromise = inFlightDropboxRefreshByProfile.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async (): Promise<string | null> => {
+    const resolvedClientId =
+      clientId?.trim() || rec?.clientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
+    const electronBridge =
+      typeof window !== 'undefined'
+        ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
+        : undefined;
+
+    if (electronBridge?.refreshDropboxAccessToken) {
+      let shouldAttemptElectronRefresh =
+        Boolean(rec?.hasRefreshToken || rec?.refreshToken) || forceRefresh || !rec?.accessToken;
+
+      if (!shouldAttemptElectronRefresh && electronBridge.getDropboxRefreshTokenStatus) {
+        try {
+          const status = await electronBridge.getDropboxRefreshTokenStatus(pid);
+          shouldAttemptElectronRefresh = Boolean(status?.hasRefreshToken);
+        } catch {
+          // Ignore status probe error
+        }
+      }
+
+      if (shouldAttemptElectronRefresh) {
+        try {
+          const refreshed = await electronBridge.refreshDropboxAccessToken({
+            profileId: pid,
+            clientId: resolvedClientId,
+          });
+          if (refreshed?.accessToken) {
+            savePersistedOAuthToken('dropbox', refreshed.accessToken, {
+              hasRefreshToken: true,
+              clientId: refreshed.clientId || resolvedClientId,
+              expiresIn: refreshed.expiresIn,
+              expiresAt: refreshed.expiresAt,
+              profileId: pid,
+            });
+            return refreshed.accessToken;
+          }
+        } catch (err) {
+          if (forceRefresh || isDropboxAccessTokenExpired(rec)) {
+            throw err;
+          }
+        }
+      }
+    }
+
+    if (rec?.refreshToken?.trim()) {
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: rec.refreshToken.trim(),
+        client_id: resolvedClientId,
+      });
+      const res = await fetch('https://api.dropboxapi.com/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+      if (!res.ok || !data.access_token) {
+        throw new Error(
+          data.error_description ||
+            data.error ||
+            `Dropbox token refresh failed (HTTP ${res.status}).`
+        );
+      }
+      savePersistedOAuthToken('dropbox', data.access_token, {
+        refreshToken: data.refresh_token?.trim() || rec.refreshToken.trim(),
+        hasRefreshToken: true,
+        clientId: resolvedClientId,
+        expiresIn: data.expires_in,
+        profileId: pid,
+      });
+      return data.access_token;
+    }
+
+    return forceRefresh ? null : rec?.accessToken?.trim() || null;
+  })();
+
+  inFlightDropboxRefreshByProfile.set(inflightKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightDropboxRefreshByProfile.delete(inflightKey);
+  }
 }
 
 export async function launchDirectOAuthFlow(options: {
   provider: OAuthSyncProvider;
   clientId?: string;
   driveScopeMode?: 'backup' | 'full';
+  profileId?: string;
 }): Promise<DirectOAuthResult> {
   const { provider, driveScopeMode = 'full' } = options;
+  const resolvedProfileId = options.profileId || getActiveProfileId();
   const resolvedClientId =
     options.clientId?.trim() ||
-    (provider === 'gdrive' ? DEFAULT_GDRIVE_OAUTH_CLIENT_ID : '');
+    (provider === 'gdrive'
+      ? DEFAULT_GDRIVE_OAUTH_CLIENT_ID
+      : provider === 'dropbox'
+      ? DEFAULT_DROPBOX_APP_KEY
+      : '');
 
   if (!resolvedClientId) {
     const providerLabel = provider === 'onedrive' ? 'OneDrive' : 'Dropbox';
@@ -370,11 +631,12 @@ export async function launchDirectOAuthFlow(options: {
       : undefined;
 
   if (electronBridge?.oauthCapture) {
-    const preferredPorts = provider === 'dropbox' ? [53682, 0] : [0];
+    const preferredPorts = provider === 'dropbox' ? [DROPBOX_OAUTH_PORT] : [0];
     const electronResult = await electronBridge.oauthCapture({
       provider,
       clientId: resolvedClientId,
       state,
+      profileId: resolvedProfileId,
       driveScopeMode,
       codeChallenge: pkce?.challenge,
       codeVerifier: pkce?.verifier,
@@ -385,24 +647,30 @@ export async function launchDirectOAuthFlow(options: {
       throw new Error(`No access token was returned by ${provider}.`);
     }
 
-    savePersistedOAuthToken(provider, electronResult.accessToken, {
+    const hasRefresh = Boolean(electronResult.hasRefreshToken || electronResult.refreshToken);
+    const savedRecord = savePersistedOAuthToken(provider, electronResult.accessToken, {
       refreshToken: electronResult.refreshToken,
+      hasRefreshToken: hasRefresh,
       clientId: resolvedClientId,
       scopeMode: provider === 'gdrive' ? driveScopeMode : undefined,
       expiresIn: electronResult.expiresIn,
+      expiresAt: electronResult.expiresAt,
+      profileId: resolvedProfileId,
     });
 
     return {
       accessToken: electronResult.accessToken,
       refreshToken: electronResult.refreshToken,
+      hasRefreshToken: hasRefresh,
       expiresIn: electronResult.expiresIn,
+      expiresAt: savedRecord.expiresAt,
       clientId: resolvedClientId,
       redirectUri: electronResult.redirectUri,
     };
   }
 
   // 2. Web Browser popup flow
-  const redirectUri = getExpectedWebRedirectUri();
+  const redirectUri = getExpectedWebRedirectUri(provider);
   const { authUrl, tokenUrl } = buildProviderAuthorizeConfig({
     provider,
     clientId: resolvedClientId,
@@ -537,18 +805,75 @@ export async function launchDirectOAuthFlow(options: {
     throw new Error('Authorization completed, but no access token was received.');
   }
 
-  savePersistedOAuthToken(provider, finalAccessToken, {
+  const savedRecord = savePersistedOAuthToken(provider, finalAccessToken, {
     refreshToken: finalRefreshToken,
+    hasRefreshToken: Boolean(finalRefreshToken),
     clientId: resolvedClientId,
     scopeMode: provider === 'gdrive' ? driveScopeMode : undefined,
     expiresIn: finalExpiresIn,
+    profileId: resolvedProfileId,
   });
 
   return {
     accessToken: finalAccessToken,
     refreshToken: finalRefreshToken,
+    hasRefreshToken: Boolean(finalRefreshToken),
     expiresIn: finalExpiresIn,
+    expiresAt: savedRecord.expiresAt,
     clientId: resolvedClientId,
     redirectUri,
+  };
+}
+
+/**
+ * One-click browser OAuth2 PKCE flow for Dropbox.
+ * Uses `http://localhost:42813/callback` in Electron (with safeStorage token persistence)
+ * and `window.location.origin` in web preview.
+ */
+export async function signInWithDropbox(options?: {
+  clientId?: string;
+  profileId?: string;
+}): Promise<DirectOAuthResult> {
+  const resolvedProfileId = options?.profileId || getActiveProfileId();
+  const res = await launchDirectOAuthFlow({
+    provider: 'dropbox',
+    clientId: options?.clientId?.trim() || DEFAULT_DROPBOX_APP_KEY,
+    profileId: resolvedProfileId,
+  });
+
+  const account = await fetchDropboxAccountProfile(res.accessToken);
+  if (account.accountName || account.accountEmail) {
+    savePersistedOAuthToken('dropbox', res.accessToken, {
+      hasRefreshToken: res.hasRefreshToken,
+      clientId: res.clientId,
+      expiresAt: res.expiresAt,
+      accountName: account.accountName,
+      accountEmail: account.accountEmail,
+      profileId: resolvedProfileId,
+    });
+    const electronBridge =
+      typeof window !== 'undefined'
+        ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
+        : undefined;
+    if (electronBridge?.saveDropboxSession) {
+      void electronBridge
+        .saveDropboxSession({
+          profileId: resolvedProfileId,
+          accessToken: res.accessToken,
+          expiresAt: res.expiresAt,
+          clientId: res.clientId,
+          accountName: account.accountName,
+          accountEmail: account.accountEmail,
+        })
+        .catch(() => {
+          // Ignore non-fatal metadata persist errors
+        });
+    }
+  }
+
+  return {
+    ...res,
+    accountName: account.accountName,
+    accountEmail: account.accountEmail,
   };
 }

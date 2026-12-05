@@ -7,7 +7,7 @@ import {
   writeProfileLocalStorage,
 } from '../profileManager';
 import { getGoogleDriveAccessToken } from '../auth/firebaseAuth';
-import { getPersistedOAuthToken } from '../auth/directOAuth';
+import { getPersistedOAuthRecord, getPersistedOAuthToken } from '../auth/directOAuth';
 
 export const SYNC_PAUSED_STORAGE_KEY = 'notenotes_sync_paused_v1';
 export const BULK_DELETE_THRESHOLD = 5;
@@ -79,8 +79,12 @@ export function isSyncTargetConfigured(
     );
   }
   if (config.target === 'dropbox') {
+    const dropboxRec = getPersistedOAuthRecord('dropbox', pid);
     return Boolean(
-      config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', pid)
+      config.dropboxAccessToken?.trim() ||
+        dropboxRec?.accessToken?.trim() ||
+        dropboxRec?.hasRefreshToken ||
+        dropboxRec?.refreshToken?.trim()
     );
   }
   if (config.target === 'webdav') {

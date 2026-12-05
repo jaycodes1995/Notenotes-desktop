@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, globalShortcut, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, globalShortcut, nativeImage, safeStorage } = require('electron');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const path = require('node:path');
@@ -7,6 +7,10 @@ const fsSync = require('node:fs');
 
 const GOOGLE_OAUTH_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+const DEFAULT_DROPBOX_APP_KEY = process.env.VITE_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
+const DROPBOX_OAUTH_PORT = 42813;
+const DROPBOX_OAUTH_CALLBACK_PATH = '/callback';
+const inMemoryDropboxSessions = new Map();
 
 const DEFAULT_QUICK_NOTE_SHORTCUT = 'Alt+Q';
 
@@ -39,6 +43,221 @@ function getTraySettingsFilePath() {
 
 function getAppStateFilePath() {
   return path.join(app.getPath('userData'), 'app-state.json');
+}
+
+function getOAuthSecretsFilePath() {
+  return path.join(app.getPath('userData'), 'oauth-secrets.json');
+}
+
+function readOAuthSecretsStore() {
+  try {
+    const filePath = getOAuthSecretsFilePath();
+    if (!fsSync.existsSync(filePath)) return { profiles: {} };
+    const raw = fsSync.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.profiles && typeof parsed.profiles === 'object') {
+      return parsed;
+    }
+  } catch {
+    // Ignore read/parse errors and return clean store
+  }
+  return { profiles: {} };
+}
+
+function writeOAuthSecretsStore(store) {
+  try {
+    const filePath = getOAuthSecretsFilePath();
+    fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.tmp`;
+    fsSync.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
+    fsSync.renameSync(tmpPath, filePath);
+  } catch {
+    try {
+      fsSync.writeFileSync(getOAuthSecretsFilePath(), JSON.stringify(store, null, 2), 'utf8');
+    } catch {
+      // Ignore write failures
+    }
+  }
+}
+
+function saveSecureDropboxSession(profileId, sessionPatch) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const existing = readSecureDropboxSession(pid) || {};
+  const nextRefreshToken =
+    typeof sessionPatch.refreshToken === 'string' && sessionPatch.refreshToken.trim()
+      ? sessionPatch.refreshToken.trim()
+      : existing.refreshToken;
+  const nextAccessToken =
+    typeof sessionPatch.accessToken === 'string' && sessionPatch.accessToken.trim()
+      ? sessionPatch.accessToken.trim()
+      : existing.accessToken;
+  const nextExpiresAt =
+    typeof sessionPatch.expiresAt === 'number' && Number.isFinite(sessionPatch.expiresAt)
+      ? sessionPatch.expiresAt
+      : existing.expiresAt;
+  const nextClientId =
+    typeof sessionPatch.clientId === 'string' && sessionPatch.clientId.trim()
+      ? sessionPatch.clientId.trim()
+      : existing.clientId || DEFAULT_DROPBOX_APP_KEY;
+  const nextAccountName =
+    typeof sessionPatch.accountName === 'string' && sessionPatch.accountName.trim()
+      ? sessionPatch.accountName.trim()
+      : existing.accountName;
+  const nextAccountEmail =
+    typeof sessionPatch.accountEmail === 'string' && sessionPatch.accountEmail.trim()
+      ? sessionPatch.accountEmail.trim()
+      : existing.accountEmail;
+
+  if (!nextRefreshToken && !nextAccessToken) {
+    return false;
+  }
+
+  const secretPayload = {
+    refreshToken: nextRefreshToken || '',
+    accessToken: nextAccessToken || '',
+    expiresAt: nextExpiresAt || null,
+    clientId: nextClientId,
+    accountName: nextAccountName || '',
+    accountEmail: nextAccountEmail || '',
+    updatedAt: Date.now(),
+  };
+
+  if (safeStorage.isEncryptionAvailable()) {
+    const encrypted = safeStorage.encryptString(JSON.stringify(secretPayload)).toString('base64');
+    const store = readOAuthSecretsStore();
+    if (!store.profiles[pid] || typeof store.profiles[pid] !== 'object') {
+      store.profiles[pid] = {};
+    }
+    store.profiles[pid].dropbox = {
+      encryptedSession: encrypted,
+      clientId: nextClientId,
+      updatedAt: Date.now(),
+    };
+    writeOAuthSecretsStore(store);
+    inMemoryDropboxSessions.delete(pid);
+    return true;
+  }
+
+  // If OS keyring encryption is unavailable, keep only in memory for current session
+  inMemoryDropboxSessions.set(pid, secretPayload);
+  return false;
+}
+
+function readSecureDropboxSession(profileId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const store = readOAuthSecretsStore();
+  const entry = store.profiles && store.profiles[pid] ? store.profiles[pid].dropbox : null;
+  if (entry && safeStorage.isEncryptionAvailable()) {
+    if (typeof entry.encryptedSession === 'string') {
+      try {
+        const decryptedJson = safeStorage.decryptString(Buffer.from(entry.encryptedSession, 'base64'));
+        const parsed = JSON.parse(decryptedJson);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken.trim() : '',
+            accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken.trim() : '',
+            expiresAt:
+              typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
+                ? parsed.expiresAt
+                : undefined,
+            clientId:
+              typeof parsed.clientId === 'string' && parsed.clientId.trim()
+                ? parsed.clientId.trim()
+                : DEFAULT_DROPBOX_APP_KEY,
+            accountName: typeof parsed.accountName === 'string' ? parsed.accountName.trim() : undefined,
+            accountEmail: typeof parsed.accountEmail === 'string' ? parsed.accountEmail.trim() : undefined,
+          };
+        }
+      } catch {
+        // Encrypted secret could not be decrypted on this machine/user
+      }
+    }
+    if (typeof entry.encryptedRefreshToken === 'string') {
+      try {
+        const decrypted = safeStorage.decryptString(Buffer.from(entry.encryptedRefreshToken, 'base64'));
+        if (decrypted && decrypted.trim()) {
+          return {
+            refreshToken: decrypted.trim(),
+            accessToken: '',
+            clientId:
+              typeof entry.clientId === 'string' && entry.clientId.trim()
+                ? entry.clientId.trim()
+                : DEFAULT_DROPBOX_APP_KEY,
+          };
+        }
+      } catch {
+        // Ignore decrypt error
+      }
+    }
+  }
+  const mem = inMemoryDropboxSessions.get(pid);
+  if (mem && (mem.refreshToken || mem.accessToken)) {
+    return mem;
+  }
+  return null;
+}
+
+function clearSecureDropboxSession(profileId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  inMemoryDropboxSessions.delete(pid);
+  const store = readOAuthSecretsStore();
+  if (store.profiles && store.profiles[pid] && store.profiles[pid].dropbox) {
+    delete store.profiles[pid].dropbox;
+    writeOAuthSecretsStore(store);
+  }
+}
+
+async function refreshDropboxAccessTokenOnMain(profileId, explicitClientId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const stored = readSecureDropboxSession(pid);
+  if (!stored || !stored.refreshToken) {
+    throw new Error('No Dropbox refresh token is stored. Please sign in to Dropbox again.');
+  }
+  const resolvedClientId =
+    (typeof explicitClientId === 'string' && explicitClientId.trim()) ||
+    stored.clientId ||
+    DEFAULT_DROPBOX_APP_KEY;
+
+  const res = await fetch('https://api.dropboxapi.com/oauth2/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: stored.refreshToken,
+      client_id: resolvedClientId,
+    }).toString(),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    if (data && data.error === 'invalid_grant') {
+      clearSecureDropboxSession(pid);
+    }
+    throw new Error(
+      (data && (data.error_description || data.error)) ||
+        `Dropbox token refresh failed (HTTP ${res.status}).`
+    );
+  }
+
+  const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : undefined;
+  const expiresAt = expiresIn ? Date.now() + expiresIn * 1000 : undefined;
+
+  saveSecureDropboxSession(pid, {
+    accessToken: data.access_token,
+    expiresAt,
+    refreshToken:
+      typeof data.refresh_token === 'string' && data.refresh_token.trim()
+        ? data.refresh_token.trim()
+        : stored.refreshToken,
+    clientId: resolvedClientId,
+  });
+
+  return {
+    accessToken: data.access_token,
+    expiresIn,
+    expiresAt,
+    clientId: resolvedClientId,
+  };
 }
 
 function loadAppStateFromDisk() {
@@ -730,6 +949,57 @@ function runGoogleOAuthFlow(rawScopes) {
   });
 }
 
+function escapeHtmlText(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildStaticOAuthResultHtml(ok, title, message) {
+  const safeTitle = escapeHtmlText(title);
+  const safeMessage = escapeHtmlText(message);
+  const headingColor = ok ? '#22d3ee' : '#f87171';
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${safeTitle}</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #09090b;
+      color: #f4f4f5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .card {
+      background: #18181b;
+      border: 1px solid #27272a;
+      border-radius: 14px;
+      padding: 28px 32px;
+      max-width: 440px;
+      text-align: center;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+    }
+    h2 { margin: 0 0 10px; font-size: 20px; color: ${headingColor}; }
+    p { margin: 0; font-size: 14px; line-height: 1.5; color: #a1a1aa; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>${safeTitle}</h2>
+    <p>${safeMessage}</p>
+  </div>
+</body>
+</html>`;
+}
+
 function buildGenericOAuthCallbackHtml(port, providerName) {
   return `<!DOCTYPE html>
 <html lang="en">
@@ -792,8 +1062,8 @@ function buildGenericOAuthCallbackHtml(port, providerName) {
               titleEl.style.color = '#f87171';
               msgEl.textContent = (data && data.error) || payload.errorDescription || payload.error || 'Token capture failed.';
             } else {
-              titleEl.textContent = '${providerName} Connected';
-              msgEl.textContent = 'Token saved securely to NoteNotes. You can close this tab now.';
+              titleEl.textContent = 'Signed in to NoteNotes';
+              msgEl.textContent = 'Signed in to NoteNotes — you can close this tab.';
             }
           })
           .catch(function (err) {
@@ -812,7 +1082,7 @@ function buildGenericOAuthCallbackHtml(port, providerName) {
 </html>`;
 }
 
-function listenOnPreferredPort(server, preferredPorts) {
+function listenOnPreferredPort(server, preferredPorts, providerLabel) {
   const ports = Array.isArray(preferredPorts) && preferredPorts.length > 0 ? [...preferredPorts] : [0];
   return new Promise((resolve, reject) => {
     const tryNext = () => {
@@ -820,6 +1090,14 @@ function listenOnPreferredPort(server, preferredPorts) {
       const onError = (err) => {
         if (ports.length > 0 && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
           tryNext();
+          return;
+        }
+        if (err && (err.code === 'EADDRINUSE' || err.code === 'EACCES') && nextPort === DROPBOX_OAUTH_PORT) {
+          reject(
+            new Error(
+              `Local port ${DROPBOX_OAUTH_PORT} is already in use. Close any conflicting process so ${providerLabel || 'Dropbox'} OAuth (http://localhost:${DROPBOX_OAUTH_PORT}${DROPBOX_OAUTH_CALLBACK_PATH}) can complete.`
+            )
+          );
           return;
         }
         reject(err);
@@ -839,11 +1117,22 @@ function runGenericOAuthCapture(options) {
     provider,
     clientId,
     state,
+    profileId = 'default',
     driveScopeMode = 'full',
     codeChallenge,
     codeVerifier,
-    preferredPorts = [0],
+    preferredPorts,
   } = options || {};
+
+  const resolvedClientId =
+    (typeof clientId === 'string' && clientId.trim()) ||
+    (provider === 'dropbox' ? DEFAULT_DROPBOX_APP_KEY : provider === 'gdrive' ? GOOGLE_OAUTH_CLIENT_ID : '');
+  const resolvedPreferredPorts =
+    Array.isArray(preferredPorts) && preferredPorts.length > 0
+      ? preferredPorts
+      : provider === 'dropbox'
+      ? [DROPBOX_OAUTH_PORT]
+      : [0];
 
   const providerLabel =
     provider === 'onedrive' ? 'OneDrive' : provider === 'dropbox' ? 'Dropbox' : 'Google Drive';
@@ -854,10 +1143,135 @@ function runGenericOAuthCapture(options) {
     let activeRedirectUri = '';
     let activeTokenUrl = '';
 
-    const server = http.createServer((req, res) => {
-      const requestUrl = req.url || '/';
+    const completeCodeExchange = async (code) => {
+      const tokenRes = await fetch(activeTokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: resolvedClientId,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: activeRedirectUri,
+          code_verifier: codeVerifier,
+        }).toString(),
+      });
+      const tokenData = await tokenRes.json().catch(() => ({}));
+      if (!tokenRes.ok || !tokenData.access_token) {
+        throw new Error(
+          tokenData.error_description ||
+            tokenData.error ||
+            `Token exchange failed (HTTP ${tokenRes.status}).`
+        );
+      }
+      return {
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token || undefined,
+        expiresIn: typeof tokenData.expires_in === 'number' ? tokenData.expires_in : undefined,
+      };
+    };
 
-      if (req.method === 'GET' && (requestUrl === '/' || requestUrl.startsWith('/?'))) {
+    const persistAndResolveProviderTokens = ({ accessToken, refreshToken, expiresIn }) => {
+      const expiresAt = expiresIn ? Date.now() + expiresIn * 1000 : undefined;
+      let hasRefreshToken = Boolean(refreshToken);
+      if (provider === 'dropbox') {
+        saveSecureDropboxSession(profileId, {
+          refreshToken,
+          accessToken,
+          expiresAt,
+          clientId: resolvedClientId,
+        });
+        if (refreshToken) {
+          hasRefreshToken = true;
+        }
+      }
+
+      finishWithSuccess({
+        accessToken,
+        refreshToken: provider === 'dropbox' ? undefined : refreshToken,
+        hasRefreshToken,
+        expiresIn,
+        expiresAt,
+        redirectUri: activeRedirectUri,
+      });
+    };
+
+    const server = http.createServer(async (req, res) => {
+      const requestUrl = req.url || '/';
+      let parsedUrl;
+      let parsedPath = '/';
+      try {
+        parsedUrl = new URL(requestUrl, 'http://localhost');
+        parsedPath = parsedUrl.pathname;
+      } catch {
+        parsedPath = requestUrl.split('?')[0] || '/';
+      }
+
+      if (
+        req.method === 'GET' &&
+        (parsedPath === '/' || parsedPath === '/callback' || parsedPath === '/callback/')
+      ) {
+        const queryCode = parsedUrl ? parsedUrl.searchParams.get('code') || '' : '';
+        const queryState = parsedUrl ? parsedUrl.searchParams.get('state') || '' : '';
+        const queryError = parsedUrl ? parsedUrl.searchParams.get('error') || '' : '';
+        const queryErrorDesc = parsedUrl ? parsedUrl.searchParams.get('error_description') || '' : '';
+
+        // Direct PKCE authorization code callback on GET /callback?code=...&state=...
+        if (queryCode || queryError) {
+          if (state && queryState !== state) {
+            const msg = 'OAuth state mismatch. Please retry sign-in from NoteNotes.';
+            res.writeHead(400, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              Connection: 'close',
+            });
+            res.end(buildStaticOAuthResultHtml(false, `${providerLabel} Authorization Failed`, msg));
+            finishWithError(new Error(msg));
+            return;
+          }
+
+          if (queryError) {
+            const msg = queryErrorDesc || queryError;
+            res.writeHead(400, {
+              'Content-Type': 'text/html; charset=utf-8',
+              'Cache-Control': 'no-store',
+              Connection: 'close',
+            });
+            res.end(buildStaticOAuthResultHtml(false, `${providerLabel} Authorization Failed`, msg));
+            finishWithError(new Error(msg));
+            return;
+          }
+
+          if (queryCode && activeTokenUrl && codeVerifier) {
+            try {
+              const tokens = await completeCodeExchange(queryCode);
+              res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                Connection: 'close',
+              });
+              res.end(
+                buildStaticOAuthResultHtml(
+                  true,
+                  'Signed in to NoteNotes',
+                  'Signed in to NoteNotes — you can close this tab.'
+                )
+              );
+              persistAndResolveProviderTokens(tokens);
+              return;
+            } catch (exErr) {
+              const errMsg = exErr instanceof Error ? exErr.message : 'OAuth token exchange failed.';
+              res.writeHead(400, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'no-store',
+                Connection: 'close',
+              });
+              res.end(buildStaticOAuthResultHtml(false, `${providerLabel} Authorization Failed`, errMsg));
+              finishWithError(new Error(errMsg));
+              return;
+            }
+          }
+        }
+
         const address = server.address();
         const activePort = typeof address === 'object' && address ? address.port : 0;
         res.writeHead(200, {
@@ -898,6 +1312,14 @@ function runGenericOAuthCapture(options) {
             return;
           }
 
+          if (state && parsed.state !== state) {
+            const msg = 'OAuth state mismatch. Please retry sign-in from NoteNotes.';
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, error: msg }));
+            finishWithError(new Error(msg));
+            return;
+          }
+
           if (parsed.error) {
             const msg = parsed.errorDescription || parsed.error;
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -912,31 +1334,10 @@ function runGenericOAuthCapture(options) {
 
           if (!accessToken && parsed.code && activeTokenUrl && codeVerifier) {
             try {
-              const tokenRes = await fetch(activeTokenUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                body: new URLSearchParams({
-                  client_id: clientId,
-                  grant_type: 'authorization_code',
-                  code: parsed.code,
-                  redirect_uri: activeRedirectUri,
-                  code_verifier: codeVerifier,
-                }).toString(),
-              });
-              const tokenData = await tokenRes.json().catch(() => ({}));
-              if (!tokenRes.ok || !tokenData.access_token) {
-                const errMsg =
-                  tokenData.error_description ||
-                  tokenData.error ||
-                  `Token exchange failed (HTTP ${tokenRes.status}).`;
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ ok: false, error: errMsg }));
-                finishWithError(new Error(errMsg));
-                return;
-              }
-              accessToken = tokenData.access_token;
-              refreshToken = tokenData.refresh_token || undefined;
-              expiresIn = tokenData.expires_in || expiresIn;
+              const tokens = await completeCodeExchange(parsed.code);
+              accessToken = tokens.accessToken;
+              refreshToken = tokens.refreshToken;
+              expiresIn = tokens.expiresIn || expiresIn;
             } catch (exErr) {
               const errMsg = exErr instanceof Error ? exErr.message : 'OAuth token exchange failed.';
               res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -956,12 +1357,7 @@ function runGenericOAuthCapture(options) {
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
-          finishWithSuccess({
-            accessToken,
-            refreshToken,
-            expiresIn,
-            redirectUri: activeRedirectUri,
-          });
+          persistAndResolveProviderTokens({ accessToken, refreshToken, expiresIn });
         });
         return;
       }
@@ -976,6 +1372,9 @@ function runGenericOAuthCapture(options) {
         timeoutId = null;
       }
       try {
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
         server.close();
       } catch {
         // Ignore
@@ -1000,7 +1399,7 @@ function runGenericOAuthCapture(options) {
       reject(err instanceof Error ? err : new Error(String(err)));
     };
 
-    listenOnPreferredPort(server, preferredPorts)
+    listenOnPreferredPort(server, resolvedPreferredPorts, providerLabel)
       .then(() => {
         const address = server.address();
         if (!address || typeof address !== 'object') {
@@ -1009,12 +1408,13 @@ function runGenericOAuthCapture(options) {
         }
 
         const port = address.port;
-        activeRedirectUri = `http://localhost:${port}`;
+        const redirectPath = provider === 'dropbox' ? DROPBOX_OAUTH_CALLBACK_PATH : '';
+        activeRedirectUri = `http://localhost:${port}${redirectPath}`;
 
         let authUrl;
         if (provider === 'onedrive') {
           authUrl = new URL('https://login.microsoftonline.com/common/oauth2/v2.0/authorize');
-          authUrl.searchParams.set('client_id', clientId);
+          authUrl.searchParams.set('client_id', resolvedClientId);
           authUrl.searchParams.set('redirect_uri', activeRedirectUri);
           authUrl.searchParams.set('scope', 'Files.ReadWrite.All offline_access User.Read');
           authUrl.searchParams.set('state', state || '');
@@ -1029,7 +1429,7 @@ function runGenericOAuthCapture(options) {
           }
         } else if (provider === 'dropbox') {
           authUrl = new URL('https://www.dropbox.com/oauth2/authorize');
-          authUrl.searchParams.set('client_id', clientId);
+          authUrl.searchParams.set('client_id', resolvedClientId);
           authUrl.searchParams.set('redirect_uri', activeRedirectUri);
           authUrl.searchParams.set('state', state || '');
           if (codeChallenge) {
@@ -1047,7 +1447,7 @@ function runGenericOAuthCapture(options) {
             driveScopeMode === 'backup'
               ? 'https://www.googleapis.com/auth/drive.file'
               : 'https://www.googleapis.com/auth/drive';
-          authUrl.searchParams.set('client_id', clientId || GOOGLE_OAUTH_CLIENT_ID);
+          authUrl.searchParams.set('client_id', resolvedClientId || GOOGLE_OAUTH_CLIENT_ID);
           authUrl.searchParams.set('redirect_uri', activeRedirectUri);
           authUrl.searchParams.set('response_type', 'token');
           authUrl.searchParams.set('scope', scope);
@@ -1056,9 +1456,14 @@ function runGenericOAuthCapture(options) {
           if (state) authUrl.searchParams.set('state', state);
         }
 
+        const timeoutMs = provider === 'dropbox' ? 2 * 60 * 1000 : 3 * 60 * 1000;
         timeoutId = setTimeout(() => {
-          finishWithError(new Error(`${providerLabel} sign-in timed out after 3 minutes. Please try again.`));
-        }, 3 * 60 * 1000);
+          finishWithError(
+            new Error(
+              `${providerLabel} sign-in timed out after ${provider === 'dropbox' ? '2' : '3'} minutes. Please try again.`
+            )
+          );
+        }, timeoutMs);
 
         shell.openExternal(authUrl.toString()).catch((err) => {
           finishWithError(err);
@@ -1076,6 +1481,59 @@ ipcMain.handle('auth:google-sign-in', async (_event, scopes) => {
 
 ipcMain.handle('auth:oauth-capture', async (_event, options) => {
   return runGenericOAuthCapture(options);
+});
+
+ipcMain.handle('auth:dropbox-refresh-token', async (_event, payload) => {
+  const profileId = payload && typeof payload.profileId === 'string' ? payload.profileId : 'default';
+  const clientId = payload && typeof payload.clientId === 'string' ? payload.clientId : undefined;
+  return refreshDropboxAccessTokenOnMain(profileId, clientId);
+});
+
+ipcMain.handle('auth:dropbox-token-status', async (_event, profileId) => {
+  const stored = readSecureDropboxSession(profileId);
+  return {
+    hasRefreshToken: Boolean(stored && stored.refreshToken),
+    clientId: (stored && stored.clientId) || DEFAULT_DROPBOX_APP_KEY,
+    safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+  };
+});
+
+ipcMain.handle('auth:dropbox-get-session', async (_event, profileId) => {
+  const stored = readSecureDropboxSession(profileId);
+  if (!stored) {
+    return {
+      hasRefreshToken: false,
+      clientId: DEFAULT_DROPBOX_APP_KEY,
+      safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+    };
+  }
+  return {
+    accessToken: stored.accessToken || '',
+    expiresAt: stored.expiresAt,
+    hasRefreshToken: Boolean(stored.refreshToken),
+    clientId: stored.clientId || DEFAULT_DROPBOX_APP_KEY,
+    accountName: stored.accountName || '',
+    accountEmail: stored.accountEmail || '',
+    safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+  };
+});
+
+ipcMain.handle('auth:dropbox-save-session', async (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return { ok: false };
+  const saved = saveSecureDropboxSession(payload.profileId, {
+    accessToken: payload.accessToken,
+    expiresAt: payload.expiresAt,
+    refreshToken: payload.refreshToken,
+    clientId: payload.clientId,
+    accountName: payload.accountName,
+    accountEmail: payload.accountEmail,
+  });
+  return { ok: true, encrypted: saved };
+});
+
+ipcMain.handle('auth:dropbox-clear-token', async (_event, profileId) => {
+  clearSecureDropboxSession(profileId);
+  return { ok: true };
 });
 
 ipcMain.handle('shell:open-external', async (_event, url) => {

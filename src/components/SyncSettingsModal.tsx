@@ -98,12 +98,18 @@ import {
 } from '../services/auth/firebaseAuth';
 import {
   clearPersistedOAuthToken,
+  DEFAULT_DROPBOX_APP_KEY,
+  DROPBOX_ELECTRON_REDIRECT_URI,
+  ensureFreshDropboxAccessToken,
   extractOAuthTokenFromInput,
   getExpectedWebRedirectUri,
+  getPersistedOAuthRecord,
   getPersistedOAuthToken,
+  hydrateDropboxSessionFromSafeStorage,
   launchDirectOAuthFlow,
   OAuthSyncProvider,
   savePersistedOAuthToken,
+  signInWithDropbox,
 } from '../services/auth/directOAuth';
 import { ToggleSwitch } from './ToggleSwitch';
 
@@ -231,6 +237,15 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [showSafeResetConfirm, setShowSafeResetConfirm] = useState<boolean>(false);
   const [isResettingVault, setIsResettingVault] = useState<boolean>(false);
   const [savedFeedback, setSavedFeedback] = useState<boolean>(false);
+  const [dropboxAccount, setDropboxAccount] = useState<{
+    accountName?: string;
+    accountEmail?: string;
+  } | null>(() => {
+    const rec = getPersistedOAuthRecord('dropbox', activeProfileId);
+    return rec?.accountName || rec?.accountEmail
+      ? { accountName: rec.accountName, accountEmail: rec.accountEmail }
+      : null;
+  });
 
   useEffect(() => {
     setConfig(syncConfig);
@@ -240,14 +255,41 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const profileRemotePath = resolveProfileRemoteBasePath(config, activeProfileSlug);
 
   useEffect(() => {
+    let cancelled = false;
     const syncLocalAuthState = () => {
       setHasDriveToken(Boolean(getGoogleDriveAccessToken('backup', activeProfileId)));
       setHasFullDriveToken(getGoogleDriveTokenScope(activeProfileId) === 'full');
       setIsTokenExpiredState(driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId));
+      const dRec = getPersistedOAuthRecord('dropbox', activeProfileId);
+      setDropboxAccount(
+        dRec?.accountName || dRec?.accountEmail
+          ? { accountName: dRec.accountName, accountEmail: dRec.accountEmail }
+          : null
+      );
     };
 
     if (isOpen) {
       syncLocalAuthState();
+      void hydrateDropboxSessionFromSafeStorage(activeProfileId).then(hydrated => {
+        if (cancelled || !hydrated) return;
+        if (hydrated.accountName || hydrated.accountEmail) {
+          setDropboxAccount({
+            accountName: hydrated.accountName,
+            accountEmail: hydrated.accountEmail,
+          });
+        }
+        if (hydrated.accessToken && !syncConfig.dropboxAccessToken) {
+          setConfig(prev =>
+            prev.dropboxAccessToken
+              ? prev
+              : {
+                  ...prev,
+                  dropboxAccessToken: hydrated.accessToken,
+                  dropboxClientId: prev.dropboxClientId || hydrated.clientId || DEFAULT_DROPBOX_APP_KEY,
+                }
+          );
+        }
+      });
     }
 
     const unsubAuth = subscribeToAuthState((user) => {
@@ -256,10 +298,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     });
     const unsubDrive = subscribeToDriveAuthChanges(syncLocalAuthState);
     return () => {
+      cancelled = true;
       unsubAuth();
       unsubDrive();
     };
-  }, [isOpen, activeProfileId, driveSessionExpired]);
+  }, [isOpen, activeProfileId, driveSessionExpired, syncConfig.dropboxAccessToken]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'import') return;
@@ -345,6 +388,18 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     Boolean((window as Window & { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron);
 
   const testSingleTarget = async (target: SyncTargetType, cfgToTest: SyncConfig): Promise<boolean> => {
+    let refreshedDropboxToken: string | null = null;
+    if (target === 'dropbox') {
+      try {
+        refreshedDropboxToken = await ensureFreshDropboxAccessToken(
+          activeProfileId,
+          cfgToTest.dropboxClientId
+        );
+      } catch {
+        refreshedDropboxToken = null;
+      }
+    }
+
     const withTokens: SyncConfig = {
       ...cfgToTest,
       rootBackupFolder: resolveBackupRootFolderName(cfgToTest),
@@ -352,8 +407,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       gdriveAccessToken: getGoogleDriveAccessToken('backup', activeProfileId) || undefined,
       oneDriveAccessToken:
         cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined,
+      dropboxClientId: cfgToTest.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY,
       dropboxAccessToken:
-        cfgToTest.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || undefined,
+        refreshedDropboxToken?.trim() ||
+        cfgToTest.dropboxAccessToken?.trim() ||
+        getPersistedOAuthToken('dropbox', activeProfileId) ||
+        undefined,
     };
 
     if (target === 'local') return localFolderAdapter.testConnection(withTokens);
@@ -399,17 +458,37 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       const clientId =
         provider === 'onedrive'
           ? config.oneDriveClientId?.trim()
-          : config.dropboxClientId?.trim();
+          : config.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
 
-      const res = await launchDirectOAuthFlow({
-        provider,
-        clientId,
-      });
+      const res =
+        provider === 'dropbox'
+          ? await signInWithDropbox({
+              clientId,
+              profileId: activeProfileId,
+            })
+          : await launchDirectOAuthFlow({
+              provider,
+              clientId,
+              profileId: activeProfileId,
+            });
 
+      if (provider === 'dropbox') {
+        setDropboxAccount(
+          res.accountName || res.accountEmail
+            ? { accountName: res.accountName, accountEmail: res.accountEmail }
+            : null
+        );
+      }
+
+      const existingDropboxRec = getPersistedOAuthRecord('dropbox', activeProfileId);
       const hadExistingToken =
         provider === 'onedrive'
           ? Boolean(config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId))
-          : Boolean(config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId));
+          : Boolean(
+              config.dropboxAccessToken?.trim() ||
+                existingDropboxRec?.accessToken ||
+                existingDropboxRec?.hasRefreshToken
+            );
       const nextInterval = normalizeSyncIntervalMinutes(config.syncIntervalMinutes, true) || 10;
 
       const updated: SyncConfig =
@@ -436,7 +515,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
       setTestStatus('success');
       setTestDetailMessage(
-        `${provider === 'onedrive' ? 'OneDrive' : 'Dropbox'} OAuth token captured and saved persistently.`
+        provider === 'onedrive'
+          ? 'OneDrive OAuth token captured and saved persistently.'
+          : res.accountEmail || res.accountName
+          ? `Signed in to Dropbox as ${res.accountName || res.accountEmail}.`
+          : res.hasRefreshToken
+          ? 'Signed in to Dropbox with automatic offline token refresh.'
+          : 'Signed in to Dropbox and saved session persistently.'
       );
     } catch (err) {
       setDriveError(err instanceof Error ? err.message : `Failed to capture ${provider} OAuth token.`);
@@ -462,9 +547,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     } else {
       updated = { ...config, dropboxAccessToken: clean };
       if (clean) {
-        savePersistedOAuthToken('dropbox', clean, { clientId: config.dropboxClientId, profileId: activeProfileId });
+        savePersistedOAuthToken('dropbox', clean, {
+          clientId: config.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY,
+          profileId: activeProfileId,
+        });
       } else {
         clearPersistedOAuthToken('dropbox', activeProfileId);
+        setDropboxAccount(null);
       }
     }
     setConfig(updated);
@@ -473,6 +562,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
   const handleClearPersistedToken = (provider: Exclude<OAuthSyncProvider, 'gdrive'>) => {
     clearPersistedOAuthToken(provider, activeProfileId);
+    if (provider === 'dropbox') {
+      setDropboxAccount(null);
+    }
     const updated: SyncConfig =
       provider === 'onedrive'
         ? { ...config, oneDriveAccessToken: '' }
@@ -487,10 +579,18 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     setImportDetails(null);
     try {
       const folderPath = provider === 'onedrive' ? oneDriveImportPath : dropboxImportPath;
-      const token =
-        provider === 'onedrive'
-          ? config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined
-          : config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || undefined;
+      let token: string | undefined;
+      if (provider === 'onedrive') {
+        token =
+          config.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined;
+      } else {
+        const refreshed = await ensureFreshDropboxAccessToken(activeProfileId, config.dropboxClientId);
+        token =
+          refreshed?.trim() ||
+          config.dropboxAccessToken?.trim() ||
+          getPersistedOAuthToken('dropbox', activeProfileId) ||
+          undefined;
+      }
       onUpdateSyncConfig(config);
       const res = await onImportCloudDirectory(provider, folderPath, folderPath || provider, token);
       setImportDetails(res);
@@ -1381,18 +1481,26 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'dropbox') {
+                const dropboxRecord = getPersistedOAuthRecord('dropbox', activeProfileId);
                 const dropboxToken =
-                  config.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId) || '';
+                  config.dropboxAccessToken?.trim() || dropboxRecord?.accessToken?.trim() || '';
+                const hasDropboxOfflineSession = Boolean(
+                  dropboxToken || dropboxRecord?.hasRefreshToken || dropboxRecord?.refreshToken
+                );
+                const accountDisplay =
+                  dropboxAccount?.accountName && dropboxAccount?.accountEmail
+                    ? `${dropboxAccount.accountName} (${dropboxAccount.accountEmail})`
+                    : dropboxAccount?.accountEmail || dropboxAccount?.accountName || '';
                 const isRevealed = Boolean(revealTokenFor.dropbox);
                 return (
                   <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <span className="font-semibold text-white flex items-center gap-1.5">
-                          <KeyRound size={15} className="text-cyan-400" /> Dropbox (API v2) OAuth Finder
+                          <KeyRound size={15} className="text-cyan-400" /> Dropbox (API v2)
                         </span>
                         <p className="text-[11px] text-zinc-400 mt-0.5">
-                          Syncs `.md` notes with Dropbox using PKCE OAuth2 and persists tokens across restarts.
+                          One-click browser OAuth2 PKCE sign-in with encrypted offline token refresh across restarts.
                         </p>
                       </div>
                       <div className="flex items-center gap-2">
@@ -1407,72 +1515,44 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                           ) : (
                             <KeyRound size={13} />
                           )}
-                          Sign In &amp; Grab OAuth Token
+                          {hasDropboxOfflineSession ? 'Reconnect Dropbox' : 'Sign in with Dropbox'}
                         </button>
-                        {dropboxToken && (
+                        {hasDropboxOfflineSession && (
                           <button
                             type="button"
                             onClick={() => handleClearPersistedToken('dropbox')}
-                            className="p-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-400 hover:text-red-400 transition"
-                            title="Clear saved Dropbox token"
+                            className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-red-500/20 text-zinc-300 hover:text-red-300 font-medium flex items-center gap-1.5 transition"
+                            title="Sign out of Dropbox and clear saved credentials"
                           >
-                            <Trash2 size={13} />
+                            <LogOut size={13} />
+                            Sign Out
                           </button>
                         )}
                       </div>
                     </div>
 
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-medium text-zinc-300">
-                        Dropbox App Key (Client ID)
-                      </label>
-                      <input
-                        type="text"
-                        placeholder="e.g. abc123xyz456789"
-                        value={config.dropboxClientId || ''}
-                        onChange={e => setConfig({ ...config, dropboxClientId: e.target.value })}
-                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
-                      />
-                    </div>
-
-                    {dropboxToken && (
-                      <div className="text-emerald-400 flex items-center justify-between bg-emerald-500/10 p-2 rounded-lg border border-emerald-500/20 text-[11px]">
+                    {hasDropboxOfflineSession ? (
+                      <div className="text-emerald-400 flex flex-wrap items-center justify-between gap-2 bg-emerald-500/10 p-2.5 rounded-lg border border-emerald-500/20 text-[11px]">
                         <span className="flex items-center gap-1.5 font-medium">
-                          <CheckCircle2 size={14} /> Persistent Dropbox OAuth token saved
+                          <CheckCircle2 size={14} />
+                          <span>
+                            {accountDisplay ? `Connected as ${accountDisplay}` : 'Connected to Dropbox'}
+                            {dropboxRecord?.hasRefreshToken || dropboxRecord?.refreshToken
+                              ? ' · Offline auto-refresh active'
+                              : ''}
+                          </span>
                         </span>
-                        <span className="font-mono text-emerald-300/80">
-                          {dropboxToken.slice(0, 8)}...{dropboxToken.slice(-4)}
-                        </span>
+                        {dropboxToken && (
+                          <span className="font-mono text-emerald-300/80">
+                            {dropboxToken.slice(0, 8)}...{dropboxToken.slice(-4)}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-zinc-400 bg-zinc-900/70 p-2.5 rounded-lg border border-zinc-800">
+                        Not signed in. Click <span className="text-zinc-200 font-medium">Sign in with Dropbox</span> to authorize NoteNotes in your browser—no manual token copying required.
                       </div>
                     )}
-
-                    <details>
-                      <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
-                        Paste / Inspect Access Token
-                      </summary>
-                      <div className="mt-2 space-y-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type={isRevealed ? 'text' : 'password'}
-                            placeholder="Paste Dropbox sl.... token or callback URL..."
-                            value={config.dropboxAccessToken || ''}
-                            onChange={e => handleManualTokenPasteChange('dropbox', e.target.value)}
-                            className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => setRevealTokenFor(prev => ({ ...prev, dropbox: !prev.dropbox }))}
-                            className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
-                            title={isRevealed ? 'Hide token' : 'Inspect token'}
-                          >
-                            {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
-                          </button>
-                        </div>
-                        <p className="text-[10px] text-zinc-500">
-                          Dropbox App Console Redirect URI: <code className="text-zinc-400">{isElectronEnv ? 'http://localhost:53682' : getExpectedWebRedirectUri()}</code>
-                        </p>
-                      </div>
-                    </details>
 
                     <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap items-center gap-2">
                       <input
@@ -1485,12 +1565,63 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       <button
                         type="button"
                         onClick={() => void handleImportExternalCloudProvider('dropbox')}
-                        disabled={isSyncing || !dropboxToken}
+                        disabled={isSyncing || !hasDropboxOfflineSession}
                         className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
                       >
                         <Download size={13} className="text-cyan-400" /> Import Dropbox Folder
                       </button>
                     </div>
+
+                    <details className="pt-1">
+                      <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium">
+                        Manual Token / Custom App Key
+                      </summary>
+                      <div className="mt-2.5 space-y-2.5 bg-zinc-900/60 p-3 rounded-lg border border-zinc-800/80">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-medium text-zinc-300">
+                            Dropbox App Key (Client ID)
+                          </label>
+                          <input
+                            type="text"
+                            placeholder={DEFAULT_DROPBOX_APP_KEY}
+                            value={config.dropboxClientId ?? DEFAULT_DROPBOX_APP_KEY}
+                            onChange={e => setConfig({ ...config, dropboxClientId: e.target.value })}
+                            className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                          />
+                          <p className="text-[10px] text-zinc-500">
+                            Uses NoteNotes public App Key (<code className="text-zinc-400">{DEFAULT_DROPBOX_APP_KEY}</code>) when left blank.
+                          </p>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-medium text-zinc-300">
+                            Paste / Inspect Access Token
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type={isRevealed ? 'text' : 'password'}
+                              placeholder="Paste Dropbox sl.... token or callback URL..."
+                              value={config.dropboxAccessToken || ''}
+                              onChange={e => handleManualTokenPasteChange('dropbox', e.target.value)}
+                              className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setRevealTokenFor(prev => ({ ...prev, dropbox: !prev.dropbox }))}
+                              className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
+                              title={isRevealed ? 'Hide token' : 'Inspect token'}
+                            >
+                              {isRevealed ? <EyeOff size={13} /> : <Eye size={13} />}
+                            </button>
+                          </div>
+                          <p className="text-[10px] text-zinc-500">
+                            Dropbox App Console Redirect URI:{' '}
+                            <code className="text-zinc-400">
+                              {isElectronEnv ? DROPBOX_ELECTRON_REDIRECT_URI : getExpectedWebRedirectUri('dropbox')}
+                            </code>
+                          </p>
+                        </div>
+                      </div>
+                    </details>
                   </div>
                 );
               }

@@ -121,8 +121,11 @@ import {
 } from '../services/auth/firebaseAuth';
 import {
   clearPersistedOAuthToken,
+  DEFAULT_DROPBOX_APP_KEY,
+  ensureFreshDropboxAccessToken,
   getPersistedOAuthRecord,
   getPersistedOAuthToken,
+  hydrateDropboxSessionFromSafeStorage,
   savePersistedOAuthToken,
 } from '../services/auth/directOAuth';
 import {
@@ -629,7 +632,10 @@ export function useNotesVault() {
         : { ...DEFAULT_SYNC_CONFIG, profileSlug: targetProfile.slug };
     const migratedFromMerge = hasLegacyMergeSyncMode(baseCfg);
     const oneDriveRec = getPersistedOAuthRecord('onedrive', targetProfile.id);
-    const dropboxRec = getPersistedOAuthRecord('dropbox', targetProfile.id);
+    let dropboxRec = getPersistedOAuthRecord('dropbox', targetProfile.id);
+    if (!dropboxRec?.accessToken && !dropboxRec?.hasRefreshToken) {
+      dropboxRec = await hydrateDropboxSessionFromSafeStorage(targetProfile.id);
+    }
     const hydratedCfg: SyncConfig = {
       ...DEFAULT_SYNC_CONFIG,
       ...baseCfg,
@@ -640,7 +646,7 @@ export function useNotesVault() {
       oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
       oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
       dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
-      dropboxClientId: baseCfg.dropboxClientId || dropboxRec?.clientId,
+      dropboxClientId: baseCfg.dropboxClientId || dropboxRec?.clientId || DEFAULT_DROPBOX_APP_KEY,
     };
     if (migratedFromMerge) {
       await database.put('config', hydratedCfg, 'syncConfig');
@@ -3172,10 +3178,31 @@ export function useNotesVault() {
           }
           adapter = oneDriveAdapter;
         } else if (target === 'dropbox') {
-          if (!effectiveConfig.dropboxAccessToken?.trim()) {
+          const refreshedDropboxToken = await ensureFreshDropboxAccessToken(
+            profileId,
+            effectiveConfig.dropboxClientId
+          );
+          const resolvedDropboxToken =
+            refreshedDropboxToken?.trim() || effectiveConfig.dropboxAccessToken?.trim();
+          if (!resolvedDropboxToken) {
             throw new Error(
               'Dropbox access token is missing. Use "Sign In & Grab OAuth Token" or paste a token in Sync Settings.'
             );
+          }
+          runConfig = {
+            ...effectiveConfig,
+            dropboxAccessToken: resolvedDropboxToken,
+            dropboxClientId: effectiveConfig.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY,
+          };
+          if (resolvedDropboxToken !== effectiveConfig.dropboxAccessToken) {
+            effectiveConfig.dropboxAccessToken = resolvedDropboxToken;
+            const nextCfg: SyncConfig = {
+              ...syncConfigRef.current,
+              dropboxAccessToken: resolvedDropboxToken,
+              dropboxClientId: runConfig.dropboxClientId,
+            };
+            syncConfigRef.current = nextCfg;
+            setSyncConfig(nextCfg);
           }
           adapter = dropboxAdapter;
         } else if (target === 'webdav') {
@@ -3639,18 +3666,31 @@ export function useNotesVault() {
             setSyncProgress(progress);
           });
         } else {
+          const activePid = activeProfileIdRef.current;
+          const refreshedToken = tokenOverride?.trim()
+            ? null
+            : await ensureFreshDropboxAccessToken(activePid, syncConfig.dropboxClientId);
           const token =
             tokenOverride?.trim() ||
+            refreshedToken?.trim() ||
             syncConfig.dropboxAccessToken?.trim() ||
-            getPersistedOAuthToken('dropbox', activeProfileIdRef.current);
+            getPersistedOAuthToken('dropbox', activePid);
           if (!token) {
             throw new Error('Enter or grab a Dropbox access token before scanning folders.');
           }
           const pathToScan = (folderRef ?? '').trim();
           targetLabel = pathToScan.replace(/^\/+/, '') || 'Dropbox';
-          result = await scanDropboxFolderForImport(token, pathToScan, (progress) => {
-            setSyncProgress(progress);
-          });
+          result = await scanDropboxFolderForImport(
+            token,
+            pathToScan,
+            (progress) => {
+              setSyncProgress(progress);
+            },
+            {
+              profileId: activePid,
+              clientId: syncConfig.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+            }
+          );
         }
 
         const cleanDest = destinationNotebook?.trim();
