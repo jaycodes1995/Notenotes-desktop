@@ -9,6 +9,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getDropboxSession: (profileId) => ipcRenderer.invoke('auth:dropbox-get-session', profileId),
   saveDropboxSession: (payload) => ipcRenderer.invoke('auth:dropbox-save-session', payload),
   clearDropboxRefreshToken: (profileId) => ipcRenderer.invoke('auth:dropbox-clear-token', profileId),
+  refreshGoogleAccessToken: (payload) => ipcRenderer.invoke('auth:google-refresh-token', payload),
+  getGoogleRefreshTokenStatus: (profileId) => ipcRenderer.invoke('auth:google-token-status', profileId),
+  getGoogleSession: (profileId) => ipcRenderer.invoke('auth:google-get-session', profileId),
+  saveGoogleSession: (payload) => ipcRenderer.invoke('auth:google-save-session', payload),
+  clearGoogleRefreshToken: (profileId) => ipcRenderer.invoke('auth:google-clear-token', profileId),
   importLocalFolder: () => ipcRenderer.invoke('dialog:import-local-folder'),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
@@ -21,6 +26,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setQuickNoteAlwaysOnTop: (pinned) => ipcRenderer.invoke('quick-note:set-always-on-top', pinned),
   notifyQuickNoteSaved: (payload) => ipcRenderer.invoke('quick-note:notify-saved', payload),
   focusMainWindow: () => ipcRenderer.invoke('window:open-main'),
+  getIsHiddenToTray: () => ipcRenderer.invoke('window:is-hidden-to-tray'),
   getActiveProfileIdSync: () => ipcRenderer.sendSync('profile:get-active-sync'),
   getAppStateSync: () => ipcRenderer.sendSync('profile:get-app-state-sync'),
   getActiveProfileId: () => ipcRenderer.invoke('profile:get-active'),
@@ -38,6 +44,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
       ...(Array.isArray(profiles) ? { profiles } : {}),
     }),
   setProfilesRegistry: (profiles) => ipcRenderer.invoke('profile:set-registry', profiles),
+  onHiddenToTrayChanged: (callback) => {
+    const listener = (_event, isHidden) => callback(Boolean(isHidden));
+    ipcRenderer.on('window:hidden-to-tray-changed', listener);
+    return () => ipcRenderer.removeListener('window:hidden-to-tray-changed', listener);
+  },
   onActiveProfileChanged: (callback) => {
     const listener = (_event, profileId) => callback(profileId);
     ipcRenderer.on('profile:active-changed', listener);

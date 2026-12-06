@@ -1540,6 +1540,38 @@ class InlineImageWidget extends WidgetType {
     const btnWrap = document.createElement('span');
     btnWrap.className = 'cm-nn-image-btns';
 
+    const zoomBtn = document.createElement('button');
+    zoomBtn.type = 'button';
+    zoomBtn.className = 'cm-nn-image-btn cm-nn-image-btn-zoom';
+    zoomBtn.title = 'Expand / Zoom image';
+    zoomBtn.setAttribute('aria-label', 'Expand / Zoom image');
+    zoomBtn.innerHTML =
+      '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="display:inline-block;vertical-align:-1px;margin-right:3px"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>Zoom';
+    zoomBtn.addEventListener('mousedown', e => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    zoomBtn.addEventListener('click', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const c = getCtx();
+      const resolvedSrc = img.currentSrc || img.src;
+      if (!resolvedSrc) return;
+      c.view.dom.dispatchEvent(
+        new CustomEvent('notenotes:open-image-lightbox', {
+          bubbles: true,
+          detail: {
+            src: resolvedSrc,
+            alt: c.alt || undefined,
+            title: c.title || undefined,
+            naturalWidth: img.naturalWidth || undefined,
+            naturalHeight: img.naturalHeight || undefined,
+          },
+        })
+      );
+    });
+    btnWrap.appendChild(zoomBtn);
+
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'cm-nn-image-btn';

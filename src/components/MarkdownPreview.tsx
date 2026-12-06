@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ZoomIn } from 'lucide-react';
 import {
   remarkJoplinExtensions,
   remarkSoftLineBreaks,
@@ -10,6 +11,7 @@ import {
   getCachedImageObjectUrl,
   resolveImageUrl,
 } from '../services/storage/imageStore';
+import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -25,11 +27,17 @@ export function allowLocalImageUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
+interface MarkdownImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
+  onOpenLightbox?: (info: LightboxImageInfo) => void;
+}
+
+const MarkdownImage: React.FC<MarkdownImageProps> = ({
   src,
   alt,
   title,
   className,
+  onOpenLightbox,
+  onClick,
   ...props
 }) => {
   const imageId = extractImageIdFromUri(src);
@@ -105,15 +113,40 @@ const MarkdownImage: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
   }
 
   return (
-    <img
-      src={resolvedSrc}
-      alt={alt || 'image'}
-      title={title}
-      loading="lazy"
-      onError={() => setStatus('missing')}
-      className={className || 'max-w-full rounded-lg border border-zinc-800/80 my-3 shadow-md'}
-      {...props}
-    />
+    <span className="relative inline-block group max-w-full my-3 align-middle">
+      <img
+        src={resolvedSrc}
+        alt={alt || 'image'}
+        title={title || 'Click to zoom'}
+        loading="lazy"
+        onError={() => setStatus('missing')}
+        onClick={e => {
+          onClick?.(e);
+          if (e.defaultPrevented) return;
+          onOpenLightbox?.({
+            src: resolvedSrc,
+            alt: alt || undefined,
+            title: title || undefined,
+            naturalWidth: e.currentTarget.naturalWidth || undefined,
+            naturalHeight: e.currentTarget.naturalHeight || undefined,
+          });
+        }}
+        className={
+          className ||
+          'max-w-full rounded-lg border border-zinc-800/80 shadow-md cursor-zoom-in transition group-hover:brightness-105'
+        }
+        {...props}
+      />
+      {onOpenLightbox && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-2 right-2 opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-950/85 border border-zinc-700/80 text-[10px] font-medium text-zinc-200 shadow-lg backdrop-blur-sm"
+        >
+          <ZoomIn size={11} className="text-cyan-400" />
+          <span>Zoom</span>
+        </span>
+      )}
+    </span>
   );
 };
 
@@ -123,6 +156,7 @@ export interface MarkdownPreviewProps {
   className?: string;
   onToggleCheckbox?: (checkboxIndex: number) => void;
   onSelectWikiLink?: (title: string) => void;
+  onImageClick?: (info: LightboxImageInfo) => void;
 }
 
 export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
@@ -131,64 +165,84 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   className = '',
   onToggleCheckbox,
   onSelectWikiLink,
+  onImageClick,
 }) => {
+  const [lightboxImage, setLightboxImage] = useState<LightboxImageInfo | null>(null);
   let checkboxRenderIdx = 0;
 
+  const handleOpenLightbox = (info: LightboxImageInfo) => {
+    if (onImageClick) {
+      onImageClick(info);
+      return;
+    }
+    setLightboxImage(info);
+  };
+
   return (
-    <div
-      className={`markdown-preview ${compact ? 'markdown-preview-compact' : ''} ${className}`.trim()}
-    >
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkJoplinExtensions, remarkSoftLineBreaks]}
-        urlTransform={allowLocalImageUrlTransform}
-        components={{
-          img: MarkdownImage,
-          table: ({ children, ...props }) => (
-            <div className="markdown-preview-table-wrap">
-              <table {...props}>{children}</table>
-            </div>
-          ),
-          a: ({ href, children, ...props }) => {
-            if (href?.startsWith('#wikilink:')) {
-              const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
-              if (onSelectWikiLink) {
+    <>
+      <div
+        className={`markdown-preview ${compact ? 'markdown-preview-compact' : ''} ${className}`.trim()}
+      >
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm, remarkJoplinExtensions, remarkSoftLineBreaks]}
+          urlTransform={allowLocalImageUrlTransform}
+          components={{
+            img: (imgProps) => (
+              <MarkdownImage {...imgProps} onOpenLightbox={handleOpenLightbox} />
+            ),
+            table: ({ children, ...props }) => (
+              <div className="markdown-preview-table-wrap">
+                <table {...props}>{children}</table>
+              </div>
+            ),
+            a: ({ href, children, ...props }) => {
+              if (href?.startsWith('#wikilink:')) {
+                const targetTitle = decodeURIComponent(href.slice('#wikilink:'.length));
+                if (onSelectWikiLink) {
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => onSelectWikiLink(targetTitle)}
+                      className="markdown-preview-wikilink"
+                    >
+                      {children}
+                    </button>
+                  );
+                }
+                return <span className="markdown-preview-wikilink">{children}</span>;
+              }
+              return (
+                <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                  {children}
+                </a>
+              );
+            },
+            input: ({ node: _node, ...props }) => {
+              if (props.type === 'checkbox') {
+                const currentTaskIdx = checkboxRenderIdx++;
                 return (
-                  <button
-                    type="button"
-                    onClick={() => onSelectWikiLink(targetTitle)}
-                    className="markdown-preview-wikilink"
-                  >
-                    {children}
-                  </button>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(props.checked)}
+                    readOnly={!onToggleCheckbox}
+                    onChange={() => onToggleCheckbox?.(currentTaskIdx)}
+                    className="markdown-preview-checkbox"
+                  />
                 );
               }
-              return <span className="markdown-preview-wikilink">{children}</span>;
-            }
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
-                {children}
-              </a>
-            );
-          },
-          input: ({ node: _node, ...props }) => {
-            if (props.type === 'checkbox') {
-              const currentTaskIdx = checkboxRenderIdx++;
-              return (
-                <input
-                  type="checkbox"
-                  checked={Boolean(props.checked)}
-                  readOnly={!onToggleCheckbox}
-                  onChange={() => onToggleCheckbox?.(currentTaskIdx)}
-                  className="markdown-preview-checkbox"
-                />
-              );
-            }
-            return <input {...props} />;
-          },
-        }}
-      >
-        {content}
-      </ReactMarkdown>
-    </div>
+              return <input {...props} />;
+            },
+          }}
+        >
+          {content}
+        </ReactMarkdown>
+      </div>
+      {!onImageClick && (
+        <ImageLightboxModal
+          image={lightboxImage}
+          onClose={() => setLightboxImage(null)}
+        />
+      )}
+    </>
   );
 };

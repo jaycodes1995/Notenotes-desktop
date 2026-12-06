@@ -79,7 +79,9 @@ import {
   subscribeToDriveAuthChanges,
   getCurrentUser,
   getGoogleDriveAccessToken,
+  getGoogleDriveAccountEmail,
   getGoogleDriveTokenScope,
+  hasGoogleDriveSession,
   fetchGoogleDriveToken,
   isGoogleDriveTokenExpired,
 } from '../services/auth/firebaseAuth';
@@ -92,7 +94,10 @@ import {
   getExpectedWebRedirectUri,
   getPersistedOAuthRecord,
   getPersistedOAuthToken,
+  getValidGoogleAccessToken,
+  hasGoogleRefreshSession,
   hydrateDropboxSessionFromSafeStorage,
+  hydrateGoogleSessionFromSafeStorage,
   launchDirectOAuthFlow,
   OAuthSyncProvider,
   savePersistedOAuthToken,
@@ -178,6 +183,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [config, setConfig] = useState<SyncConfig>(syncConfig);
   const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'failed'>('idle');
   const [currentUser, setCurrentUser] = useState<User | null>(getCurrentUser());
+  const [driveAccountEmail, setDriveAccountEmail] = useState<string | null>(() =>
+    getGoogleDriveAccountEmail(activeProfileId)
+  );
+  const [hasGoogleSessionState, setHasGoogleSessionState] = useState<boolean>(() =>
+    hasGoogleDriveSession(activeProfileId)
+  );
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(
     Boolean(getGoogleDriveAccessToken('backup', activeProfileId))
   );
@@ -220,9 +231,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   useEffect(() => {
     let cancelled = false;
     const syncLocalAuthState = () => {
-      setHasDriveToken(Boolean(getGoogleDriveAccessToken('backup', activeProfileId)));
+      setHasDriveToken(
+        Boolean(getGoogleDriveAccessToken('backup', activeProfileId) || hasGoogleRefreshSession(activeProfileId))
+      );
       setHasFullDriveToken(getGoogleDriveTokenScope(activeProfileId) === 'full');
       setIsTokenExpiredState(driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId));
+      setDriveAccountEmail(getGoogleDriveAccountEmail(activeProfileId));
+      setHasGoogleSessionState(hasGoogleDriveSession(activeProfileId));
       const dRec = getPersistedOAuthRecord('dropbox', activeProfileId);
       setDropboxAccount(
         dRec?.accountName || dRec?.accountEmail
@@ -233,6 +248,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
     if (isOpen) {
       syncLocalAuthState();
+      void hydrateGoogleSessionFromSafeStorage(activeProfileId).then(hydrated => {
+        if (cancelled || !hydrated) return;
+        if (hydrated.hasRefreshToken) {
+          void getValidGoogleAccessToken({ profileId: activeProfileId }).catch(() => null);
+        }
+        syncLocalAuthState();
+      });
       void hydrateDropboxSessionFromSafeStorage(activeProfileId).then(hydrated => {
         if (cancelled || !hydrated) return;
         if (hydrated.accountName || hydrated.accountEmail) {
@@ -296,11 +318,26 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       }
     }
 
+    let refreshedGoogleToken: string | null = null;
+    if (target === 'gdrive') {
+      try {
+        refreshedGoogleToken = await getValidGoogleAccessToken({
+          profileId: activeProfileId,
+          fallbackToken: cfgToTest.gdriveAccessToken,
+        });
+      } catch {
+        refreshedGoogleToken = null;
+      }
+    }
+
     const withTokens: SyncConfig = {
       ...cfgToTest,
       rootBackupFolder: resolveBackupRootFolderName(cfgToTest),
       profileSlug: activeProfileSlug,
-      gdriveAccessToken: getGoogleDriveAccessToken('backup', activeProfileId) || undefined,
+      gdriveAccessToken:
+        refreshedGoogleToken?.trim() ||
+        getGoogleDriveAccessToken('backup', activeProfileId) ||
+        undefined,
       oneDriveAccessToken:
         cfgToTest.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId) || undefined,
       dropboxClientId: cfgToTest.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY,
@@ -590,6 +627,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const handleSignOut = async () => {
     await signOutFirebase(activeProfileId);
     setCurrentUser(null);
+    setDriveAccountEmail(null);
+    setHasGoogleSessionState(false);
     setHasDriveToken(false);
     setHasFullDriveToken(false);
     setIsTokenExpiredState(false);
@@ -898,23 +937,28 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               }
 
               if (providerTarget === 'gdrive') {
+                const isDriveSignedIn = Boolean(
+                  currentUser || hasGoogleSessionState || hasDriveToken
+                );
+                const resolvedDriveEmail =
+                  currentUser?.email || driveAccountEmail || 'Google Account';
                 const showExpiredReconnect =
-                  Boolean(currentUser) && (isTokenExpiredState || !hasDriveToken);
+                  isDriveSignedIn && (isTokenExpiredState || !hasDriveToken);
                 return (
                   <div className="space-y-4">
-                    {/* Single Unified Firebase Google Sign-In Card */}
+                    {/* Single Unified Google Drive Sign-In Card */}
                     <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <span className="font-semibold text-white flex items-center gap-1.5">
-                            <UserCheck size={16} className="text-cyan-400" /> Google Drive (Firebase Google Sign-In)
+                            <UserCheck size={16} className="text-cyan-400" /> Google Drive (OAuth2 Offline Sync)
                           </span>
                           <p className="text-[11px] text-zinc-400 mt-0.5">
                             Unified sign-in with <code className="text-cyan-300">drive.file</code> scope connected to <strong className="text-zinc-200">{profileRemotePath}/</strong>.
                           </p>
                         </div>
 
-                        {currentUser ? (
+                        {isDriveSignedIn ? (
                           <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
@@ -950,12 +994,12 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                         )}
                       </div>
 
-                      {currentUser && !showExpiredReconnect && (
+                      {isDriveSignedIn && !showExpiredReconnect && (
                         <div className="text-emerald-400 flex flex-wrap items-center justify-between gap-2 bg-emerald-500/10 p-3 rounded-lg border border-emerald-500/20 text-xs">
                           <span className="flex items-center gap-2">
                             <CheckCircle2 size={15} className="shrink-0" />
                             <span>
-                              Signed in as <strong>{currentUser.email}</strong> — Connected to{' '}
+                              Signed in as <strong>{resolvedDriveEmail}</strong> — Connected to{' '}
                               <code className="font-mono text-cyan-300">{profileRemotePath}/</code>
                             </span>
                           </span>
@@ -974,7 +1018,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                                 {GDRIVE_EXPIRED_MESSAGE}
                               </div>
                               <div className="text-[11px] text-amber-300/80 mt-0.5">
-                                Signed in as <strong>{currentUser?.email}</strong> · Local notes are completely untouched.
+                                Signed in as <strong>{resolvedDriveEmail}</strong> · Local notes are completely untouched.
                               </div>
                             </div>
                           </div>
@@ -1606,8 +1650,83 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       );
                     })}
                   </div>
+
+                  {activeSyncMode === 'push' && effectiveInterval > 0 && (
+                    <div className="bg-amber-500/10 border border-amber-500/35 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2.5 text-[11px]">
+                      <div className="flex items-start gap-2 text-amber-200 min-w-0 flex-1">
+                        <AlertCircle size={15} className="text-amber-400 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold text-amber-200">
+                            Scheduled Auto-Push is armed (Every {effectiveInterval} min)
+                          </div>
+                          <p className="text-amber-300/85 leading-snug mt-0.5">
+                            Pause background sync during bulk edits, mass deletions, or folder reorganizations so half-finished changes are not pushed automatically.
+                          </p>
+                        </div>
+                      </div>
+                      {onToggleSyncPaused && !syncPaused && (
+                        <button
+                          type="button"
+                          onClick={onToggleSyncPaused}
+                          className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold flex items-center gap-1.5 shrink-0 transition"
+                        >
+                          <PauseCircle size={13} />
+                          <span>Pause Sync</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-2.5 border-t border-zinc-800/80 space-y-2.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <div className="font-medium text-zinc-200">
+                          Allow background sync in system tray
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          When off (default), scheduled auto-sync ticks automatically pause while NoteNotes is hidden in the system tray.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(config.allowBackgroundSyncInTray)}
+                        onChange={next => {
+                          const updated: SyncConfig = {
+                            ...config,
+                            allowBackgroundSyncInTray: next,
+                          };
+                          setConfig(updated);
+                          onUpdateSyncConfig(updated);
+                        }}
+                        ariaLabel="Allow background sync in system tray"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-zinc-800/60">
+                      <div>
+                        <div className="font-medium text-zinc-200">
+                          Reset to Manual Only after Push
+                        </div>
+                        <div className="text-[11px] text-zinc-400">
+                          Automatically reverts Scheduled Auto-Push back to Manual Only right after a manual push finishes.
+                        </div>
+                      </div>
+                      <ToggleSwitch
+                        checked={Boolean(config.resetToManualAfterPush)}
+                        onChange={next => {
+                          const updated: SyncConfig = {
+                            ...config,
+                            resetToManualAfterPush: next,
+                          };
+                          setConfig(updated);
+                          onUpdateSyncConfig(updated);
+                        }}
+                        ariaLabel="Reset to Manual Only after Push"
+                      />
+                    </div>
+                  </div>
+
                   <p className="text-[10px] text-zinc-400">
-                    Scheduled timers run only in <code className="text-zinc-300">Push Local → Drive</code> mode (and pause when hidden to tray). Delta uploads compare <code className="text-zinc-300">rev</code> &amp; <code className="text-zinc-300">updatedAt</code>, and empty local vaults never delete Drive files.
+                    Scheduled timers run only in <code className="text-zinc-300">Push Local → Drive</code> mode. Delta uploads compare <code className="text-zinc-300">rev</code> &amp; <code className="text-zinc-300">updatedAt</code>, and empty local vaults never delete Drive files.
                   </p>
                 </div>
 

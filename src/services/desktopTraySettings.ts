@@ -36,6 +36,7 @@ export interface ElectronDesktopBridge {
   setQuickNoteAlwaysOnTop?: (pinned: boolean) => Promise<void>;
   notifyQuickNoteSaved?: (payload: VaultExternalUpdatePayload) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
+  getIsHiddenToTray?: () => Promise<boolean>;
   getActiveProfileIdSync?: () => string;
   getAppStateSync?: () => PersistedElectronAppState;
   getActiveProfileId?: () => Promise<string>;
@@ -51,6 +52,7 @@ export interface ElectronDesktopBridge {
     activeProfileUpdatedAt?: number
   ) => Promise<string>;
   setProfilesRegistry?: (profiles: unknown[]) => Promise<{ ok: boolean }>;
+  onHiddenToTrayChanged?: (callback: (isHidden: boolean) => void) => () => void;
   onActiveProfileChanged?: (callback: (profileId: string) => void) => () => void;
   onTraySyncNow?: (callback: () => void) => () => void;
   onVaultExternalUpdate?: (callback: (payload: VaultExternalUpdatePayload) => void) => () => void;

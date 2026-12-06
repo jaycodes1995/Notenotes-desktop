@@ -10,6 +10,7 @@ import {
 import {
   DEFAULT_DROPBOX_APP_KEY,
   ensureFreshDropboxAccessToken,
+  getValidDropboxAccessToken,
 } from '../../auth/directOAuth';
 
 interface DropboxEntry {
@@ -72,7 +73,12 @@ async function resolveDropboxToken(config: SyncConfig, forceRefresh = false): Pr
   const profileId = resolveSyncProfileId(config);
   const clientId = config.dropboxClientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
   try {
-    const fresh = await ensureFreshDropboxAccessToken(profileId, clientId, forceRefresh);
+    const fresh = await getValidDropboxAccessToken({
+      profileId,
+      clientId,
+      forceRefresh,
+      fallbackToken: config.dropboxAccessToken,
+    });
     if (fresh?.trim()) {
       config.dropboxAccessToken = fresh.trim();
       return fresh.trim();

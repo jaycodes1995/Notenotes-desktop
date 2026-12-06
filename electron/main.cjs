@@ -6,11 +6,13 @@ const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 
 const GOOGLE_OAUTH_CLIENT_ID =
+  (process.env.VITE_GOOGLE_CLIENT_ID || '').trim() ||
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 const DEFAULT_DROPBOX_APP_KEY = process.env.VITE_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
 const DROPBOX_OAUTH_PORT = 42813;
 const DROPBOX_OAUTH_CALLBACK_PATH = '/callback';
 const inMemoryDropboxSessions = new Map();
+const inMemoryGoogleSessions = new Map();
 
 const DEFAULT_QUICK_NOTE_SHORTCUT = 'Alt+Q';
 
@@ -24,6 +26,7 @@ let mainWindow = null;
 let quickNoteWindow = null;
 let tray = null;
 let isQuitting = false;
+let isMainWindowHiddenToTray = false;
 let traySettings = { ...DEFAULT_TRAY_SETTINGS };
 let registeredQuickNoteAccelerator = null;
 let appState = {
@@ -257,6 +260,224 @@ async function refreshDropboxAccessTokenOnMain(profileId, explicitClientId) {
     expiresIn,
     expiresAt,
     clientId: resolvedClientId,
+  };
+}
+
+function parseJwtPayloadUnsafe(jwtToken) {
+  if (typeof jwtToken !== 'string' || !jwtToken.includes('.')) return null;
+  try {
+    const parts = jwtToken.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (base64.length % 4)) % 4;
+    const json = Buffer.from(base64 + '='.repeat(padLen), 'base64').toString('utf8');
+    const parsed = JSON.parse(json);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGoogleUserInfoOnMain(accessToken) {
+  if (typeof accessToken !== 'string' || !accessToken.trim()) return {};
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken.trim()}` },
+    });
+    if (!res.ok) return {};
+    const data = await res.json().catch(() => ({}));
+    return {
+      userEmail: typeof data.email === 'string' && data.email.trim() ? data.email.trim() : undefined,
+      accountName: typeof data.name === 'string' && data.name.trim() ? data.name.trim() : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function saveSecureGoogleSession(profileId, sessionPatch) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const existing = readSecureGoogleSession(pid) || {};
+  const nextRefreshToken =
+    typeof sessionPatch.refreshToken === 'string' && sessionPatch.refreshToken.trim()
+      ? sessionPatch.refreshToken.trim()
+      : existing.refreshToken;
+  const nextAccessToken =
+    typeof sessionPatch.accessToken === 'string' && sessionPatch.accessToken.trim()
+      ? sessionPatch.accessToken.trim()
+      : existing.accessToken;
+  const nextExpiresAt =
+    typeof sessionPatch.expiresAt === 'number' && Number.isFinite(sessionPatch.expiresAt)
+      ? sessionPatch.expiresAt
+      : existing.expiresAt;
+  const nextClientId =
+    typeof sessionPatch.clientId === 'string' && sessionPatch.clientId.trim()
+      ? sessionPatch.clientId.trim()
+      : existing.clientId || GOOGLE_OAUTH_CLIENT_ID;
+  const nextScopeMode =
+    sessionPatch.scopeMode === 'full' || sessionPatch.scopeMode === 'backup'
+      ? sessionPatch.scopeMode
+      : existing.scopeMode || 'backup';
+  const nextUserEmail =
+    typeof sessionPatch.userEmail === 'string' && sessionPatch.userEmail.trim()
+      ? sessionPatch.userEmail.trim()
+      : existing.userEmail;
+  const nextAccountName =
+    typeof sessionPatch.accountName === 'string' && sessionPatch.accountName.trim()
+      ? sessionPatch.accountName.trim()
+      : existing.accountName;
+
+  if (!nextRefreshToken && !nextAccessToken) {
+    return false;
+  }
+
+  const secretPayload = {
+    refreshToken: nextRefreshToken || '',
+    accessToken: nextAccessToken || '',
+    expiresAt: nextExpiresAt || null,
+    clientId: nextClientId,
+    scopeMode: nextScopeMode,
+    userEmail: nextUserEmail || '',
+    accountName: nextAccountName || '',
+    updatedAt: Date.now(),
+  };
+
+  if (safeStorage.isEncryptionAvailable()) {
+    const encrypted = safeStorage.encryptString(JSON.stringify(secretPayload)).toString('base64');
+    const store = readOAuthSecretsStore();
+    if (!store.profiles[pid] || typeof store.profiles[pid] !== 'object') {
+      store.profiles[pid] = {};
+    }
+    store.profiles[pid].google = {
+      encryptedSession: encrypted,
+      clientId: nextClientId,
+      scopeMode: nextScopeMode,
+      updatedAt: Date.now(),
+    };
+    writeOAuthSecretsStore(store);
+    inMemoryGoogleSessions.delete(pid);
+    return true;
+  }
+
+  inMemoryGoogleSessions.set(pid, secretPayload);
+  return false;
+}
+
+function readSecureGoogleSession(profileId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const store = readOAuthSecretsStore();
+  const entry = store.profiles && store.profiles[pid] ? store.profiles[pid].google : null;
+  if (entry && safeStorage.isEncryptionAvailable() && typeof entry.encryptedSession === 'string') {
+    try {
+      const decryptedJson = safeStorage.decryptString(Buffer.from(entry.encryptedSession, 'base64'));
+      const parsed = JSON.parse(decryptedJson);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken.trim() : '',
+          accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken.trim() : '',
+          expiresAt:
+            typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
+              ? parsed.expiresAt
+              : undefined,
+          clientId:
+            typeof parsed.clientId === 'string' && parsed.clientId.trim()
+              ? parsed.clientId.trim()
+              : GOOGLE_OAUTH_CLIENT_ID,
+          scopeMode: parsed.scopeMode === 'full' ? 'full' : 'backup',
+          userEmail: typeof parsed.userEmail === 'string' ? parsed.userEmail.trim() : undefined,
+          accountName: typeof parsed.accountName === 'string' ? parsed.accountName.trim() : undefined,
+        };
+      }
+    } catch {
+      // Encrypted secret could not be decrypted on this machine/user
+    }
+  }
+  const mem = inMemoryGoogleSessions.get(pid);
+  if (mem && (mem.refreshToken || mem.accessToken)) {
+    return mem;
+  }
+  return null;
+}
+
+function clearSecureGoogleSession(profileId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  inMemoryGoogleSessions.delete(pid);
+  const store = readOAuthSecretsStore();
+  if (store.profiles && store.profiles[pid] && store.profiles[pid].google) {
+    delete store.profiles[pid].google;
+    writeOAuthSecretsStore(store);
+  }
+}
+
+async function refreshGoogleAccessTokenOnMain(profileId, explicitClientId) {
+  const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
+  const stored = readSecureGoogleSession(pid);
+  if (!stored || !stored.refreshToken) {
+    throw new Error('No Google refresh token is stored. Please sign in with Google again.');
+  }
+  const resolvedClientId =
+    (typeof explicitClientId === 'string' && explicitClientId.trim()) ||
+    stored.clientId ||
+    GOOGLE_OAUTH_CLIENT_ID;
+
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: stored.refreshToken,
+      client_id: resolvedClientId,
+    }).toString(),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    if (data && data.error === 'invalid_grant') {
+      clearSecureGoogleSession(pid);
+      const revokedErr = new Error(
+        data.error_description || 'invalid_grant: Google refresh token was revoked or expired. Please sign in with Google again.'
+      );
+      revokedErr.code = 'invalid_grant';
+      throw revokedErr;
+    }
+    throw new Error(
+      (data && (data.error_description || data.error)) ||
+        `Google token refresh failed (HTTP ${res.status}).`
+    );
+  }
+
+  const expiresIn = typeof data.expires_in === 'number' ? data.expires_in : 3600;
+  const expiresAt = Date.now() + expiresIn * 1000;
+
+  let userEmail = stored.userEmail;
+  let accountName = stored.accountName;
+  if (!userEmail) {
+    const info = await fetchGoogleUserInfoOnMain(data.access_token);
+    userEmail = info.userEmail || userEmail;
+    accountName = info.accountName || accountName;
+  }
+
+  saveSecureGoogleSession(pid, {
+    accessToken: data.access_token,
+    expiresAt,
+    refreshToken:
+      typeof data.refresh_token === 'string' && data.refresh_token.trim()
+        ? data.refresh_token.trim()
+        : stored.refreshToken,
+    clientId: resolvedClientId,
+    scopeMode: stored.scopeMode || 'backup',
+    userEmail,
+    accountName,
+  });
+
+  return {
+    accessToken: data.access_token,
+    expiresIn,
+    expiresAt,
+    clientId: resolvedClientId,
+    scopeMode: stored.scopeMode || 'backup',
+    userEmail: userEmail || '',
+    accountName: accountName || '',
   };
 }
 
@@ -533,8 +754,22 @@ function wasLaunchedHiddenAtLogin() {
   }
 }
 
+function updateMainWindowHiddenToTray(nextHidden) {
+  const normalized = Boolean(nextHidden);
+  if (isMainWindowHiddenToTray === normalized) return;
+  isMainWindowHiddenToTray = normalized;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('window:hidden-to-tray-changed', isMainWindowHiddenToTray);
+    } catch {
+      // Ignore send errors if webContents is not ready
+    }
+  }
+}
+
 function createMainWindow(options = {}) {
   const startHidden = Boolean(options.startHidden && traySettings.minimizeToTray);
+  isMainWindowHiddenToTray = startHidden;
 
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -585,6 +820,32 @@ function createMainWindow(options = {}) {
     });
   }
 
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send('window:hidden-to-tray-changed', isMainWindowHiddenToTray);
+      } catch {
+        // Ignore send errors
+      }
+    }
+  });
+
+  mainWindow.on('hide', () => {
+    if (!isQuitting) {
+      updateMainWindowHiddenToTray(true);
+    }
+  });
+
+  mainWindow.on('show', () => {
+    updateMainWindowHiddenToTray(false);
+  });
+
+  mainWindow.on('restore', () => {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()) {
+      updateMainWindowHiddenToTray(false);
+    }
+  });
+
   mainWindow.on('close', (event) => {
     saveAppStateToDisk();
     if (!isQuitting && traySettings.minimizeToTray && tray) {
@@ -595,6 +856,7 @@ function createMainWindow(options = {}) {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+    isMainWindowHiddenToTray = false;
   });
 }
 
@@ -1177,7 +1439,7 @@ function runGenericOAuthCapture(options) {
   const resolvedPreferredPorts =
     Array.isArray(preferredPorts) && preferredPorts.length > 0
       ? preferredPorts
-      : provider === 'dropbox'
+      : provider === 'dropbox' || provider === 'gdrive'
       ? [DROPBOX_OAUTH_PORT]
       : [0];
 
@@ -1214,12 +1476,16 @@ function runGenericOAuthCapture(options) {
         accessToken: tokenData.access_token,
         refreshToken: tokenData.refresh_token || undefined,
         expiresIn: typeof tokenData.expires_in === 'number' ? tokenData.expires_in : undefined,
+        idToken: typeof tokenData.id_token === 'string' ? tokenData.id_token : undefined,
       };
     };
 
-    const persistAndResolveProviderTokens = ({ accessToken, refreshToken, expiresIn }) => {
+    const persistAndResolveProviderTokens = async ({ accessToken, refreshToken, expiresIn, idToken }) => {
       const expiresAt = expiresIn ? Date.now() + expiresIn * 1000 : undefined;
       let hasRefreshToken = Boolean(refreshToken);
+      let userEmail;
+      let accountName;
+
       if (provider === 'dropbox') {
         saveSecureDropboxSession(profileId, {
           refreshToken,
@@ -1230,14 +1496,42 @@ function runGenericOAuthCapture(options) {
         if (refreshToken) {
           hasRefreshToken = true;
         }
+      } else if (provider === 'gdrive') {
+        const jwtPayload = parseJwtPayloadUnsafe(idToken);
+        const info = await fetchGoogleUserInfoOnMain(accessToken);
+        userEmail =
+          info.userEmail ||
+          (jwtPayload && typeof jwtPayload.email === 'string' ? jwtPayload.email.trim() : undefined);
+        accountName =
+          info.accountName ||
+          (jwtPayload && typeof jwtPayload.name === 'string' ? jwtPayload.name.trim() : undefined);
+
+        saveSecureGoogleSession(profileId, {
+          refreshToken,
+          accessToken,
+          expiresAt,
+          clientId: resolvedClientId,
+          scopeMode: driveScopeMode === 'backup' ? 'backup' : 'full',
+          userEmail,
+          accountName,
+        });
+        if (refreshToken) {
+          hasRefreshToken = true;
+        }
       }
 
       finishWithSuccess({
         accessToken,
-        refreshToken: provider === 'dropbox' ? undefined : refreshToken,
+        refreshToken: provider === 'dropbox' || provider === 'gdrive' ? undefined : refreshToken,
         hasRefreshToken,
         expiresIn,
         expiresAt,
+        idToken,
+        userEmail,
+        accountEmail: userEmail,
+        accountName,
+        clientId: resolvedClientId,
+        scopeMode: provider === 'gdrive' ? (driveScopeMode === 'backup' ? 'backup' : 'full') : undefined,
         redirectUri: activeRedirectUri,
       });
     };
@@ -1303,7 +1597,7 @@ function runGenericOAuthCapture(options) {
                   'Signed in to NoteNotes — you can close this tab.'
                 )
               );
-              persistAndResolveProviderTokens(tokens);
+              await persistAndResolveProviderTokens(tokens);
               return;
             } catch (exErr) {
               const errMsg = exErr instanceof Error ? exErr.message : 'OAuth token exchange failed.';
@@ -1378,6 +1672,7 @@ function runGenericOAuthCapture(options) {
           let accessToken = parsed.accessToken || '';
           let refreshToken = undefined;
           let expiresIn = parsed.expiresIn || undefined;
+          let idToken = undefined;
 
           if (!accessToken && parsed.code && activeTokenUrl && codeVerifier) {
             try {
@@ -1385,6 +1680,7 @@ function runGenericOAuthCapture(options) {
               accessToken = tokens.accessToken;
               refreshToken = tokens.refreshToken;
               expiresIn = tokens.expiresIn || expiresIn;
+              idToken = tokens.idToken;
             } catch (exErr) {
               const errMsg = exErr instanceof Error ? exErr.message : 'OAuth token exchange failed.';
               res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1404,7 +1700,7 @@ function runGenericOAuthCapture(options) {
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
-          persistAndResolveProviderTokens({ accessToken, refreshToken, expiresIn });
+          await persistAndResolveProviderTokens({ accessToken, refreshToken, expiresIn, idToken });
         });
         return;
       }
@@ -1455,7 +1751,8 @@ function runGenericOAuthCapture(options) {
         }
 
         const port = address.port;
-        const redirectPath = provider === 'dropbox' ? DROPBOX_OAUTH_CALLBACK_PATH : '';
+        const redirectPath =
+          provider === 'dropbox' || provider === 'gdrive' ? DROPBOX_OAUTH_CALLBACK_PATH : '';
         activeRedirectUri = `http://localhost:${port}${redirectPath}`;
 
         let authUrl;
@@ -1492,15 +1789,23 @@ function runGenericOAuthCapture(options) {
           authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
           const scope =
             driveScopeMode === 'backup'
-              ? 'https://www.googleapis.com/auth/drive.file'
-              : 'https://www.googleapis.com/auth/drive';
+              ? 'https://www.googleapis.com/auth/drive.file openid email profile'
+              : 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file openid email profile';
           authUrl.searchParams.set('client_id', resolvedClientId || GOOGLE_OAUTH_CLIENT_ID);
           authUrl.searchParams.set('redirect_uri', activeRedirectUri);
-          authUrl.searchParams.set('response_type', 'token');
           authUrl.searchParams.set('scope', scope);
           authUrl.searchParams.set('include_granted_scopes', 'true');
           authUrl.searchParams.set('prompt', 'consent');
           if (state) authUrl.searchParams.set('state', state);
+          if (codeChallenge) {
+            authUrl.searchParams.set('response_type', 'code');
+            authUrl.searchParams.set('access_type', 'offline');
+            authUrl.searchParams.set('code_challenge', codeChallenge);
+            authUrl.searchParams.set('code_challenge_method', 'S256');
+            activeTokenUrl = 'https://oauth2.googleapis.com/token';
+          } else {
+            authUrl.searchParams.set('response_type', 'token');
+          }
         }
 
         const timeoutMs = provider === 'dropbox' ? 2 * 60 * 1000 : 3 * 60 * 1000;
@@ -1580,6 +1885,63 @@ ipcMain.handle('auth:dropbox-save-session', async (_event, payload) => {
 
 ipcMain.handle('auth:dropbox-clear-token', async (_event, profileId) => {
   clearSecureDropboxSession(profileId);
+  return { ok: true };
+});
+
+ipcMain.handle('auth:google-refresh-token', async (_event, payload) => {
+  const profileId = payload && typeof payload.profileId === 'string' ? payload.profileId : 'default';
+  const clientId = payload && typeof payload.clientId === 'string' ? payload.clientId : undefined;
+  return refreshGoogleAccessTokenOnMain(profileId, clientId);
+});
+
+ipcMain.handle('auth:google-token-status', async (_event, profileId) => {
+  const stored = readSecureGoogleSession(profileId);
+  return {
+    hasRefreshToken: Boolean(stored && stored.refreshToken),
+    clientId: (stored && stored.clientId) || GOOGLE_OAUTH_CLIENT_ID,
+    scopeMode: (stored && stored.scopeMode) || 'backup',
+    safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+  };
+});
+
+ipcMain.handle('auth:google-get-session', async (_event, profileId) => {
+  const stored = readSecureGoogleSession(profileId);
+  if (!stored) {
+    return {
+      hasRefreshToken: false,
+      clientId: GOOGLE_OAUTH_CLIENT_ID,
+      scopeMode: 'backup',
+      safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+    };
+  }
+  return {
+    accessToken: stored.accessToken || '',
+    expiresAt: stored.expiresAt,
+    hasRefreshToken: Boolean(stored.refreshToken),
+    clientId: stored.clientId || GOOGLE_OAUTH_CLIENT_ID,
+    scopeMode: stored.scopeMode || 'backup',
+    userEmail: stored.userEmail || '',
+    accountName: stored.accountName || '',
+    safeStorageAvailable: safeStorage.isEncryptionAvailable(),
+  };
+});
+
+ipcMain.handle('auth:google-save-session', async (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return { ok: false };
+  const saved = saveSecureGoogleSession(payload.profileId, {
+    accessToken: payload.accessToken,
+    expiresAt: payload.expiresAt,
+    refreshToken: payload.refreshToken,
+    clientId: payload.clientId,
+    scopeMode: payload.scopeMode,
+    userEmail: payload.userEmail,
+    accountName: payload.accountName,
+  });
+  return { ok: true, encrypted: saved };
+});
+
+ipcMain.handle('auth:google-clear-token', async (_event, profileId) => {
+  clearSecureGoogleSession(profileId);
   return { ok: true };
 });
 
@@ -1733,6 +2095,8 @@ ipcMain.handle('profile:set-registry', (_event, profiles) => {
 ipcMain.handle('window:open-main', () => {
   showAndFocusMainWindow();
 });
+
+ipcMain.handle('window:is-hidden-to-tray', () => Boolean(isMainWindowHiddenToTray));
 
 function getAutoStartEnabled() {
   try {

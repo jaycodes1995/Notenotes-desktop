@@ -133,8 +133,12 @@ import {
   ensureFreshDropboxAccessToken,
   getPersistedOAuthRecord,
   getPersistedOAuthToken,
+  getValidGoogleAccessToken,
+  hasGoogleRefreshSession,
   hydrateDropboxSessionFromSafeStorage,
+  hydrateGoogleSessionFromSafeStorage,
   savePersistedOAuthToken,
+  startProactiveTokenRefreshLoop,
 } from '../services/auth/directOAuth';
 import {
   NoteNotesDB,
@@ -447,6 +451,33 @@ export function useNotesVault() {
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
   }, []);
 
+  const [isHiddenToTray, setIsHiddenToTray] = useState<boolean>(false);
+  const isHiddenToTrayRef = useRef<boolean>(false);
+  isHiddenToTrayRef.current = isHiddenToTray;
+
+  useEffect(() => {
+    const api = getElectronDesktopBridge();
+    if (!api) return;
+    let active = true;
+    void api.getIsHiddenToTray?.().then(hidden => {
+      if (!active) return;
+      const next = Boolean(hidden);
+      isHiddenToTrayRef.current = next;
+      setIsHiddenToTray(next);
+    }).catch(() => {
+      // Ignore bridge errors
+    });
+    const unsub = api.onHiddenToTrayChanged?.(hidden => {
+      const next = Boolean(hidden);
+      isHiddenToTrayRef.current = next;
+      setIsHiddenToTray(next);
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
+
   const [shortcuts, setShortcuts] = useState<ShortcutMap>(() => getDefaultShortcutMap());
   const [hotstrings, setHotstrings] = useState<HotstringMap>(() => getDefaultHotstringMap());
   const [customHotstrings, setCustomHotstrings] = useState<CustomHotstring[]>(DEFAULT_CUSTOM_HOTSTRINGS);
@@ -656,6 +687,17 @@ export function useNotesVault() {
         : { ...DEFAULT_SYNC_CONFIG, profileSlug: targetProfile.slug };
     const migratedFromMerge = hasLegacyMergeSyncMode(baseCfg);
     const oneDriveRec = getPersistedOAuthRecord('onedrive', targetProfile.id);
+    let googleRec = getPersistedOAuthRecord('gdrive', targetProfile.id);
+    if (!googleRec?.accessToken && !googleRec?.hasRefreshToken) {
+      googleRec = await hydrateGoogleSessionFromSafeStorage(targetProfile.id);
+    }
+    let hydratedGoogleToken = getGoogleDriveAccessToken('backup', targetProfile.id);
+    if (!hydratedGoogleToken && (googleRec?.hasRefreshToken || googleRec?.refreshToken)) {
+      hydratedGoogleToken = await getValidGoogleAccessToken({
+        profileId: targetProfile.id,
+        fallbackToken: baseCfg.gdriveAccessToken,
+      }).catch(() => null);
+    }
     let dropboxRec = getPersistedOAuthRecord('dropbox', targetProfile.id);
     if (!dropboxRec?.accessToken && !dropboxRec?.hasRefreshToken) {
       dropboxRec = await hydrateDropboxSessionFromSafeStorage(targetProfile.id);
@@ -666,7 +708,7 @@ export function useNotesVault() {
       syncMode: migratedFromMerge ? 'push' : getEffectiveSyncMode(baseCfg),
       rootBackupFolder: baseCfg.rootBackupFolder || DEFAULT_DRIVE_BACKUP_FOLDER,
       profileSlug: targetProfile.slug,
-      gdriveAccessToken: getGoogleDriveAccessToken('backup', targetProfile.id) || undefined,
+      gdriveAccessToken: hydratedGoogleToken || undefined,
       oneDriveAccessToken: baseCfg.oneDriveAccessToken || oneDriveRec?.accessToken,
       oneDriveClientId: baseCfg.oneDriveClientId || oneDriveRec?.clientId,
       dropboxAccessToken: baseCfg.dropboxAccessToken || dropboxRec?.accessToken,
@@ -1426,6 +1468,11 @@ export function useNotesVault() {
 
       let token =
         opts?.tokenOverride?.trim() ||
+        (await getValidGoogleAccessToken({
+          profileId,
+          requiredScope: 'backup',
+          fallbackToken: cfg.gdriveAccessToken,
+        }).catch(() => null)) ||
         getGoogleDriveAccessToken('backup', profileId);
 
       if (!token) {
@@ -1693,6 +1740,11 @@ export function useNotesVault() {
 
       let token =
         tokenOverride?.trim() ||
+        (await getValidGoogleAccessToken({
+          profileId,
+          requiredScope: 'backup',
+          fallbackToken: cfg.gdriveAccessToken,
+        }).catch(() => null)) ||
         getGoogleDriveAccessToken('backup', profileId);
 
       if (!token) {
@@ -1775,7 +1827,10 @@ export function useNotesVault() {
   const scheduleAutoDriveBackup = useCallback(() => {
     if (syncPausedRef.current) return;
     if (getEffectiveSyncMode(syncConfigRef.current) !== 'push') return;
-    if (typeof document !== 'undefined' && document.hidden) return;
+    const blockedByTray = isHiddenToTrayRef.current
+      ? !syncConfigRef.current.allowBackgroundSyncInTray
+      : typeof document !== 'undefined' && document.hidden;
+    if (blockedByTray) return;
     if (!syncConfigRef.current.autoBackupDriveEdits) return;
     if (isActiveLocalVaultEmpty(notesRef.current)) return;
     // Halt auto-retries if circuit breaker backoff window is active
@@ -1790,7 +1845,10 @@ export function useNotesVault() {
       autoDriveBackupTimerRef.current = null;
       if (syncPausedRef.current) return;
       if (getEffectiveSyncMode(syncConfigRef.current) !== 'push') return;
-      if (typeof document !== 'undefined' && document.hidden) return;
+      const timerBlockedByTray = isHiddenToTrayRef.current
+        ? !syncConfigRef.current.allowBackgroundSyncInTray
+        : typeof document !== 'undefined' && document.hidden;
+      if (timerBlockedByTray) return;
       if (!syncConfigRef.current.autoBackupDriveEdits) return;
       if (isActiveLocalVaultEmpty(notesRef.current)) return;
 
@@ -2770,6 +2828,11 @@ export function useNotesVault() {
 
       const currentUser = getCurrentUser();
       let token =
+        (await getValidGoogleAccessToken({
+          profileId,
+          requiredScope: 'backup',
+          fallbackToken: effectiveConfig.gdriveAccessToken,
+        }).catch(() => null)) ||
         effectiveConfig.gdriveAccessToken?.trim() ||
         getGoogleDriveAccessToken('backup', profileId);
       if (!token) {
@@ -3147,11 +3210,16 @@ export function useNotesVault() {
     setSyncPaused(false, { silent: true });
     const cfg = syncConfigRef.current;
     const profileId = activeProfileIdRef.current;
+    const validGoogleToken = await getValidGoogleAccessToken({
+      profileId,
+      requiredScope: 'backup',
+      fallbackToken: cfg.gdriveAccessToken,
+    }).catch(() => null);
     const effectiveConfig: SyncConfig = {
       ...cfg,
       rootBackupFolder: resolveBackupRootFolderName(cfg),
       profileSlug: activeProfileRef.current.slug,
-      gdriveAccessToken: getGoogleDriveAccessToken('backup', profileId) || undefined,
+      gdriveAccessToken: validGoogleToken || getGoogleDriveAccessToken('backup', profileId) || undefined,
     };
     setIsSyncing(true);
     setIsBackingUpDrive(true);
@@ -3237,9 +3305,12 @@ export function useNotesVault() {
       }
 
       if (options?.scheduled) {
+        const blockedByTrayGuard = isHiddenToTrayRef.current
+          ? !cfg.allowBackgroundSyncInTray
+          : typeof document !== 'undefined' && document.hidden;
         if (
           syncMode !== 'push' ||
-          (typeof document !== 'undefined' && document.hidden) ||
+          blockedByTrayGuard ||
           isSyncingRef.current ||
           isBackingUpDriveRef.current ||
           channelTargets.length === 0
@@ -3369,6 +3440,11 @@ export function useNotesVault() {
             if (target === 'gdrive') {
               adapter = googleDriveAdapter;
               const token =
+                (await getValidGoogleAccessToken({
+                  profileId,
+                  requiredScope: 'backup',
+                  fallbackToken: effectiveConfig.gdriveAccessToken,
+                }).catch(() => null)) ||
                 effectiveConfig.gdriveAccessToken?.trim() ||
                 getGoogleDriveAccessToken('backup', profileId) ||
                 (await fetchGoogleDriveToken(false, 'backup', profileId));
@@ -3796,6 +3872,36 @@ export function useNotesVault() {
             ? `Synced ${syncedLabels.join(', ')} (error on another target: ${failedLabels[0]}).`
             : `Synced vault (${syncedLabels[0] || 'sync target'}).`;
 
+        let didResetToManual = false;
+        if (
+          !options?.scheduled &&
+          syncMode === 'push' &&
+          syncedLabels.length > 0 &&
+          failedLabels.length === 0 &&
+          syncConfigRef.current.resetToManualAfterPush
+        ) {
+          const latestCfg = syncConfigRef.current;
+          const prevInterval = normalizeSyncIntervalMinutes(
+            latestCfg.syncIntervalMinutes,
+            latestCfg.autoSync
+          );
+          if (latestCfg.autoSync !== false || prevInterval > 0) {
+            const resetCfg: SyncConfig = {
+              ...latestCfg,
+              autoSync: false,
+              syncIntervalMinutes: 0,
+            };
+            syncConfigRef.current = resetCfg;
+            setSyncConfig(resetCfg);
+            setNextAutoSyncAt(null);
+            const activeDb = dbRef.current || db;
+            if (activeDb) {
+              await activeDb.put('config', resetCfg, 'syncConfig');
+            }
+            didResetToManual = true;
+          }
+        }
+
         setLastSyncCompletedAt(Date.now());
         setSyncProgress({
           active: false,
@@ -3807,7 +3913,8 @@ export function useNotesVault() {
           message: summary,
         });
         if (!options?.scheduled || failedLabels.length > 0) {
-          showToast(summary, failedLabels.length > 0 ? 'info' : 'success');
+          const toastText = didResetToManual ? `${summary} · Auto-Push reset to Manual Only` : summary;
+          showToast(toastText, failedLabels.length > 0 ? 'info' : 'success');
         }
       } finally {
         setIsSyncing(false);
@@ -3869,6 +3976,10 @@ export function useNotesVault() {
           const profileId = activeProfileIdRef.current;
           const token =
             tokenOverride?.trim() ||
+            (await getValidGoogleAccessToken({
+              profileId,
+              requiredScope: 'full',
+            }).catch(() => null)) ||
             getGoogleDriveAccessToken('full', profileId) ||
             (await fetchGoogleDriveToken(!currentUser, 'full', profileId));
           setDriveSessionExpired(false);
@@ -4063,6 +4174,10 @@ export function useNotesVault() {
         const profileId = activeProfileIdRef.current;
         const token =
           tokenOverride?.trim() ||
+          (await getValidGoogleAccessToken({
+            profileId,
+            requiredScope: 'full',
+          }).catch(() => null)) ||
           getGoogleDriveAccessToken('full', profileId) ||
           (await fetchGoogleDriveToken(!currentUser, 'full', profileId));
         setDriveSessionExpired(false);
@@ -4689,10 +4804,14 @@ export function useNotesVault() {
       !secondarySyncPaused &&
       isSpecificSyncTargetConfigured(syncConfig.secondaryTarget, syncConfig, activeProfileId);
 
+    const blockedByTrayOrHidden = isHiddenToTray
+      ? !syncConfig.allowBackgroundSyncInTray
+      : isWindowHidden;
+
     if (
       effectiveMode !== 'push' ||
       intervalMinutes === 0 ||
-      isWindowHidden ||
+      blockedByTrayOrHidden ||
       (!primaryReady && !secondaryReady)
     ) {
       setNextAutoSyncAt(null);
@@ -4715,6 +4834,7 @@ export function useNotesVault() {
     syncConfig.syncMode,
     syncConfig.autoSync,
     syncConfig.syncIntervalMinutes,
+    syncConfig.allowBackgroundSyncInTray,
     syncConfig.target,
     syncConfig.secondaryMirrorEnabled,
     syncConfig.secondaryTarget,
@@ -4729,6 +4849,7 @@ export function useNotesVault() {
     secondarySyncPaused,
     driveSessionExpired,
     isWindowHidden,
+    isHiddenToTray,
     activeProfileId,
     lastSyncCompletedAt,
   ]);
@@ -4871,14 +4992,15 @@ export function useNotesVault() {
       setDriveSessionExpired(expired);
       if (expired) {
         setDriveBackupError(GDRIVE_EXPIRED_MESSAGE);
-      } else if (getGoogleDriveAccessToken('backup', pid)) {
+      } else if (getGoogleDriveAccessToken('backup', pid) || hasGoogleRefreshSession(pid)) {
         setDriveBackupError(prev => (prev === GDRIVE_EXPIRED_MESSAGE ? null : prev));
       }
     };
 
+    const stopProactiveRefresh = startProactiveTokenRefreshLoop();
     const unsubDrive = subscribeToDriveAuthChanges(syncExpiryFlag);
     const unsubAuth = subscribeToAuthState(user => {
-      if (!user) {
+      if (!user && !hasGoogleRefreshSession(activeProfileIdRef.current)) {
         setDriveSessionExpired(false);
       } else {
         syncExpiryFlag();
@@ -4886,6 +5008,7 @@ export function useNotesVault() {
     });
 
     return () => {
+      stopProactiveRefresh();
       unsubDrive();
       unsubAuth();
     };

@@ -27,6 +27,7 @@ import {
   saveImageBlob,
   SUPPORTED_IMAGE_ACCEPT,
 } from '../services/storage/imageStore';
+import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -86,6 +87,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   onTriggerActionById,
 }) => {
   const [isDraggingImage, setIsDraggingImage] = useState<boolean>(false);
+  const [lightboxImage, setLightboxImage] = useState<LightboxImageInfo | null>(null);
+  const editorContainerRef = useRef<HTMLDivElement | null>(null);
   const [slashMenu, setSlashMenu] = useState<{
     query: string;
     from: number;
@@ -174,6 +177,21 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     return () => {
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('notenotes:flush-editor', onFlushEditor);
+    };
+  }, []);
+
+  useEffect(() => {
+    const container = editorContainerRef.current;
+    if (!container) return;
+    const handleOpenLightbox = (event: Event) => {
+      const detail = (event as CustomEvent<LightboxImageInfo>).detail;
+      if (detail?.src) {
+        setLightboxImage(detail);
+      }
+    };
+    container.addEventListener('notenotes:open-image-lightbox', handleOpenLightbox);
+    return () => {
+      container.removeEventListener('notenotes:open-image-lightbox', handleOpenLightbox);
     };
   }, []);
 
@@ -599,6 +617,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
   return (
     <div
+      ref={editorContainerRef}
       className={`w-full h-full overflow-y-auto relative transition ${
         editorPrefs.editorFont === 'mono' ? 'nn-editor-font-mono' : 'nn-editor-font-sans'
       } ${
@@ -702,6 +721,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           })}
         </div>
       )}
+
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 };

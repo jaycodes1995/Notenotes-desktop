@@ -159,6 +159,8 @@ export interface SyncConfig {
   driveBackupProfileKey?: string;
   autoSync: boolean;
   autoBackupDriveEdits?: boolean;
+  allowBackgroundSyncInTray?: boolean;
+  resetToManualAfterPush?: boolean;
   syncIntervalMinutes: number;
   e2eeEnabled: boolean;
   e2eePassphrase?: string;

@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertCircle,
+  ArrowDownLeft,
   ArrowUpRight,
   CheckCircle2,
   Cloud,
@@ -13,6 +14,7 @@ import {
 } from 'lucide-react';
 import { SyncChannelStatus, SyncConfig, SyncTargetType } from '../types/note';
 import {
+  formatSyncStatusBadgeLabel,
   getEffectiveSyncMode,
   isSpecificSyncTargetConfigured,
   normalizeSyncIntervalMinutes,
@@ -129,8 +131,34 @@ export const DualSyncStatusBar: React.FC<DualSyncStatusBarProps> = ({
     return 'text-zinc-300';
   };
 
+  const directionLabel = formatSyncStatusBadgeLabel(syncConfig, primarySync.isPaused);
+  const directionPillClass = primarySync.isPaused
+    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+    : effectiveMode === 'pull'
+    ? 'bg-sky-500/15 border-sky-500/35 text-sky-300 hover:bg-sky-500/25'
+    : intervalMinutes > 0
+    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+    : 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300 hover:bg-cyan-500/25';
+
   return (
     <div className="flex items-center gap-2 shrink-0">
+      {/* Persistent Color-Coded Sync Direction Pill */}
+      <button
+        type="button"
+        onClick={onOpenSyncSettings}
+        className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-semibold tracking-tight transition ${directionPillClass}`}
+        title={`Sync Mode: ${directionLabel} — Click to configure in Options → Sync & Backup`}
+      >
+        {primarySync.isPaused ? (
+          <PauseCircle size={10} className="shrink-0" />
+        ) : effectiveMode === 'pull' ? (
+          <ArrowDownLeft size={10} className="shrink-0" />
+        ) : (
+          <ArrowUpRight size={10} className="shrink-0" />
+        )}
+        <span>{directionLabel}</span>
+      </button>
+
       {/* Sync Bar 1 — Primary Target */}
       <div className="flex items-center gap-1.5">
         <button

@@ -7,7 +7,11 @@ import {
   writeProfileLocalStorage,
 } from '../profileManager';
 import { getGoogleDriveAccessToken } from '../auth/firebaseAuth';
-import { getPersistedOAuthRecord, getPersistedOAuthToken } from '../auth/directOAuth';
+import {
+  getPersistedOAuthRecord,
+  getPersistedOAuthToken,
+  hasGoogleRefreshSession,
+} from '../auth/directOAuth';
 
 export const SYNC_PAUSED_STORAGE_KEY = 'notenotes_sync_paused_v1';
 export const SECONDARY_SYNC_PAUSED_STORAGE_KEY = 'notenotes_secondary_sync_paused_v1';
@@ -92,7 +96,9 @@ export function isSpecificSyncTargetConfigured(
   const pid = profileId || getActiveProfileId();
   if (target === 'gdrive') {
     return Boolean(
-      config.gdriveAccessToken?.trim() || getGoogleDriveAccessToken('backup', pid)
+      config.gdriveAccessToken?.trim() ||
+        getGoogleDriveAccessToken('backup', pid) ||
+        hasGoogleRefreshSession(pid)
     );
   }
   if (target === 'onedrive') {
@@ -158,7 +164,7 @@ export function formatSyncStatusBadgeLabel(
 ): string {
   if (syncPaused) return 'Sync Paused';
   const mode = getEffectiveSyncMode(config);
-  if (mode === 'pull') return 'Pull Mode';
+  if (mode === 'pull') return 'Pull Only';
   const interval = normalizeSyncIntervalMinutes(config?.syncIntervalMinutes, config?.autoSync);
   return interval > 0 ? `Auto-Push (${interval}m)` : 'Manual Push';
 }

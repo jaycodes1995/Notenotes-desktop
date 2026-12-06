@@ -80,6 +80,7 @@ import {
   handleSmartTabIndent,
 } from '../services/editor/markdownKeymapHelpers';
 import { MarkdownPreview } from './MarkdownPreview';
+import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -191,6 +192,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [standaloneCustomHotstrings, setStandaloneCustomHotstrings] = useState<CustomHotstring[]>(() =>
     readCachedCustomHotstrings()
   );
+  const [editLightboxImage, setEditLightboxImage] = useState<LightboxImageInfo | null>(null);
 
   const mainActiveProfileId = propProfileId || getActiveProfileId();
   const effectiveProfileId = targetProfileId;
@@ -1814,6 +1816,19 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         {viewMode === 'edit' ? (
           <div
             spellCheck={true}
+            onClick={e => e.stopPropagation()}
+            ref={el => {
+              if (!el) return;
+              const winEl = el as HTMLDivElement & { __nnLightboxBound?: boolean };
+              if (winEl.__nnLightboxBound) return;
+              winEl.__nnLightboxBound = true;
+              el.addEventListener('notenotes:open-image-lightbox', evt => {
+                const detail = (evt as CustomEvent<LightboxImageInfo>).detail;
+                if (detail?.src) {
+                  setEditLightboxImage(detail);
+                }
+              });
+            }}
             className="w-full h-full flex-1 min-h-0 nn-quicknote-editor bg-zinc-900/40 border border-zinc-800/80 rounded-lg overflow-hidden focus-within:border-cyan-500 select-text"
           >
             <CodeMirror
@@ -1909,6 +1924,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
         </div>
       </div>
+      <ImageLightboxModal
+        image={editLightboxImage}
+        onClose={() => setEditLightboxImage(null)}
+      />
     </div>
   );
 };

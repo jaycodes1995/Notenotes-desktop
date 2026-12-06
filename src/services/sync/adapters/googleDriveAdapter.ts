@@ -6,6 +6,7 @@ import {
   isGoogleDriveTokenExpired,
   markGoogleDriveTokenExpired,
 } from '../../auth/firebaseAuth';
+import { getValidGoogleAccessToken } from '../../auth/directOAuth';
 import { parseMarkdownToNote } from '../markdownParser';
 import {
   buildNoteImageUri,
@@ -16,6 +17,8 @@ import {
 } from '../../storage/imageStore';
 import {
   DEFAULT_ROOT_BACKUP_FOLDER,
+  getActiveProfileId,
+  listProfiles,
   resolveBackupRootFolderName,
   resolveProfileRemoteBasePath,
   resolveProfileSlugFromConfig,
@@ -91,11 +94,37 @@ export function isDriveAuthExpiredError(err: unknown): boolean {
   );
 }
 
-function resolveDriveToken(config?: SyncConfig): string | null {
-  const activeToken = getGoogleDriveAccessToken('backup');
-  if (activeToken) return activeToken;
-  if (isGoogleDriveTokenExpired()) return null;
-  return config?.gdriveAccessToken?.trim() || null;
+function resolveSyncProfileId(config?: SyncConfig): string {
+  if (config?.profileSlug) {
+    const match = listProfiles().find(p => p.slug === config.profileSlug);
+    if (match) return match.id;
+  }
+  return getActiveProfileId();
+}
+
+async function resolveDriveTokenAsync(
+  config?: SyncConfig,
+  forceRefresh = false
+): Promise<string | null> {
+  const profileId = resolveSyncProfileId(config);
+  const fresh = await getValidGoogleAccessToken({
+    profileId,
+    forceRefresh,
+    fallbackToken: config?.gdriveAccessToken,
+  });
+  if (fresh?.trim()) {
+    if (config) {
+      config.gdriveAccessToken = fresh.trim();
+    }
+    return fresh.trim();
+  }
+  if (!forceRefresh) {
+    const activeToken = getGoogleDriveAccessToken('backup', profileId);
+    if (activeToken) return activeToken;
+    if (isGoogleDriveTokenExpired(profileId)) return null;
+    return config?.gdriveAccessToken?.trim() || null;
+  }
+  return null;
 }
 
 function isHiddenDotName(name: string): boolean {
@@ -127,11 +156,20 @@ async function fetchDriveWithRetry(
   url: string,
   token: string,
   buildInit?: () => RequestInit,
-  attempt = 0
+  attempt = 0,
+  hasRetried401 = false
 ): Promise<Response> {
+  let activeToken = token;
+  if (attempt === 0 && !hasRetried401) {
+    const valid = await getValidGoogleAccessToken({ fallbackToken: token }).catch(() => null);
+    if (valid?.trim()) {
+      activeToken = valid.trim();
+    }
+  }
+
   const customInit = buildInit ? buildInit() : {};
   const headers = new Headers(customInit.headers || {});
-  headers.set('Authorization', `Bearer ${token}`);
+  headers.set('Authorization', `Bearer ${activeToken}`);
 
   const res = await fetch(url, {
     ...customInit,
@@ -139,6 +177,12 @@ async function fetchDriveWithRetry(
   });
 
   if (res.status === 401) {
+    if (!hasRetried401) {
+      const refreshed = await getValidGoogleAccessToken({ forceRefresh: true }).catch(() => null);
+      if (refreshed?.trim()) {
+        return fetchDriveWithRetry(url, refreshed.trim(), buildInit, attempt, true);
+      }
+    }
     markGoogleDriveTokenExpired();
     return res;
   }
@@ -162,7 +206,7 @@ async function fetchDriveWithRetry(
       : 0;
     const backoffMs = Math.max(retryAfterMs, 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
     await new Promise(resolve => setTimeout(resolve, backoffMs));
-    return fetchDriveWithRetry(url, token, buildInit, attempt + 1);
+    return fetchDriveWithRetry(url, activeToken, buildInit, attempt + 1, hasRetried401);
   }
 
   return res;
@@ -2212,16 +2256,13 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   name: 'Google Drive',
 
   async testConnection(config: SyncConfig): Promise<boolean> {
-    const token = resolveDriveToken(config);
+    const token = await resolveDriveTokenAsync(config, false);
     if (!token) return false;
     try {
-      const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.status === 401) {
-        markGoogleDriveTokenExpired();
-        return false;
-      }
+      const res = await fetchDriveWithRetry(
+        'https://www.googleapis.com/drive/v3/about?fields=user',
+        token
+      );
       return res.ok;
     } catch {
       return false;
@@ -2229,7 +2270,7 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   },
 
   async listFiles(config: SyncConfig): Promise<RemoteFile[]> {
-    const token = resolveDriveToken(config);
+    const token = await resolveDriveTokenAsync(config, false);
     if (!token) return [];
     try {
       const candidateEntries: { entry: DriveFileEntry; relativeFolder: string }[] = [];
@@ -2384,9 +2425,9 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   },
 
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
-    const token = resolveDriveToken(config);
+    const token = await resolveDriveTokenAsync(config, false);
     if (!token) {
-      if (isGoogleDriveTokenExpired()) {
+      if (isGoogleDriveTokenExpired(resolveSyncProfileId(config))) {
         throw new DriveAuthExpiredError();
       }
       throw new Error('Missing Google Drive access token. Sign in with Google first.');
@@ -2476,9 +2517,9 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   },
 
   async deleteFile(config: SyncConfig, path: string): Promise<void> {
-    const token = resolveDriveToken(config);
+    const token = await resolveDriveTokenAsync(config, false);
     if (!token) {
-      if (isGoogleDriveTokenExpired()) {
+      if (isGoogleDriveTokenExpired(resolveSyncProfileId(config))) {
         throw new DriveAuthExpiredError();
       }
       return;
@@ -2504,10 +2545,11 @@ export const googleDriveAdapter: SyncTargetAdapter = {
     const data = await res.json();
     if (data.files && data.files.length > 0) {
       const fileId = data.files[0].id;
-      await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      await fetchDriveWithRetry(
+        `https://www.googleapis.com/drive/v3/files/${fileId}?supportsAllDrives=true`,
+        token,
+        () => ({ method: 'DELETE' })
+      );
     }
   },
 };

@@ -47,12 +47,18 @@ import {
   getCurrentUser,
   getGoogleDriveAccessToken,
   getGoogleDriveTokenScope,
+  hasGoogleDriveSession,
   isGoogleDriveTokenExpired,
   reconnectGoogleDriveSession,
   signInWithGoogle,
   subscribeToAuthState,
   subscribeToDriveAuthChanges,
 } from '../services/auth/firebaseAuth';
+import {
+  getValidGoogleAccessToken,
+  hasGoogleRefreshSession,
+  hydrateGoogleSessionFromSafeStorage,
+} from '../services/auth/directOAuth';
 
 interface GoogleDriveFolderImportCardProps {
   isOpen: boolean;
@@ -95,6 +101,9 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   const activeProfileSlug = activeProfile?.slug || syncConfig?.profileSlug || 'main';
 
   const [currentUser, setCurrentUser] = useState<User | null>(getCurrentUser());
+  const [hasGoogleSessionState, setHasGoogleSessionState] = useState<boolean>(() =>
+    hasGoogleDriveSession(activeProfileId)
+  );
   const [hasDriveToken, setHasDriveToken] = useState<boolean>(
     Boolean(getGoogleDriveAccessToken('backup', activeProfileId))
   );
@@ -138,14 +147,22 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   const [hasRunInSession, setHasRunInSession] = useState<boolean>(false);
 
   useEffect(() => {
+    let cancelled = false;
     const syncLocalAuthState = () => {
-      setHasDriveToken(Boolean(getGoogleDriveAccessToken('backup', activeProfileId)));
+      setHasDriveToken(
+        Boolean(getGoogleDriveAccessToken('backup', activeProfileId) || hasGoogleRefreshSession(activeProfileId))
+      );
       setHasFullDriveToken(getGoogleDriveTokenScope(activeProfileId) === 'full');
       setIsTokenExpiredState(driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId));
+      setHasGoogleSessionState(hasGoogleDriveSession(activeProfileId));
     };
 
     if (isOpen) {
       syncLocalAuthState();
+      void hydrateGoogleSessionFromSafeStorage(activeProfileId).then(hydrated => {
+        if (cancelled || !hydrated) return;
+        syncLocalAuthState();
+      });
     }
 
     const unsubAuth = subscribeToAuthState(user => {
@@ -154,6 +171,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
     });
     const unsubDrive = subscribeToDriveAuthChanges(syncLocalAuthState);
     return () => {
+      cancelled = true;
       unsubAuth();
       unsubDrive();
     };
@@ -253,12 +271,24 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   };
 
   const getFullDriveImportToken = async (forceConsent = false): Promise<string> => {
-    const existingFull = getGoogleDriveAccessToken('full', activeProfileId);
-    if (existingFull && !forceConsent) {
-      setHasDriveToken(true);
-      setHasFullDriveToken(true);
-      setIsTokenExpiredState(false);
-      return existingFull;
+    if (!forceConsent) {
+      const validFull = await getValidGoogleAccessToken({
+        profileId: activeProfileId,
+        requiredScope: 'full',
+      }).catch(() => null);
+      if (validFull) {
+        setHasDriveToken(true);
+        setHasFullDriveToken(true);
+        setIsTokenExpiredState(false);
+        return validFull;
+      }
+      const existingFull = getGoogleDriveAccessToken('full', activeProfileId);
+      if (existingFull) {
+        setHasDriveToken(true);
+        setHasFullDriveToken(true);
+        setIsTokenExpiredState(false);
+        return existingFull;
+      }
     }
 
     const token = await fetchGoogleDriveToken(forceConsent, 'full', activeProfileId);
@@ -503,7 +533,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
 
   return (
     <div className="space-y-4 text-xs text-zinc-300">
-      {!currentUser && !hasFullDriveToken && !hasDriveToken && (
+      {!currentUser && !hasGoogleSessionState && !hasFullDriveToken && !hasDriveToken && (
         <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
           <span className="text-zinc-300 flex items-center gap-2">
             <UserCheck size={15} className="text-cyan-400" />
@@ -520,7 +550,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
         </div>
       )}
 
-      {currentUser && isTokenExpiredState && !hasFullDriveToken && (
+      {(currentUser || hasGoogleSessionState) && isTokenExpiredState && !hasFullDriveToken && (
         <div className="bg-amber-950/35 p-3.5 rounded-xl border border-amber-500/40 flex flex-wrap items-center justify-between gap-2">
           <span className="text-amber-200 flex items-center gap-2">
             <AlertCircle size={15} className="text-amber-400 shrink-0" />
@@ -551,7 +581,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {currentUser && !hasDriveToken && !hasFullDriveToken && (
+            {(currentUser || hasGoogleSessionState) && !hasDriveToken && !hasFullDriveToken && (
               <button
                 type="button"
                 onClick={() => void handleGoogleSignIn('full')}

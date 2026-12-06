@@ -642,6 +642,12 @@ body.is-electron *,
   color: #ffffff;
 }
 
+.cm-nn-image-btn-zoom:hover {
+  background-color: rgba(6, 182, 212, 0.25);
+  border-color: rgba(34, 211, 238, 0.55);
+  color: #67e8f9;
+}
+
 .cm-nn-image-btn-danger:hover {
   background-color: rgba(239, 68, 68, 0.25);
   border-color: rgba(239, 68, 68, 0.5);

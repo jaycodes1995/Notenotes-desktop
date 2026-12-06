@@ -26,6 +26,8 @@ export interface DirectOAuthResult {
   hasRefreshToken?: boolean;
   expiresIn?: number;
   expiresAt?: number;
+  idToken?: string;
+  scopeMode?: 'backup' | 'full';
   accountName?: string;
   accountEmail?: string;
   clientId: string;
@@ -42,7 +44,11 @@ export interface OAuthCallbackPayload {
   errorDescription?: string;
 }
 
+const ENV_GOOGLE_CLIENT_ID = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GOOGLE_CLIENT_ID || ''
+).trim();
 export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID =
+  ENV_GOOGLE_CLIENT_ID ||
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 
 const ENV_DROPBOX_APP_KEY = (
@@ -51,11 +57,31 @@ const ENV_DROPBOX_APP_KEY = (
 export const DEFAULT_DROPBOX_APP_KEY = ENV_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
 export const DROPBOX_OAUTH_PORT = 42813;
 export const DROPBOX_ELECTRON_REDIRECT_URI = `http://localhost:${DROPBOX_OAUTH_PORT}/callback`;
+export const GOOGLE_ELECTRON_REDIRECT_URI = `http://localhost:${DROPBOX_OAUTH_PORT}/callback`;
+
+export const PROACTIVE_REFRESH_BUFFER_MS = 10 * 60 * 1000;
+export const PROACTIVE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
+export const OAUTH_SESSION_CHANGED_EVENT = 'notenotes:direct-oauth-changed';
 
 const LEGACY_STORAGE_KEY = 'notenotes_direct_oauth_tokens_v1';
 const OAUTH_STATE_PREFIX = 'notenotes_oauth_';
 
 type OAuthTokenStore = Partial<Record<OAuthSyncProvider, PersistedOAuthRecord>>;
+
+function dispatchOAuthSessionChanged(detail: {
+  provider: OAuthSyncProvider;
+  profileId: string;
+  cleared?: boolean;
+  refreshed?: boolean;
+  invalidGrant?: boolean;
+}): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(new CustomEvent(OAUTH_SESSION_CHANGED_EVENT, { detail }));
+  } catch {
+    // Ignore event dispatch failures
+  }
+}
 
 function readStore(profileId?: string): OAuthTokenStore {
   if (typeof window === 'undefined') return {};
@@ -116,7 +142,8 @@ export function savePersistedOAuthToken(
     profileId?: string;
   }
 ): PersistedOAuthRecord {
-  const store = readStore(options?.profileId);
+  const pid = options?.profileId || getActiveProfileId();
+  const store = readStore(pid);
   const prev = store[provider];
   const cleanToken = extractOAuthTokenFromInput(accessToken);
   const nextRefreshToken = options?.refreshToken ?? prev?.refreshToken;
@@ -139,7 +166,8 @@ export function savePersistedOAuthToken(
     updatedAt: Date.now(),
   };
   store[provider] = record;
-  writeStore(store, options?.profileId);
+  writeStore(store, pid);
+  dispatchOAuthSessionChanged({ provider, profileId: pid });
   return record;
 }
 
@@ -152,14 +180,19 @@ export function clearPersistedOAuthToken(
   delete store[provider];
   writeStore(store, pid);
 
-  if (provider === 'dropbox' && typeof window !== 'undefined') {
+  if (typeof window !== 'undefined') {
     const bridge = (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI;
-    if (bridge?.clearDropboxRefreshToken) {
+    if (provider === 'dropbox' && bridge?.clearDropboxRefreshToken) {
       void bridge.clearDropboxRefreshToken(pid).catch(() => {
+        // Ignore Electron safeStorage cleanup failure
+      });
+    } else if (provider === 'gdrive' && bridge?.clearGoogleRefreshToken) {
+      void bridge.clearGoogleRefreshToken(pid).catch(() => {
         // Ignore Electron safeStorage cleanup failure
       });
     }
   }
+  dispatchOAuthSessionChanged({ provider, profileId: pid, cleared: true });
 }
 
 /**
@@ -223,15 +256,26 @@ function buildProviderAuthorizeConfig(params: {
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     const scope =
       driveScopeMode === 'full'
-        ? 'https://www.googleapis.com/auth/drive'
-        : 'https://www.googleapis.com/auth/drive.file';
+        ? 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file email profile'
+        : 'https://www.googleapis.com/auth/drive.file email profile';
     url.searchParams.set('client_id', clientId);
     url.searchParams.set('redirect_uri', redirectUri);
-    url.searchParams.set('response_type', 'token');
     url.searchParams.set('scope', scope);
     url.searchParams.set('include_granted_scopes', 'true');
     url.searchParams.set('prompt', 'consent');
     url.searchParams.set('state', state);
+    if (pkceChallenge) {
+      url.searchParams.set('response_type', 'code');
+      url.searchParams.set('access_type', 'offline');
+      url.searchParams.set('code_challenge', pkceChallenge);
+      url.searchParams.set('code_challenge_method', 'S256');
+      return {
+        authUrl: url.toString(),
+        tokenUrl: 'https://oauth2.googleapis.com/token',
+        usePkce: true,
+      };
+    }
+    url.searchParams.set('response_type', 'token');
     return { authUrl: url.toString(), usePkce: false };
   }
 
@@ -282,7 +326,7 @@ async function exchangePkceCodeInBrowser(params: {
   code: string;
   redirectUri: string;
   codeVerifier: string;
-}): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number }> {
+}): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number; idToken?: string }> {
   const body = new URLSearchParams({
     client_id: params.clientId,
     grant_type: 'authorization_code',
@@ -300,6 +344,7 @@ async function exchangePkceCodeInBrowser(params: {
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
+    id_token?: string;
     error?: string;
     error_description?: string;
   };
@@ -312,6 +357,7 @@ async function exchangePkceCodeInBrowser(params: {
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
     expiresIn: data.expires_in,
+    idToken: data.id_token,
   };
 }
 
@@ -381,6 +427,12 @@ interface ElectronOAuthBridge {
     hasRefreshToken?: boolean;
     expiresIn?: number;
     expiresAt?: number;
+    idToken?: string;
+    userEmail?: string;
+    accountEmail?: string;
+    accountName?: string;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
     redirectUri: string;
   }>;
   refreshDropboxAccessToken?: (payload: {
@@ -416,16 +468,89 @@ interface ElectronOAuthBridge {
     accountEmail?: string;
   }) => Promise<{ ok: boolean; encrypted?: boolean }>;
   clearDropboxRefreshToken?: (profileId?: string) => Promise<{ ok: boolean } | void>;
+  refreshGoogleAccessToken?: (payload: {
+    profileId?: string;
+    clientId?: string;
+  }) => Promise<{
+    accessToken: string;
+    expiresIn?: number;
+    expiresAt?: number;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
+    userEmail?: string;
+    accountName?: string;
+  }>;
+  getGoogleRefreshTokenStatus?: (profileId?: string) => Promise<{
+    hasRefreshToken: boolean;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
+    safeStorageAvailable?: boolean;
+  }>;
+  getGoogleSession?: (profileId?: string) => Promise<{
+    accessToken?: string;
+    expiresAt?: number;
+    hasRefreshToken: boolean;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
+    userEmail?: string;
+    accountName?: string;
+    safeStorageAvailable?: boolean;
+  }>;
+  saveGoogleSession?: (payload: {
+    profileId?: string;
+    accessToken?: string;
+    expiresAt?: number;
+    refreshToken?: string;
+    clientId?: string;
+    scopeMode?: 'backup' | 'full';
+    userEmail?: string;
+    accountName?: string;
+  }) => Promise<{ ok: boolean; encrypted?: boolean }>;
+  clearGoogleRefreshToken?: (profileId?: string) => Promise<{ ok: boolean } | void>;
 }
 
 const inFlightDropboxRefreshByProfile = new Map<string, Promise<string | null>>();
+const inFlightGoogleRefreshByProfile = new Map<string, Promise<string | null>>();
 
-export function isDropboxAccessTokenExpired(rec: PersistedOAuthRecord | null): boolean {
+function getElectronOAuthBridge(): ElectronOAuthBridge | undefined {
+  return typeof window !== 'undefined'
+    ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
+    : undefined;
+}
+
+function isInvalidGrantError(err: unknown): boolean {
+  if (!err) return false;
+  const code = (err as { code?: string }).code;
+  if (code === 'invalid_grant') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /invalid_grant/i.test(msg);
+}
+
+export function isDropboxAccessTokenExpired(
+  rec: PersistedOAuthRecord | null,
+  bufferMs = PROACTIVE_REFRESH_BUFFER_MS
+): boolean {
   if (!rec || !rec.accessToken?.trim()) return true;
   if (typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt)) {
-    return Date.now() >= rec.expiresAt - 60_000;
+    return Date.now() >= rec.expiresAt - bufferMs;
   }
   return false;
+}
+
+export function isGoogleAccessTokenExpired(
+  rec: PersistedOAuthRecord | null,
+  bufferMs = PROACTIVE_REFRESH_BUFFER_MS
+): boolean {
+  if (!rec || !rec.accessToken?.trim()) return true;
+  if (typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt)) {
+    return Date.now() >= rec.expiresAt - bufferMs;
+  }
+  return false;
+}
+
+export function hasGoogleRefreshSession(profileId?: string): boolean {
+  const rec = getPersistedOAuthRecord('gdrive', profileId);
+  return Boolean(rec?.hasRefreshToken || rec?.refreshToken?.trim());
 }
 
 export async function hydrateDropboxSessionFromSafeStorage(
@@ -433,10 +558,7 @@ export async function hydrateDropboxSessionFromSafeStorage(
 ): Promise<PersistedOAuthRecord | null> {
   const pid = profileId || getActiveProfileId();
   const existing = getPersistedOAuthRecord('dropbox', pid);
-  const electronBridge =
-    typeof window !== 'undefined'
-      ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
-      : undefined;
+  const electronBridge = getElectronOAuthBridge();
   if (!electronBridge?.getDropboxSession) {
     return existing;
   }
@@ -453,6 +575,37 @@ export async function hydrateDropboxSessionFromSafeStorage(
       expiresAt: safeSession.expiresAt ?? existing?.expiresAt,
       accountName: safeSession.accountName || existing?.accountName,
       accountEmail: safeSession.accountEmail || existing?.accountEmail,
+      profileId: pid,
+    });
+    return merged;
+  } catch {
+    return existing;
+  }
+}
+
+export async function hydrateGoogleSessionFromSafeStorage(
+  profileId?: string
+): Promise<PersistedOAuthRecord | null> {
+  const pid = profileId || getActiveProfileId();
+  const existing = getPersistedOAuthRecord('gdrive', pid);
+  const electronBridge = getElectronOAuthBridge();
+  if (!electronBridge?.getGoogleSession) {
+    return existing;
+  }
+  try {
+    const safeSession = await electronBridge.getGoogleSession(pid);
+    if (!safeSession) return existing;
+    const token = safeSession.accessToken?.trim() || existing?.accessToken || '';
+    if (!token && !safeSession.hasRefreshToken) {
+      return existing;
+    }
+    const merged = savePersistedOAuthToken('gdrive', token, {
+      hasRefreshToken: safeSession.hasRefreshToken || existing?.hasRefreshToken,
+      clientId: safeSession.clientId || existing?.clientId || DEFAULT_GDRIVE_OAUTH_CLIENT_ID,
+      scopeMode: safeSession.scopeMode || existing?.scopeMode || 'backup',
+      expiresAt: safeSession.expiresAt ?? existing?.expiresAt,
+      accountName: safeSession.accountName || existing?.accountName,
+      accountEmail: safeSession.userEmail || existing?.accountEmail,
       profileId: pid,
     });
     return merged;
@@ -491,12 +644,13 @@ export async function ensureFreshDropboxAccessToken(
 ): Promise<string | null> {
   const pid = profileId || getActiveProfileId();
   let rec = getPersistedOAuthRecord('dropbox', pid);
-  if (!rec || (!rec.accessToken?.trim() && !rec.refreshToken)) {
+  if (!rec || (!rec.accessToken?.trim() && !rec.refreshToken && !rec.hasRefreshToken)) {
     rec = await hydrateDropboxSessionFromSafeStorage(pid);
   }
-  const expired = forceRefresh || isDropboxAccessTokenExpired(rec);
+  const needsRefresh =
+    forceRefresh || isDropboxAccessTokenExpired(rec, PROACTIVE_REFRESH_BUFFER_MS);
 
-  if (!expired && rec?.accessToken?.trim()) {
+  if (!needsRefresh && rec?.accessToken?.trim()) {
     return rec.accessToken.trim();
   }
 
@@ -509,10 +663,7 @@ export async function ensureFreshDropboxAccessToken(
   const task = (async (): Promise<string | null> => {
     const resolvedClientId =
       clientId?.trim() || rec?.clientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
-    const electronBridge =
-      typeof window !== 'undefined'
-        ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
-        : undefined;
+    const electronBridge = getElectronOAuthBridge();
 
     if (electronBridge?.refreshDropboxAccessToken) {
       let shouldAttemptElectronRefresh =
@@ -541,10 +692,31 @@ export async function ensureFreshDropboxAccessToken(
               expiresAt: refreshed.expiresAt,
               profileId: pid,
             });
+            dispatchOAuthSessionChanged({
+              provider: 'dropbox',
+              profileId: pid,
+              refreshed: true,
+            });
             return refreshed.accessToken;
           }
         } catch (err) {
-          if (forceRefresh || isDropboxAccessTokenExpired(rec)) {
+          if (isInvalidGrantError(err)) {
+            const store = readStore(pid);
+            delete store.dropbox;
+            writeStore(store, pid);
+            dispatchOAuthSessionChanged({
+              provider: 'dropbox',
+              profileId: pid,
+              invalidGrant: true,
+            });
+            throw err;
+          }
+          // If the token is only inside the 10-minute proactive buffer and not literally expired yet, keep using it
+          const strictlyExpired = isDropboxAccessTokenExpired(rec, 15_000);
+          if (!forceRefresh && !strictlyExpired && rec?.accessToken?.trim()) {
+            return rec.accessToken.trim();
+          }
+          if (forceRefresh || strictlyExpired) {
             throw err;
           }
         }
@@ -570,6 +742,9 @@ export async function ensureFreshDropboxAccessToken(
         error_description?: string;
       };
       if (!res.ok || !data.access_token) {
+        if (data.error === 'invalid_grant') {
+          clearPersistedOAuthToken('dropbox', pid);
+        }
         throw new Error(
           data.error_description ||
             data.error ||
@@ -583,6 +758,11 @@ export async function ensureFreshDropboxAccessToken(
         expiresIn: data.expires_in,
         profileId: pid,
       });
+      dispatchOAuthSessionChanged({
+        provider: 'dropbox',
+        profileId: pid,
+        refreshed: true,
+      });
       return data.access_token;
     }
 
@@ -594,6 +774,295 @@ export async function ensureFreshDropboxAccessToken(
     return await task;
   } finally {
     inFlightDropboxRefreshByProfile.delete(inflightKey);
+  }
+}
+
+export async function ensureFreshGoogleAccessToken(
+  profileId?: string,
+  clientId?: string,
+  forceRefresh = false
+): Promise<string | null> {
+  const pid = profileId || getActiveProfileId();
+  let rec = getPersistedOAuthRecord('gdrive', pid);
+  if (!rec || (!rec.accessToken?.trim() && !rec.refreshToken && !rec.hasRefreshToken)) {
+    rec = await hydrateGoogleSessionFromSafeStorage(pid);
+  }
+
+  const needsRefresh =
+    forceRefresh || isGoogleAccessTokenExpired(rec, PROACTIVE_REFRESH_BUFFER_MS);
+
+  if (!needsRefresh && rec?.accessToken?.trim()) {
+    return rec.accessToken.trim();
+  }
+
+  const inflightKey = `${pid}::${forceRefresh ? 'force' : 'auto'}`;
+  const existingPromise = inFlightGoogleRefreshByProfile.get(inflightKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const task = (async (): Promise<string | null> => {
+    const resolvedClientId =
+      clientId?.trim() || rec?.clientId?.trim() || DEFAULT_GDRIVE_OAUTH_CLIENT_ID;
+    const electronBridge = getElectronOAuthBridge();
+
+    if (electronBridge?.refreshGoogleAccessToken) {
+      let shouldAttemptElectronRefresh =
+        Boolean(rec?.hasRefreshToken || rec?.refreshToken) || forceRefresh || !rec?.accessToken;
+
+      if (!shouldAttemptElectronRefresh && electronBridge.getGoogleRefreshTokenStatus) {
+        try {
+          const status = await electronBridge.getGoogleRefreshTokenStatus(pid);
+          shouldAttemptElectronRefresh = Boolean(status?.hasRefreshToken);
+        } catch {
+          // Ignore status probe error
+        }
+      }
+
+      if (shouldAttemptElectronRefresh) {
+        try {
+          const refreshed = await electronBridge.refreshGoogleAccessToken({
+            profileId: pid,
+            clientId: resolvedClientId,
+          });
+          if (refreshed?.accessToken) {
+            savePersistedOAuthToken('gdrive', refreshed.accessToken, {
+              hasRefreshToken: true,
+              clientId: refreshed.clientId || resolvedClientId,
+              scopeMode: refreshed.scopeMode || rec?.scopeMode || 'backup',
+              expiresIn: refreshed.expiresIn,
+              expiresAt: refreshed.expiresAt,
+              accountEmail: refreshed.userEmail || rec?.accountEmail,
+              accountName: refreshed.accountName || rec?.accountName,
+              profileId: pid,
+            });
+            dispatchOAuthSessionChanged({
+              provider: 'gdrive',
+              profileId: pid,
+              refreshed: true,
+            });
+            return refreshed.accessToken;
+          }
+        } catch (err) {
+          if (isInvalidGrantError(err)) {
+            const store = readStore(pid);
+            delete store.gdrive;
+            writeStore(store, pid);
+            dispatchOAuthSessionChanged({
+              provider: 'gdrive',
+              profileId: pid,
+              invalidGrant: true,
+            });
+            return null;
+          }
+          // Transient error: keep refresh_token intact! If token isn't strictly expired yet, keep using it.
+          const strictlyExpired = isGoogleAccessTokenExpired(rec, 15_000);
+          if (!forceRefresh && !strictlyExpired && rec?.accessToken?.trim()) {
+            return rec.accessToken.trim();
+          }
+          return null;
+        }
+      }
+    }
+
+    if (rec?.refreshToken?.trim()) {
+      try {
+        const body = new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: rec.refreshToken.trim(),
+          client_id: resolvedClientId,
+        });
+        const res = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          access_token?: string;
+          refresh_token?: string;
+          expires_in?: number;
+          error?: string;
+        };
+        if (!res.ok || !data.access_token) {
+          if (data.error === 'invalid_grant') {
+            clearPersistedOAuthToken('gdrive', pid);
+            dispatchOAuthSessionChanged({
+              provider: 'gdrive',
+              profileId: pid,
+              invalidGrant: true,
+            });
+            return null;
+          }
+          const strictlyExpired = isGoogleAccessTokenExpired(rec, 15_000);
+          return !forceRefresh && !strictlyExpired ? rec.accessToken?.trim() || null : null;
+        }
+        savePersistedOAuthToken('gdrive', data.access_token, {
+          refreshToken: data.refresh_token?.trim() || rec.refreshToken.trim(),
+          hasRefreshToken: true,
+          clientId: resolvedClientId,
+          scopeMode: rec.scopeMode || 'backup',
+          expiresIn: data.expires_in,
+          profileId: pid,
+        });
+        dispatchOAuthSessionChanged({
+          provider: 'gdrive',
+          profileId: pid,
+          refreshed: true,
+        });
+        return data.access_token;
+      } catch {
+        const strictlyExpired = isGoogleAccessTokenExpired(rec, 15_000);
+        return !forceRefresh && !strictlyExpired ? rec.accessToken?.trim() || null : null;
+      }
+    }
+
+    if (!forceRefresh && !isGoogleAccessTokenExpired(rec, 15_000)) {
+      return rec?.accessToken?.trim() || null;
+    }
+    return null;
+  })();
+
+  inFlightGoogleRefreshByProfile.set(inflightKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightGoogleRefreshByProfile.delete(inflightKey);
+  }
+}
+
+export async function getValidGoogleAccessToken(options?: {
+  profileId?: string;
+  requiredScope?: 'backup' | 'full';
+  forceRefresh?: boolean;
+  fallbackToken?: string;
+}): Promise<string | null> {
+  const pid = options?.profileId || getActiveProfileId();
+  let rec = getPersistedOAuthRecord('gdrive', pid);
+  if (!rec || (!rec.accessToken?.trim() && !rec.refreshToken && !rec.hasRefreshToken)) {
+    rec = await hydrateGoogleSessionFromSafeStorage(pid);
+  }
+
+  if (options?.requiredScope === 'full' && rec && rec.scopeMode === 'backup') {
+    return null;
+  }
+
+  const fresh = await ensureFreshGoogleAccessToken(pid, rec?.clientId, Boolean(options?.forceRefresh));
+  if (fresh?.trim()) {
+    return fresh.trim();
+  }
+
+  if (!options?.forceRefresh && options?.fallbackToken?.trim()) {
+    return options.fallbackToken.trim();
+  }
+  return null;
+}
+
+export async function getValidDropboxAccessToken(options?: {
+  profileId?: string;
+  clientId?: string;
+  forceRefresh?: boolean;
+  fallbackToken?: string;
+}): Promise<string | null> {
+  const pid = options?.profileId || getActiveProfileId();
+  const fresh = await ensureFreshDropboxAccessToken(
+    pid,
+    options?.clientId,
+    Boolean(options?.forceRefresh)
+  );
+  if (fresh?.trim()) {
+    return fresh.trim();
+  }
+  if (!options?.forceRefresh && options?.fallbackToken?.trim()) {
+    return options.fallbackToken.trim();
+  }
+  return null;
+}
+
+let proactiveRefreshTimerId: number | null = null;
+let proactiveVisibilityHandler: (() => void) | null = null;
+let proactiveOnlineHandler: (() => void) | null = null;
+let proactiveCycleInFlight: Promise<void> | null = null;
+
+export async function runProactiveTokenRefreshCycle(profileId?: string): Promise<void> {
+  if (proactiveCycleInFlight) {
+    return proactiveCycleInFlight;
+  }
+  const pid = profileId || getActiveProfileId();
+  proactiveCycleInFlight = (async () => {
+    try {
+      let gRec = getPersistedOAuthRecord('gdrive', pid);
+      if (!gRec || (!gRec.accessToken?.trim() && !gRec.hasRefreshToken)) {
+        gRec = await hydrateGoogleSessionFromSafeStorage(pid);
+      }
+      if (
+        gRec &&
+        (gRec.hasRefreshToken || gRec.refreshToken) &&
+        isGoogleAccessTokenExpired(gRec, PROACTIVE_REFRESH_BUFFER_MS)
+      ) {
+        await ensureFreshGoogleAccessToken(pid, gRec.clientId, false).catch(() => null);
+      }
+
+      let dRec = getPersistedOAuthRecord('dropbox', pid);
+      if (!dRec || (!dRec.accessToken?.trim() && !dRec.hasRefreshToken)) {
+        dRec = await hydrateDropboxSessionFromSafeStorage(pid);
+      }
+      if (
+        dRec &&
+        (dRec.hasRefreshToken || dRec.refreshToken) &&
+        isDropboxAccessTokenExpired(dRec, PROACTIVE_REFRESH_BUFFER_MS)
+      ) {
+        await ensureFreshDropboxAccessToken(pid, dRec.clientId, false).catch(() => null);
+      }
+    } finally {
+      proactiveCycleInFlight = null;
+    }
+  })();
+
+  return proactiveCycleInFlight;
+}
+
+export function startProactiveTokenRefreshLoop(): () => void {
+  if (typeof window === 'undefined') return () => {};
+
+  if (proactiveRefreshTimerId === null) {
+    void runProactiveTokenRefreshCycle();
+    proactiveRefreshTimerId = window.setInterval(() => {
+      void runProactiveTokenRefreshCycle();
+    }, PROACTIVE_REFRESH_INTERVAL_MS);
+  }
+
+  if (!proactiveVisibilityHandler) {
+    proactiveVisibilityHandler = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void runProactiveTokenRefreshCycle();
+      }
+    };
+    document.addEventListener('visibilitychange', proactiveVisibilityHandler);
+  }
+
+  if (!proactiveOnlineHandler) {
+    proactiveOnlineHandler = () => {
+      void runProactiveTokenRefreshCycle();
+    };
+    window.addEventListener('online', proactiveOnlineHandler);
+  }
+
+  return stopProactiveTokenRefreshLoop;
+}
+
+export function stopProactiveTokenRefreshLoop(): void {
+  if (typeof window === 'undefined') return;
+  if (proactiveRefreshTimerId !== null) {
+    window.clearInterval(proactiveRefreshTimerId);
+    proactiveRefreshTimerId = null;
+  }
+  if (proactiveVisibilityHandler) {
+    document.removeEventListener('visibilitychange', proactiveVisibilityHandler);
+    proactiveVisibilityHandler = null;
+  }
+  if (proactiveOnlineHandler) {
+    window.removeEventListener('online', proactiveOnlineHandler);
+    proactiveOnlineHandler = null;
   }
 }
 
@@ -620,18 +1089,16 @@ export async function launchDirectOAuthFlow(options: {
     );
   }
 
+  const electronBridge = getElectronOAuthBridge();
+  const isElectron = Boolean(electronBridge?.oauthCapture);
   const state = `${OAUTH_STATE_PREFIX}${provider}_${Math.random().toString(36).slice(2, 10)}`;
-  const usePkce = provider !== 'gdrive';
+  const usePkce = provider !== 'gdrive' || isElectron;
   const pkce = usePkce ? await createPkcePair() : null;
 
-  // 1. Desktop Electron flow via temporary localhost callback listener
-  const electronBridge =
-    typeof window !== 'undefined'
-      ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
-      : undefined;
-
+  // 1. Desktop Electron flow via temporary localhost callback listener on port 42813
   if (electronBridge?.oauthCapture) {
-    const preferredPorts = provider === 'dropbox' ? [DROPBOX_OAUTH_PORT] : [0];
+    const preferredPorts =
+      provider === 'dropbox' || provider === 'gdrive' ? [DROPBOX_OAUTH_PORT] : [0];
     const electronResult = await electronBridge.oauthCapture({
       provider,
       clientId: resolvedClientId,
@@ -648,13 +1115,16 @@ export async function launchDirectOAuthFlow(options: {
     }
 
     const hasRefresh = Boolean(electronResult.hasRefreshToken || electronResult.refreshToken);
+    const resolvedEmail = electronResult.userEmail || electronResult.accountEmail;
     const savedRecord = savePersistedOAuthToken(provider, electronResult.accessToken, {
       refreshToken: electronResult.refreshToken,
       hasRefreshToken: hasRefresh,
       clientId: resolvedClientId,
-      scopeMode: provider === 'gdrive' ? driveScopeMode : undefined,
+      scopeMode: provider === 'gdrive' ? electronResult.scopeMode || driveScopeMode : undefined,
       expiresIn: electronResult.expiresIn,
       expiresAt: electronResult.expiresAt,
+      accountName: electronResult.accountName,
+      accountEmail: resolvedEmail,
       profileId: resolvedProfileId,
     });
 
@@ -664,6 +1134,10 @@ export async function launchDirectOAuthFlow(options: {
       hasRefreshToken: hasRefresh,
       expiresIn: electronResult.expiresIn,
       expiresAt: savedRecord.expiresAt,
+      idToken: electronResult.idToken,
+      scopeMode: savedRecord.scopeMode,
+      accountName: savedRecord.accountName,
+      accountEmail: savedRecord.accountEmail,
       clientId: resolvedClientId,
       redirectUri: electronResult.redirectUri,
     };
@@ -787,6 +1261,7 @@ export async function launchDirectOAuthFlow(options: {
   let finalAccessToken = callbackPayload.accessToken || '';
   let finalRefreshToken: string | undefined;
   let finalExpiresIn = callbackPayload.expiresIn;
+  let finalIdToken: string | undefined;
 
   if (!finalAccessToken && callbackPayload.code && tokenUrl && pkce) {
     const exchanged = await exchangePkceCodeInBrowser({
@@ -799,6 +1274,7 @@ export async function launchDirectOAuthFlow(options: {
     finalAccessToken = exchanged.accessToken;
     finalRefreshToken = exchanged.refreshToken;
     finalExpiresIn = exchanged.expiresIn;
+    finalIdToken = exchanged.idToken;
   }
 
   if (!finalAccessToken) {
@@ -820,6 +1296,8 @@ export async function launchDirectOAuthFlow(options: {
     hasRefreshToken: Boolean(finalRefreshToken),
     expiresIn: finalExpiresIn,
     expiresAt: savedRecord.expiresAt,
+    idToken: finalIdToken,
+    scopeMode: savedRecord.scopeMode,
     clientId: resolvedClientId,
     redirectUri,
   };
@@ -851,10 +1329,7 @@ export async function signInWithDropbox(options?: {
       accountEmail: account.accountEmail,
       profileId: resolvedProfileId,
     });
-    const electronBridge =
-      typeof window !== 'undefined'
-        ? (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI
-        : undefined;
+    const electronBridge = getElectronOAuthBridge();
     if (electronBridge?.saveDropboxSession) {
       void electronBridge
         .saveDropboxSession({
