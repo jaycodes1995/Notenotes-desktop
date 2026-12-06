@@ -449,22 +449,22 @@ function toggleMainWindowVisibility() {
 
 function resolveAppIconPath() {
   const iconPath = app.isPackaged
-    ? path.join(process.resourcesPath, 'build', 'icon.ico')
-    : path.join(__dirname, '..', 'build', 'icon.ico');
+    ? path.join(process.resourcesPath, 'build', 'icon.png')
+    : path.join(__dirname, '..', 'build', 'icon.png');
   if (iconPath && fsSync.existsSync(iconPath)) {
     return iconPath;
   }
 
   const resPath = process.resourcesPath || '';
   const fallbacks = [
-    path.join(resPath, 'build', 'icon.png'),
-    path.join(resPath, 'icon.ico'),
+    path.join(resPath, 'build', 'icon.ico'),
     path.join(resPath, 'icon.png'),
-    path.join(__dirname, '../build/icon.png'),
-    path.join(__dirname, '../dist/icon.ico'),
+    path.join(resPath, 'icon.ico'),
+    path.join(__dirname, '..', 'build', 'icon.ico'),
     path.join(__dirname, '../dist/icon.png'),
-    path.join(__dirname, '../public/icon.ico'),
+    path.join(__dirname, '../dist/icon.ico'),
     path.join(__dirname, '../public/icon.png'),
+    path.join(__dirname, '../public/icon.ico'),
   ];
 
   for (const p of fallbacks) {
@@ -480,7 +480,7 @@ function resolveAppIconPath() {
 }
 
 function loadFallbackIconImage() {
-  // Fallback 32x32 cyan N badge DataURL if icon.ico is missing in dev
+  // Fallback 32x32 cyan N badge DataURL if build/icon.png is missing in dev
   const fallbackPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAABMSURBVHgB7dJBDQAwDAPBUf8uHwRzXwR76H15M8w0mU8w2Yn7M5qNsO3ODNvN3L3bLdvt2w/b7cfN9vuJ+zf839l/AHs6T5tT+eX5AAAAAElFTkSuQmCC';
   try {
     const fallback = nativeImage.createFromDataURL(fallbackPng);
@@ -505,6 +505,10 @@ function loadAppIconImage() {
     try {
       const img = nativeImage.createFromPath(iconPath);
       if (img && !img.isEmpty()) {
+        const size = img.getSize();
+        if (size.width > 32 || size.height > 32) {
+          return img.resize({ width: 32, height: 32, quality: 'best' });
+        }
         return img;
       }
     } catch {

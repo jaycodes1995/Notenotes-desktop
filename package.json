@@ -63,8 +63,17 @@
       "electron/**/*",
       "build/**/*"
     ],
-    "extraResources": [],
+    "extraResources": [
+      {
+        "from": "build",
+        "to": "build",
+        "filter": [
+          "icon.*"
+        ]
+      }
+    ],
     "win": {
+      "icon": "build/icon.png",
       "target": [
         {
           "target": "nsis",
