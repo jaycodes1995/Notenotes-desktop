@@ -44,18 +44,22 @@ export interface OAuthCallbackPayload {
   errorDescription?: string;
 }
 
+const RUNTIME_ENV = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {}
+);
+
 export const GOOGLE_DESKTOP_CLIENT_ID =
+  (RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
   '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
+export const GOOGLE_DESKTOP_CLIENT_SECRET = (
+  RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_SECRET || ''
+).trim();
 export const GOOGLE_WEB_CLIENT_ID =
+  (RUNTIME_ENV.VITE_GOOGLE_CLIENT_ID || '').trim() ||
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 
-const ENV_GOOGLE_DESKTOP_CLIENT_ID = (
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
-    ?.VITE_GOOGLE_DESKTOP_CLIENT_ID || ''
-).trim();
-const ENV_GOOGLE_CLIENT_ID = (
-  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GOOGLE_CLIENT_ID || ''
-).trim();
+const ENV_GOOGLE_DESKTOP_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim();
+const ENV_GOOGLE_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_CLIENT_ID || '').trim();
 
 export function isElectronOAuthRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -71,7 +75,21 @@ export function getDefaultGoogleClientId(isElectron = isElectronOAuthRuntime()):
     }
     return GOOGLE_DESKTOP_CLIENT_ID;
   }
-  return ENV_GOOGLE_CLIENT_ID || GOOGLE_WEB_CLIENT_ID;
+  return GOOGLE_WEB_CLIENT_ID;
+}
+
+export function getGoogleDesktopClientSecret(clientId?: string): string | undefined {
+  if (!GOOGLE_DESKTOP_CLIENT_SECRET) {
+    return undefined;
+  }
+  const cleanId = (clientId || '').trim();
+  if (cleanId && cleanId === GOOGLE_WEB_CLIENT_ID && cleanId !== GOOGLE_DESKTOP_CLIENT_ID) {
+    return undefined;
+  }
+  if (isElectronOAuthRuntime() || cleanId === GOOGLE_DESKTOP_CLIENT_ID) {
+    return GOOGLE_DESKTOP_CLIENT_SECRET;
+  }
+  return undefined;
 }
 
 export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID = GOOGLE_DESKTOP_CLIENT_ID;
@@ -281,8 +299,8 @@ function buildProviderAuthorizeConfig(params: {
     const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
     const scope =
       driveScopeMode === 'full'
-        ? 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file email profile'
-        : 'https://www.googleapis.com/auth/drive.file email profile';
+        ? 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file openid email profile'
+        : 'https://www.googleapis.com/auth/drive.file openid email profile';
     url.searchParams.set('client_id', clientId);
     url.searchParams.set('redirect_uri', redirectUri);
     url.searchParams.set('scope', scope);
@@ -348,6 +366,7 @@ function buildProviderAuthorizeConfig(params: {
 async function exchangePkceCodeInBrowser(params: {
   tokenUrl: string;
   clientId: string;
+  clientSecret?: string;
   code: string;
   redirectUri: string;
   codeVerifier: string;
@@ -359,6 +378,9 @@ async function exchangePkceCodeInBrowser(params: {
     redirect_uri: params.redirectUri,
     code_verifier: params.codeVerifier,
   });
+  if (params.clientSecret) {
+    body.set('client_secret', params.clientSecret);
+  }
 
   const res = await fetch(params.tokenUrl, {
     method: 'POST',
@@ -440,6 +462,7 @@ interface ElectronOAuthBridge {
   oauthCapture?: (options: {
     provider: OAuthSyncProvider;
     clientId: string;
+    clientSecret?: string;
     state: string;
     profileId?: string;
     driveScopeMode?: 'backup' | 'full';
@@ -496,6 +519,7 @@ interface ElectronOAuthBridge {
   refreshGoogleAccessToken?: (payload: {
     profileId?: string;
     clientId?: string;
+    clientSecret?: string;
   }) => Promise<{
     accessToken: string;
     expiresIn?: number;
@@ -866,6 +890,7 @@ export async function ensureFreshGoogleAccessToken(
           const refreshed = await electronBridge.refreshGoogleAccessToken({
             profileId: pid,
             clientId: resolvedClientId,
+            clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
           });
           if (refreshed?.accessToken) {
             savePersistedOAuthToken('gdrive', refreshed.accessToken, {
@@ -914,6 +939,10 @@ export async function ensureFreshGoogleAccessToken(
           refresh_token: rec.refreshToken.trim(),
           client_id: resolvedClientId,
         });
+        const desktopSecret = getGoogleDesktopClientSecret(resolvedClientId);
+        if (desktopSecret) {
+          body.set('client_secret', desktopSecret);
+        }
         const res = await fetch('https://oauth2.googleapis.com/token', {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1163,6 +1192,8 @@ export async function launchDirectOAuthFlow(options: {
     const electronResult = await electronBridge.oauthCapture({
       provider,
       clientId: resolvedClientId,
+      clientSecret:
+        provider === 'gdrive' ? getGoogleDesktopClientSecret(resolvedClientId) : undefined,
       state,
       profileId: resolvedProfileId,
       driveScopeMode,
@@ -1328,6 +1359,8 @@ export async function launchDirectOAuthFlow(options: {
     const exchanged = await exchangePkceCodeInBrowser({
       tokenUrl,
       clientId: resolvedClientId,
+      clientSecret:
+        provider === 'gdrive' ? getGoogleDesktopClientSecret(resolvedClientId) : undefined,
       code: callbackPayload.code,
       redirectUri,
       codeVerifier: pkce.verifier,

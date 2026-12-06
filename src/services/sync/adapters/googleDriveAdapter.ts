@@ -6,7 +6,15 @@ import {
   isGoogleDriveTokenExpired,
   markGoogleDriveTokenExpired,
 } from '../../auth/firebaseAuth';
-import { getDefaultGoogleClientId, getValidGoogleAccessToken } from '../../auth/directOAuth';
+import {
+  getDefaultGoogleClientId,
+  getValidGoogleAccessToken,
+  GOOGLE_DESKTOP_CLIENT_ID,
+  GOOGLE_DESKTOP_CLIENT_SECRET,
+  GOOGLE_WEB_CLIENT_ID,
+} from '../../auth/directOAuth';
+
+export { GOOGLE_DESKTOP_CLIENT_ID, GOOGLE_DESKTOP_CLIENT_SECRET, GOOGLE_WEB_CLIENT_ID };
 import { parseMarkdownToNote } from '../markdownParser';
 import {
   buildNoteImageUri,

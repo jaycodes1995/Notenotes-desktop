@@ -6,8 +6,12 @@ const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 
 const GOOGLE_DESKTOP_CLIENT_ID =
+  (process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
   '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
+const GOOGLE_DESKTOP_CLIENT_SECRET =
+  (process.env.VITE_GOOGLE_DESKTOP_CLIENT_SECRET || '').trim();
 const GOOGLE_WEB_CLIENT_ID =
+  (process.env.VITE_GOOGLE_CLIENT_ID || '').trim() ||
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
 const GOOGLE_OAUTH_CLIENT_ID =
   (process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
@@ -17,6 +21,17 @@ const GOOGLE_OAUTH_CLIENT_ID =
     : '') ||
   GOOGLE_DESKTOP_CLIENT_ID;
 const DEFAULT_DROPBOX_APP_KEY = process.env.VITE_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
+
+function resolveGoogleClientSecret(clientId, explicitSecret) {
+  const cleanId = typeof clientId === 'string' ? clientId.trim() : '';
+  if (cleanId && cleanId === GOOGLE_WEB_CLIENT_ID && cleanId !== GOOGLE_DESKTOP_CLIENT_ID) {
+    return '';
+  }
+  if (typeof explicitSecret === 'string' && explicitSecret.trim()) {
+    return explicitSecret.trim();
+  }
+  return GOOGLE_DESKTOP_CLIENT_SECRET;
+}
 const DROPBOX_OAUTH_PORT = 42813;
 const DROPBOX_OAUTH_CALLBACK_PATH = '/callback';
 const inMemoryDropboxSessions = new Map();
@@ -322,6 +337,10 @@ function saveSecureGoogleSession(profileId, sessionPatch) {
     typeof sessionPatch.clientId === 'string' && sessionPatch.clientId.trim()
       ? sessionPatch.clientId.trim()
       : existing.clientId || GOOGLE_OAUTH_CLIENT_ID;
+  const nextClientSecret =
+    typeof sessionPatch.clientSecret === 'string' && sessionPatch.clientSecret.trim()
+      ? sessionPatch.clientSecret.trim()
+      : existing.clientSecret || '';
   const nextScopeMode =
     sessionPatch.scopeMode === 'full' || sessionPatch.scopeMode === 'backup'
       ? sessionPatch.scopeMode
@@ -344,6 +363,7 @@ function saveSecureGoogleSession(profileId, sessionPatch) {
     accessToken: nextAccessToken || '',
     expiresAt: nextExpiresAt || null,
     clientId: nextClientId,
+    clientSecret: nextClientSecret,
     scopeMode: nextScopeMode,
     userEmail: nextUserEmail || '',
     accountName: nextAccountName || '',
@@ -398,6 +418,8 @@ function readSecureGoogleSession(profileId) {
               ? parsed.expiresAt
               : undefined,
           clientId: normalizedClientId,
+          clientSecret:
+            typeof parsed.clientSecret === 'string' ? parsed.clientSecret.trim() : '',
           scopeMode: parsed.scopeMode === 'full' ? 'full' : 'backup',
           userEmail: typeof parsed.userEmail === 'string' ? parsed.userEmail.trim() : undefined,
           accountName: typeof parsed.accountName === 'string' ? parsed.accountName.trim() : undefined,
@@ -424,25 +446,36 @@ function clearSecureGoogleSession(profileId) {
   }
 }
 
-async function refreshGoogleAccessTokenOnMain(profileId, explicitClientId) {
+async function refreshGoogleAccessTokenOnMain(profileId, explicitClientId, explicitClientSecret) {
   const pid = typeof profileId === 'string' && profileId.trim() ? profileId.trim() : 'default';
   const stored = readSecureGoogleSession(pid);
   if (!stored || !stored.refreshToken) {
     throw new Error('No Google refresh token is stored. Please sign in with Google again.');
   }
-  const resolvedClientId =
+  const candidateClientId =
     (typeof explicitClientId === 'string' && explicitClientId.trim()) ||
     stored.clientId ||
     GOOGLE_OAUTH_CLIENT_ID;
+  const resolvedClientId =
+    candidateClientId === GOOGLE_WEB_CLIENT_ID ? GOOGLE_OAUTH_CLIENT_ID : candidateClientId;
+  const resolvedClientSecret = resolveGoogleClientSecret(
+    resolvedClientId,
+    explicitClientSecret || stored.clientSecret
+  );
+
+  const tokenParams = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: stored.refreshToken,
+    client_id: resolvedClientId,
+  });
+  if (resolvedClientSecret) {
+    tokenParams.set('client_secret', resolvedClientSecret);
+  }
 
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: stored.refreshToken,
-      client_id: resolvedClientId,
-    }).toString(),
+    body: tokenParams.toString(),
   });
 
   const data = await res.json().catch(() => ({}));
@@ -480,6 +513,7 @@ async function refreshGoogleAccessTokenOnMain(profileId, explicitClientId) {
         ? data.refresh_token.trim()
         : stored.refreshToken,
     clientId: resolvedClientId,
+    clientSecret: resolvedClientSecret,
     scopeMode: stored.scopeMode || 'backup',
     userEmail,
     accountName,
@@ -1440,6 +1474,7 @@ function runGenericOAuthCapture(options) {
   const {
     provider,
     clientId,
+    clientSecret,
     state,
     profileId = 'default',
     driveScopeMode = 'full',
@@ -1457,6 +1492,8 @@ function runGenericOAuthCapture(options) {
         ? trimmedClientId
         : GOOGLE_OAUTH_CLIENT_ID
       : trimmedClientId;
+  const resolvedGoogleSecret =
+    provider === 'gdrive' ? resolveGoogleClientSecret(resolvedClientId, clientSecret) : '';
   const resolvedPreferredPorts =
     Array.isArray(preferredPorts) && preferredPorts.length > 0
       ? preferredPorts
@@ -1474,16 +1511,20 @@ function runGenericOAuthCapture(options) {
     let activeTokenUrl = '';
 
     const completeCodeExchange = async (code) => {
+      const exchangeParams = new URLSearchParams({
+        client_id: resolvedClientId,
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: activeRedirectUri,
+        code_verifier: codeVerifier,
+      });
+      if (provider === 'gdrive' && resolvedGoogleSecret) {
+        exchangeParams.set('client_secret', resolvedGoogleSecret);
+      }
       const tokenRes = await fetch(activeTokenUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: resolvedClientId,
-          grant_type: 'authorization_code',
-          code,
-          redirect_uri: activeRedirectUri,
-          code_verifier: codeVerifier,
-        }).toString(),
+        body: exchangeParams.toString(),
       });
       const tokenData = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenData.access_token) {
@@ -1532,6 +1573,7 @@ function runGenericOAuthCapture(options) {
           accessToken,
           expiresAt,
           clientId: resolvedClientId,
+          clientSecret: resolvedGoogleSecret,
           scopeMode: driveScopeMode === 'backup' ? 'backup' : 'full',
           userEmail,
           accountName,
@@ -1912,7 +1954,9 @@ ipcMain.handle('auth:dropbox-clear-token', async (_event, profileId) => {
 ipcMain.handle('auth:google-refresh-token', async (_event, payload) => {
   const profileId = payload && typeof payload.profileId === 'string' ? payload.profileId : 'default';
   const clientId = payload && typeof payload.clientId === 'string' ? payload.clientId : undefined;
-  return refreshGoogleAccessTokenOnMain(profileId, clientId);
+  const clientSecret =
+    payload && typeof payload.clientSecret === 'string' ? payload.clientSecret : undefined;
+  return refreshGoogleAccessTokenOnMain(profileId, clientId, clientSecret);
 });
 
 ipcMain.handle('auth:google-token-status', async (_event, profileId) => {
