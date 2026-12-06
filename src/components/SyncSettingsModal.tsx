@@ -17,7 +17,6 @@ import {
   HardDrive,
   KeyRound,
   Layers,
-  Archive,
   Eye,
   EyeOff,
   Trash2,
@@ -41,15 +40,9 @@ import {
 } from '../types/note';
 import {
   DEFAULT_ROOT_BACKUP_FOLDER,
-  getActiveProfile,
   resolveBackupRootFolderName,
   resolveProfileRemoteBasePath,
 } from '../services/profileManager';
-import {
-  exportActiveVaultZip,
-  exportAllProfilesZip,
-  smartImportZip,
-} from '../services/sync/zipBackup';
 import {
   ALLOWED_AUTO_SYNC_INTERVALS,
   getEffectiveSyncMode,
@@ -57,7 +50,6 @@ import {
   normalizeSyncIntervalMinutes,
 } from '../services/sync/syncGuardrails';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
-import { closeProfileDatabase, openProfileDatabase } from '../services/localVault';
 import {
   DriveBrowseFile,
   ensureProfileDriveBackupFolder,
@@ -165,9 +157,9 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   notebooks: _notebooks = [],
   isSyncing,
   syncProgress,
-  onUpdateSyncProgress,
-  notes,
-  onImportNotes,
+  onUpdateSyncProgress: _onUpdateSyncProgress,
+  notes: _notes,
+  onImportNotes: _onImportNotes,
   editorPrefs,
   onUpdateEditorPrefs,
   onCleanDuplicatesNow,
@@ -209,7 +201,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
   const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
   const [testDetailMessage, setTestDetailMessage] = useState<string | null>(null);
-  const [isExportingZip, setIsExportingZip] = useState<boolean>(false);
   const [savedFeedback, setSavedFeedback] = useState<boolean>(false);
   const [dropboxAccount, setDropboxAccount] = useState<{
     accountName?: string;
@@ -704,116 +695,6 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     }
   };
 
-  const currentProfile = activeProfile || getActiveProfile();
-
-  const handleExportActiveZip = async () => {
-    setIsExportingZip(true);
-    setDriveError(null);
-    try {
-      const blob = await exportActiveVaultZip(currentProfile, notes, {
-        onProgress: p => onUpdateSyncProgress?.(p),
-      });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${currentProfile.slug}_vault_backup_${Date.now()}.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setImportSummary(`Exported active vault "${currentProfile.name}" (${notes.length} note(s) + images) to ${a.download}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to export active vault ZIP.';
-      setDriveError(msg);
-    } finally {
-      setIsExportingZip(false);
-    }
-  };
-
-  const handleExportAllProfilesZip = async () => {
-    setIsExportingZip(true);
-    setDriveError(null);
-    try {
-      const blob = await exportAllProfilesZip(p => onUpdateSyncProgress?.(p));
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'NoteNotes_Backup.zip';
-      a.click();
-      URL.revokeObjectURL(url);
-      setImportSummary('Exported all vault profiles, manifests, notes, and images to NoteNotes_Backup.zip.');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to export all profiles ZIP.';
-      setDriveError(msg);
-    } finally {
-      setIsExportingZip(false);
-    }
-  };
-
-  // Backward-compatible alias
-  const handleExportZip = handleExportActiveZip;
-
-  const handleImportZip = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setDriveError(null);
-    setImportSummary(null);
-    setImportDetails(null);
-    try {
-      const result = await smartImportZip(file, p => onUpdateSyncProgress?.(p));
-      if (result.isMultiProfile && result.multiResult) {
-        // Multi-profile restore completed directly into each profile database.
-        // Reload active profile notes into the UI so the active workspace refreshes immediately.
-        const activeDb = await openProfileDatabase(currentProfile.id);
-        let activeNotes: Note[] = [];
-        try {
-          activeNotes = await activeDb.getAll('notes');
-        } finally {
-          closeProfileDatabase(activeDb);
-        }
-        await onImportNotes(activeNotes);
-        setImportSummary(result.summary);
-        onUpdateSyncProgress?.({
-          active: false,
-          phase: 'done',
-          stage: 'Multi-profile restore complete',
-          current: result.multiResult.totalNotes,
-          total: result.multiResult.totalNotes,
-          percentage: 100,
-          message: result.summary,
-        });
-      } else {
-        const imported = result.singleNotes || [];
-        const counts = await onImportNotes(imported);
-        const summary = counts
-          ? `ZIP import complete: ${counts.importedCount} new, ${counts.updatedCount} updated note(s) from "${file.name}".`
-          : `Imported ${imported.length} note(s) from "${file.name}".`;
-        setImportSummary(summary);
-        onUpdateSyncProgress?.({
-          active: false,
-          phase: 'done',
-          stage: 'Import complete',
-          current: imported.length,
-          total: imported.length,
-          percentage: 100,
-          message: summary,
-        });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : `Failed to import ZIP archive "${file.name}".`;
-      setDriveError(msg);
-      onUpdateSyncProgress?.({
-        active: false,
-        phase: 'error',
-        stage: 'Import failed',
-        current: 0,
-        total: 0,
-        percentage: 0,
-        message: msg,
-      });
-      console.error(err);
-    }
-  };
-
   const subTabsBar = (
     <div className="inline-flex items-center gap-1 p-1 bg-zinc-900/90 border border-zinc-800 rounded-xl">
       <button
@@ -881,49 +762,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               if (providerTarget === 'local') {
                 return (
                   <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="font-semibold text-white mb-1 flex items-center gap-1.5">
-                          <HardDrive size={15} className="text-cyan-400" />
-                          {isSecondarySection ? 'Mirror: Local Folder & ZIP Backup' : 'Local Folder & ZIP Backup'}
-                        </div>
-                        <p className="text-zinc-400">
-                          Export the active vault, package all profiles into <code className="text-cyan-300">NoteNotes_Backup.zip</code>, or smart-restore any archive.
-                        </p>
+                    <div>
+                      <div className="font-semibold text-white mb-1 flex items-center gap-1.5">
+                        <HardDrive size={15} className="text-cyan-400" />
+                        {isSecondarySection ? 'Mirror: Local Folder Sync' : 'Local Folder Sync'}
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleExportActiveZip}
-                          disabled={isExportingZip}
-                          className="bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-                          title={`Export active "${currentProfile.name}" vault (${notes.length} note(s) + images)`}
-                        >
-                          <Download size={13} className="text-cyan-400" />
-                          <span>Active ({currentProfile.slug}.zip)</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleExportAllProfilesZip}
-                          disabled={isExportingZip}
-                          className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-                          title="Export all vault profiles, manifests, notes, and images matching Google Drive hierarchy"
-                        >
-                          <Archive size={13} />
-                          <span>All Vaults (NoteNotes_Backup.zip)</span>
-                        </button>
-                        <label className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 cursor-pointer transition">
-                          <Upload size={13} className="text-emerald-400" />
-                          <span>Restore ZIP</span>
-                          <input type="file" accept=".zip" onChange={handleImportZip} className="hidden" />
-                        </label>
-                      </div>
-                    </div>
-                    <div className="text-[11px] text-zinc-400 bg-zinc-900/60 p-2 rounded-lg border border-zinc-800/80">
-                      💡 <strong>Smart Multi-Profile Restore:</strong> Uploading <code className="text-cyan-300">NoteNotes_Backup.zip</code> automatically detects and restores all isolated profile vaults while pausing cloud sync for safety.
+                      <p className="text-zinc-400">
+                        Configure a local folder sync label or directory path for local vault mirroring. Portable <code className="text-cyan-300">.zip</code> vault exports &amp; restores live in <strong>Import &amp; Export</strong>.
+                      </p>
                     </div>
                     <div className="space-y-1">
-                      <label className="font-medium text-zinc-300">Local Sync Label / Folder Path (Optional)</label>
+                      <label className="font-medium text-zinc-300">Local Sync Label / Folder Path</label>
                       <input
                         type="text"
                         placeholder="e.g. C:\\Users\\You\\Documents\\NoteNotes"
