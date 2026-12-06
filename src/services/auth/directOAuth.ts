@@ -44,12 +44,37 @@ export interface OAuthCallbackPayload {
   errorDescription?: string;
 }
 
+export const GOOGLE_DESKTOP_CLIENT_ID =
+  '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
+export const GOOGLE_WEB_CLIENT_ID =
+  '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+
+const ENV_GOOGLE_DESKTOP_CLIENT_ID = (
+  (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env
+    ?.VITE_GOOGLE_DESKTOP_CLIENT_ID || ''
+).trim();
 const ENV_GOOGLE_CLIENT_ID = (
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_GOOGLE_CLIENT_ID || ''
 ).trim();
-export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID =
-  ENV_GOOGLE_CLIENT_ID ||
-  '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+
+export function isElectronOAuthRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI;
+  return Boolean(bridge?.isElectron || bridge?.oauthCapture);
+}
+
+export function getDefaultGoogleClientId(isElectron = isElectronOAuthRuntime()): string {
+  if (isElectron) {
+    if (ENV_GOOGLE_DESKTOP_CLIENT_ID) return ENV_GOOGLE_DESKTOP_CLIENT_ID;
+    if (ENV_GOOGLE_CLIENT_ID && ENV_GOOGLE_CLIENT_ID !== GOOGLE_WEB_CLIENT_ID) {
+      return ENV_GOOGLE_CLIENT_ID;
+    }
+    return GOOGLE_DESKTOP_CLIENT_ID;
+  }
+  return ENV_GOOGLE_CLIENT_ID || GOOGLE_WEB_CLIENT_ID;
+}
+
+export const DEFAULT_GDRIVE_OAUTH_CLIENT_ID = GOOGLE_DESKTOP_CLIENT_ID;
 
 const ENV_DROPBOX_APP_KEY = (
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env?.VITE_DROPBOX_APP_KEY || ''
@@ -599,9 +624,16 @@ export async function hydrateGoogleSessionFromSafeStorage(
     if (!token && !safeSession.hasRefreshToken) {
       return existing;
     }
+    const defaultGoogleClientId = getDefaultGoogleClientId();
+    const resolvedPersistedClientId =
+      safeSession.clientId ||
+      (existing?.clientId &&
+      !(isElectronOAuthRuntime() && existing.clientId === GOOGLE_WEB_CLIENT_ID && !safeSession.hasRefreshToken)
+        ? existing.clientId
+        : defaultGoogleClientId);
     const merged = savePersistedOAuthToken('gdrive', token, {
       hasRefreshToken: safeSession.hasRefreshToken || existing?.hasRefreshToken,
-      clientId: safeSession.clientId || existing?.clientId || DEFAULT_GDRIVE_OAUTH_CLIENT_ID,
+      clientId: resolvedPersistedClientId,
       scopeMode: safeSession.scopeMode || existing?.scopeMode || 'backup',
       expiresAt: safeSession.expiresAt ?? existing?.expiresAt,
       accountName: safeSession.accountName || existing?.accountName,
@@ -802,8 +834,18 @@ export async function ensureFreshGoogleAccessToken(
   }
 
   const task = (async (): Promise<string | null> => {
+    const defaultGoogleClientId = getDefaultGoogleClientId();
+    const storedClientId = rec?.clientId?.trim();
+    const canKeepStoredClientId =
+      Boolean(storedClientId) &&
+      !(
+        isElectronOAuthRuntime() &&
+        storedClientId === GOOGLE_WEB_CLIENT_ID &&
+        !rec?.hasRefreshToken &&
+        !rec?.refreshToken
+      );
     const resolvedClientId =
-      clientId?.trim() || rec?.clientId?.trim() || DEFAULT_GDRIVE_OAUTH_CLIENT_ID;
+      clientId?.trim() || (canKeepStoredClientId ? storedClientId! : defaultGoogleClientId);
     const electronBridge = getElectronOAuthBridge();
 
     if (electronBridge?.refreshGoogleAccessToken) {
@@ -935,6 +977,7 @@ export async function getValidGoogleAccessToken(options?: {
   requiredScope?: 'backup' | 'full';
   forceRefresh?: boolean;
   fallbackToken?: string;
+  clientId?: string;
 }): Promise<string | null> {
   const pid = options?.profileId || getActiveProfileId();
   let rec = getPersistedOAuthRecord('gdrive', pid);
@@ -946,7 +989,25 @@ export async function getValidGoogleAccessToken(options?: {
     return null;
   }
 
-  const fresh = await ensureFreshGoogleAccessToken(pid, rec?.clientId, Boolean(options?.forceRefresh));
+  const storedClientId = rec?.clientId?.trim();
+  const hasUsableStoredClientId =
+    Boolean(storedClientId) &&
+    !(
+      isElectronOAuthRuntime() &&
+      storedClientId === GOOGLE_WEB_CLIENT_ID &&
+      !rec?.hasRefreshToken &&
+      !rec?.refreshToken
+    );
+  const resolvedClientId =
+    (hasUsableStoredClientId ? storedClientId : undefined) ||
+    options?.clientId?.trim() ||
+    getDefaultGoogleClientId();
+
+  const fresh = await ensureFreshGoogleAccessToken(
+    pid,
+    resolvedClientId,
+    Boolean(options?.forceRefresh)
+  );
   if (fresh?.trim()) {
     return fresh.trim();
   }
@@ -1074,10 +1135,12 @@ export async function launchDirectOAuthFlow(options: {
 }): Promise<DirectOAuthResult> {
   const { provider, driveScopeMode = 'full' } = options;
   const resolvedProfileId = options.profileId || getActiveProfileId();
+  const electronBridge = getElectronOAuthBridge();
+  const isElectron = Boolean(electronBridge?.oauthCapture);
   const resolvedClientId =
     options.clientId?.trim() ||
     (provider === 'gdrive'
-      ? DEFAULT_GDRIVE_OAUTH_CLIENT_ID
+      ? getDefaultGoogleClientId(isElectron)
       : provider === 'dropbox'
       ? DEFAULT_DROPBOX_APP_KEY
       : '');
@@ -1089,8 +1152,6 @@ export async function launchDirectOAuthFlow(options: {
     );
   }
 
-  const electronBridge = getElectronOAuthBridge();
-  const isElectron = Boolean(electronBridge?.oauthCapture);
   const state = `${OAUTH_STATE_PREFIX}${provider}_${Math.random().toString(36).slice(2, 10)}`;
   const usePkce = provider !== 'gdrive' || isElectron;
   const pkce = usePkce ? await createPkcePair() : null;

@@ -6,7 +6,7 @@ import {
   isGoogleDriveTokenExpired,
   markGoogleDriveTokenExpired,
 } from '../../auth/firebaseAuth';
-import { getValidGoogleAccessToken } from '../../auth/directOAuth';
+import { getDefaultGoogleClientId, getValidGoogleAccessToken } from '../../auth/directOAuth';
 import { parseMarkdownToNote } from '../markdownParser';
 import {
   buildNoteImageUri,
@@ -111,6 +111,7 @@ async function resolveDriveTokenAsync(
     profileId,
     forceRefresh,
     fallbackToken: config?.gdriveAccessToken,
+    clientId: getDefaultGoogleClientId(),
   });
   if (fresh?.trim()) {
     if (config) {
@@ -161,7 +162,10 @@ async function fetchDriveWithRetry(
 ): Promise<Response> {
   let activeToken = token;
   if (attempt === 0 && !hasRetried401) {
-    const valid = await getValidGoogleAccessToken({ fallbackToken: token }).catch(() => null);
+    const valid = await getValidGoogleAccessToken({
+      fallbackToken: token,
+      clientId: getDefaultGoogleClientId(),
+    }).catch(() => null);
     if (valid?.trim()) {
       activeToken = valid.trim();
     }
@@ -178,7 +182,10 @@ async function fetchDriveWithRetry(
 
   if (res.status === 401) {
     if (!hasRetried401) {
-      const refreshed = await getValidGoogleAccessToken({ forceRefresh: true }).catch(() => null);
+      const refreshed = await getValidGoogleAccessToken({
+        forceRefresh: true,
+        clientId: getDefaultGoogleClientId(),
+      }).catch(() => null);
       if (refreshed?.trim()) {
         return fetchDriveWithRetry(url, refreshed.trim(), buildInit, attempt, true);
       }

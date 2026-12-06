@@ -5,9 +5,17 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 
-const GOOGLE_OAUTH_CLIENT_ID =
-  (process.env.VITE_GOOGLE_CLIENT_ID || '').trim() ||
+const GOOGLE_DESKTOP_CLIENT_ID =
+  '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
+const GOOGLE_WEB_CLIENT_ID =
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
+const GOOGLE_OAUTH_CLIENT_ID =
+  (process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
+  (process.env.VITE_GOOGLE_CLIENT_ID &&
+  process.env.VITE_GOOGLE_CLIENT_ID.trim() !== GOOGLE_WEB_CLIENT_ID
+    ? process.env.VITE_GOOGLE_CLIENT_ID.trim()
+    : '') ||
+  GOOGLE_DESKTOP_CLIENT_ID;
 const DEFAULT_DROPBOX_APP_KEY = process.env.VITE_DROPBOX_APP_KEY || '2rxfky8uqdoqubv';
 const DROPBOX_OAUTH_PORT = 42813;
 const DROPBOX_OAUTH_CALLBACK_PATH = '/callback';
@@ -372,17 +380,24 @@ function readSecureGoogleSession(profileId) {
       const decryptedJson = safeStorage.decryptString(Buffer.from(entry.encryptedSession, 'base64'));
       const parsed = JSON.parse(decryptedJson);
       if (parsed && typeof parsed === 'object') {
+        const storedRefreshToken =
+          typeof parsed.refreshToken === 'string' ? parsed.refreshToken.trim() : '';
+        const storedClientId =
+          typeof parsed.clientId === 'string' && parsed.clientId.trim()
+            ? parsed.clientId.trim()
+            : '';
+        const normalizedClientId =
+          storedClientId && (storedClientId !== GOOGLE_WEB_CLIENT_ID || Boolean(storedRefreshToken))
+            ? storedClientId
+            : GOOGLE_OAUTH_CLIENT_ID;
         return {
-          refreshToken: typeof parsed.refreshToken === 'string' ? parsed.refreshToken.trim() : '',
+          refreshToken: storedRefreshToken,
           accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken.trim() : '',
           expiresAt:
             typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
               ? parsed.expiresAt
               : undefined,
-          clientId:
-            typeof parsed.clientId === 'string' && parsed.clientId.trim()
-              ? parsed.clientId.trim()
-              : GOOGLE_OAUTH_CLIENT_ID,
+          clientId: normalizedClientId,
           scopeMode: parsed.scopeMode === 'full' ? 'full' : 'backup',
           userEmail: typeof parsed.userEmail === 'string' ? parsed.userEmail.trim() : undefined,
           accountName: typeof parsed.accountName === 'string' ? parsed.accountName.trim() : undefined,
@@ -1433,9 +1448,15 @@ function runGenericOAuthCapture(options) {
     preferredPorts,
   } = options || {};
 
+  const trimmedClientId = typeof clientId === 'string' ? clientId.trim() : '';
   const resolvedClientId =
-    (typeof clientId === 'string' && clientId.trim()) ||
-    (provider === 'dropbox' ? DEFAULT_DROPBOX_APP_KEY : provider === 'gdrive' ? GOOGLE_OAUTH_CLIENT_ID : '');
+    provider === 'dropbox'
+      ? trimmedClientId || DEFAULT_DROPBOX_APP_KEY
+      : provider === 'gdrive'
+      ? trimmedClientId && trimmedClientId !== GOOGLE_WEB_CLIENT_ID
+        ? trimmedClientId
+        : GOOGLE_OAUTH_CLIENT_ID
+      : trimmedClientId;
   const resolvedPreferredPorts =
     Array.isArray(preferredPorts) && preferredPorts.length > 0
       ? preferredPorts
