@@ -13,6 +13,7 @@ import {
   GOOGLE_DESKTOP_CLIENT_ID,
   GOOGLE_DESKTOP_CLIENT_SECRET,
   GOOGLE_WEB_CLIENT_ID,
+  hasGoogleRefreshSession,
 } from '../../auth/directOAuth';
 
 export { GOOGLE_DESKTOP_CLIENT_ID, GOOGLE_DESKTOP_CLIENT_SECRET, GOOGLE_WEB_CLIENT_ID };
@@ -116,24 +117,33 @@ async function resolveDriveTokenAsync(
   forceRefresh = false
 ): Promise<string | null> {
   const profileId = resolveSyncProfileId(config);
-  const resolvedClientId = getDefaultGoogleClientId();
-  const fresh = await getValidGoogleAccessToken({
-    profileId,
-    forceRefresh,
-    fallbackToken: config?.gdriveAccessToken,
-    clientId: resolvedClientId,
-    clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
-  });
-  if (fresh?.trim()) {
-    if (config) {
-      config.gdriveAccessToken = fresh.trim();
+  if (hasGoogleRefreshSession(profileId)) {
+    const resolvedClientId = getDefaultGoogleClientId();
+    const fresh = await getValidGoogleAccessToken({
+      profileId,
+      forceRefresh,
+      clientId: resolvedClientId,
+      clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
+    });
+    if (fresh?.trim()) {
+      if (config) {
+        config.gdriveAccessToken = fresh.trim();
+      }
+      return fresh.trim();
     }
-    return fresh.trim();
   }
+
   if (!forceRefresh) {
+    if (isGoogleDriveTokenExpired(profileId)) {
+      return null;
+    }
     const activeToken = getGoogleDriveAccessToken('backup', profileId);
-    if (activeToken) return activeToken;
-    if (isGoogleDriveTokenExpired(profileId)) return null;
+    if (activeToken) {
+      if (config) {
+        config.gdriveAccessToken = activeToken;
+      }
+      return activeToken;
+    }
     return config?.gdriveAccessToken?.trim() || null;
   }
   return null;
@@ -172,7 +182,7 @@ async function fetchDriveWithRetry(
   hasRetried401 = false
 ): Promise<Response> {
   let activeToken = token;
-  if (attempt === 0 && !hasRetried401) {
+  if (attempt === 0 && !hasRetried401 && hasGoogleRefreshSession()) {
     const resolvedClientId = getDefaultGoogleClientId();
     const valid = await getValidGoogleAccessToken({
       fallbackToken: token,
@@ -194,7 +204,7 @@ async function fetchDriveWithRetry(
   });
 
   if (res.status === 401) {
-    if (!hasRetried401) {
+    if (!hasRetried401 && hasGoogleRefreshSession()) {
       const resolvedClientId = getDefaultGoogleClientId();
       const refreshed = await getValidGoogleAccessToken({
         forceRefresh: true,

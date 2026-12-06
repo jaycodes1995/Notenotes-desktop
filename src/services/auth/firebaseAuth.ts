@@ -29,6 +29,8 @@ import {
 import {
   clearPersistedOAuthToken,
   ensureFreshGoogleAccessToken,
+  getDefaultGoogleClientId,
+  getGoogleDesktopClientSecret,
   getPersistedOAuthRecord,
   getValidGoogleAccessToken,
   hasGoogleRefreshSession,
@@ -110,10 +112,13 @@ export function scheduleLazyFirestoreInit(): void {
 }
 
 const PROFILE_GDRIVE_TOKEN_KEY = 'gdrive_token';
+export const GDRIVE_FLAT_TOKEN_KEY = 'notenotes_gdrive_token';
+export const GDRIVE_FLAT_TOKEN_EXP_KEY = 'notenotes_gdrive_token_exp';
+export const GDRIVE_FLAT_USER_KEY = 'notenotes_gdrive_user';
 const DRIVE_TOKEN_TTL_MS = 55 * 60 * 1000;
 export const GDRIVE_AUTH_EVENT = 'notenotes:gdrive-auth-changed';
 export const GDRIVE_EXPIRED_MESSAGE =
-  'Google Drive session expired — click Reconnect Google Drive to resume sync';
+  'Session expired (1h) — Reconnect Google Drive';
 
 export type DriveScopeMode = 'backup' | 'full';
 export const GOOGLE_DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
@@ -243,6 +248,34 @@ function readProfileDriveTokenRecord(profileId = getActiveProfileId()): Persiste
   return null;
 }
 
+function syncFlatDriveStorageKeys(
+  profileId: string,
+  token: string | null,
+  expiresAt?: number,
+  email?: string | null
+): void {
+  if (typeof window === 'undefined') return;
+  if (profileId !== getActiveProfileId()) return;
+  try {
+    if (token) {
+      window.localStorage.setItem(GDRIVE_FLAT_TOKEN_KEY, token);
+      window.localStorage.setItem(
+        GDRIVE_FLAT_TOKEN_EXP_KEY,
+        String(expiresAt && expiresAt > 0 ? expiresAt : Date.now() + DRIVE_TOKEN_TTL_MS)
+      );
+      if (email) {
+        window.localStorage.setItem(GDRIVE_FLAT_USER_KEY, email);
+      }
+    } else {
+      window.localStorage.removeItem(GDRIVE_FLAT_TOKEN_KEY);
+      window.localStorage.removeItem(GDRIVE_FLAT_TOKEN_EXP_KEY);
+      window.localStorage.removeItem(GDRIVE_FLAT_USER_KEY);
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 function persistDriveToken(
   token: string | null,
   scopeMode: DriveScopeMode | null = 'backup',
@@ -256,19 +289,22 @@ function persistDriveToken(
       typeof explicitExpiresAt === 'number' && Number.isFinite(explicitExpiresAt) && explicitExpiresAt > 0
         ? explicitExpiresAt
         : Date.now() + DRIVE_TOKEN_TTL_MS;
+    const resolvedEmail = email ?? prev?.email ?? auth.currentUser?.email ?? null;
     const record: PersistedDriveTokenRecord = {
       accessToken: token,
       expiresAt: resolvedExpiresAt,
       scopeMode: scopeMode || prev?.scopeMode || 'backup',
-      email: email ?? prev?.email ?? auth.currentUser?.email ?? null,
+      email: resolvedEmail,
       expired: false,
       updatedAt: Date.now(),
     };
     driveTokenCache.set(profileId, record);
     writeProfileLocalStorage(profileId, PROFILE_GDRIVE_TOKEN_KEY, JSON.stringify(record));
+    syncFlatDriveStorageKeys(profileId, token, resolvedExpiresAt, resolvedEmail);
   } else {
     driveTokenCache.delete(profileId);
     removeProfileLocalStorage(profileId, PROFILE_GDRIVE_TOKEN_KEY);
+    syncFlatDriveStorageKeys(profileId, null);
   }
   notifyDriveAuthChanged(profileId);
 }
@@ -317,6 +353,7 @@ export function markGoogleDriveTokenExpired(profileId = getActiveProfileId()): v
   };
   driveTokenCache.set(profileId, record);
   writeProfileLocalStorage(profileId, PROFILE_GDRIVE_TOKEN_KEY, JSON.stringify(record));
+  syncFlatDriveStorageKeys(profileId, null);
   notifyDriveAuthChanged(profileId);
 }
 
@@ -428,7 +465,19 @@ export interface GoogleAuthSession {
 interface ElectronBridge {
   isElectron?: boolean;
   oauthCapture?: (options: unknown) => Promise<unknown>;
-  googleSignIn?: (scopes: string[]) => Promise<{ idToken: string; accessToken: string | null }>;
+  googleSignIn?: (
+    input:
+      | string[]
+      | {
+          scopes: string[];
+          firebaseConfig: {
+            apiKey: string;
+            authDomain: string;
+            projectId?: string;
+            appId?: string;
+          };
+        }
+  ) => Promise<{ idToken: string; accessToken: string | null; email?: string | null }>;
   openExternal?: (url: string) => Promise<void>;
   getAppVersion?: () => Promise<string>;
 }
@@ -468,15 +517,15 @@ function buildGoogleAuthProvider(
 }
 
 /**
- * Unified Google Sign-In for NoteNotes Desktop & Web.
- * - Electron Desktop: uses OAuth2 PKCE + loopback (`http://localhost:42813/callback`) with
- *   `access_type=offline` & `prompt=consent`, storing `refresh_token` encrypted in `safeStorage`.
- * - Web Preview: falls back to Firebase `signInWithPopup`.
+ * Primary Option: Quick Sign-In with Google (Firebase Auth, Zero Setup).
+ * - Web / AI Studio Preview: calls Firebase `signInWithPopup` directly.
+ * - Compiled Windows `.exe`: runs Firebase `signInWithPopup` via localhost in system browser
+ *   and restores session with `signInWithCredential` — zero `client_secret` required.
  */
-export async function signInWithGoogle(
-  includeDriveScopes = true,
+export async function signInWithGoogleQuickFirebase(
   scopeMode: DriveScopeMode = 'backup',
-  profileId = getActiveProfileId()
+  profileId = getActiveProfileId(),
+  includeDriveScopes = true
 ): Promise<GoogleAuthSession> {
   const scopes = includeDriveScopes
     ? scopeMode === 'full'
@@ -484,56 +533,48 @@ export async function signInWithGoogle(
       : [GOOGLE_DRIVE_FILE_SCOPE]
     : [];
 
+  // Switch cleanly to 1-hour Firebase mode for this profile so stale PKCE refresh state won't conflict
+  clearPersistedOAuthToken('gdrive', profileId);
+
   if (isElectronDesktop()) {
     const bridge = getElectronBridge();
-    if (bridge?.oauthCapture) {
-      const oauthRes = await launchDirectOAuthFlow({
-        provider: 'gdrive',
-        driveScopeMode: scopeMode,
-        profileId,
-      });
-
-      let firebaseUser: User | null = auth.currentUser;
-      if (oauthRes.idToken) {
-        try {
-          const credential = GoogleAuthProvider.credential(oauthRes.idToken, oauthRes.accessToken);
-          const result = await signInWithCredential(auth, credential);
-          firebaseUser = result.user;
-        } catch {
-          // Non-fatal: Drive PKCE session + safeStorage refresh token works independently
-        }
-      }
-
-      const resolvedEmail = firebaseUser?.email || oauthRes.accountEmail || null;
-      if (oauthRes.accessToken) {
-        persistDriveToken(
-          oauthRes.accessToken,
-          oauthRes.scopeMode || scopeMode,
-          profileId,
-          resolvedEmail,
-          oauthRes.expiresAt
-        );
-      }
-
-      return {
-        user: firebaseUser || buildFallbackElectronUser(resolvedEmail, profileId),
-        driveAccessToken: oauthRes.accessToken,
-      };
-    }
-
     if (!bridge?.googleSignIn) {
       throw new Error('Electron Google Sign-In bridge is unavailable.');
     }
-    const { idToken, accessToken } = await bridge.googleSignIn(scopes);
-    const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
-    const result = await signInWithCredential(auth, credential);
+    const { idToken, accessToken, email } = await bridge.googleSignIn({
+      scopes,
+      firebaseConfig: {
+        apiKey: firebaseConfig.apiKey,
+        authDomain: firebaseConfig.authDomain,
+        projectId: firebaseConfig.projectId,
+        appId: firebaseConfig.appId,
+      },
+    });
 
+    let firebaseUser: User | null = auth.currentUser;
+    if (idToken) {
+      try {
+        const credential = GoogleAuthProvider.credential(idToken, accessToken ?? undefined);
+        const result = await signInWithCredential(auth, credential);
+        firebaseUser = result.user;
+      } catch {
+        // Non-fatal if accessToken was already returned directly
+      }
+    }
+
+    const resolvedEmail = firebaseUser?.email || email || null;
     if (accessToken) {
-      persistDriveToken(accessToken, scopeMode, profileId, result.user.email);
+      persistDriveToken(
+        accessToken,
+        scopeMode,
+        profileId,
+        resolvedEmail,
+        Date.now() + DRIVE_TOKEN_TTL_MS
+      );
     }
 
     return {
-      user: result.user,
+      user: firebaseUser || buildFallbackElectronUser(resolvedEmail, profileId),
       driveAccessToken: accessToken,
     };
   }
@@ -544,7 +585,13 @@ export async function signInWithGoogle(
   const driveAccessToken = credential?.accessToken ?? null;
 
   if (driveAccessToken) {
-    persistDriveToken(driveAccessToken, scopeMode, profileId, result.user.email);
+    persistDriveToken(
+      driveAccessToken,
+      scopeMode,
+      profileId,
+      result.user.email,
+      Date.now() + DRIVE_TOKEN_TTL_MS
+    );
   }
 
   return {
@@ -554,9 +601,72 @@ export async function signInWithGoogle(
 }
 
 /**
+ * Secondary Option: Offline Auto-Refresh Sync (Desktop OAuth2 PKCE + Electron safeStorage).
+ * Uses `http://localhost:42813/callback` PKCE loopback with `client_id` + `client_secret`
+ * so `refresh_token` persists permanently across restarts and 1-hour token windows.
+ */
+export async function signInWithGoogleOfflineOAuth(
+  scopeMode: DriveScopeMode = 'backup',
+  profileId = getActiveProfileId()
+): Promise<GoogleAuthSession> {
+  const oauthRes = await launchDirectOAuthFlow({
+    provider: 'gdrive',
+    driveScopeMode: scopeMode,
+    profileId,
+  });
+
+  let firebaseUser: User | null = auth.currentUser;
+  if (oauthRes.idToken) {
+    try {
+      const credential = GoogleAuthProvider.credential(oauthRes.idToken, oauthRes.accessToken);
+      const result = await signInWithCredential(auth, credential);
+      firebaseUser = result.user;
+    } catch {
+      // Non-fatal: Drive PKCE session + safeStorage refresh token works independently
+    }
+  }
+
+  const resolvedEmail = firebaseUser?.email || oauthRes.accountEmail || null;
+  if (oauthRes.accessToken) {
+    persistDriveToken(
+      oauthRes.accessToken,
+      oauthRes.scopeMode || scopeMode,
+      profileId,
+      resolvedEmail,
+      oauthRes.expiresAt
+    );
+  }
+
+  return {
+    user: firebaseUser || buildFallbackElectronUser(resolvedEmail, profileId),
+    driveAccessToken: oauthRes.accessToken,
+  };
+}
+
+/**
+ * Unified Google Sign-In entry point:
+ * Uses Offline Auto-Refresh OAuth2 when Electron Desktop has a configured Desktop Client Secret,
+ * otherwise uses Quick Firebase Sign-In (`signInWithGoogleQuickFirebase`) with zero secret setup.
+ */
+export async function signInWithGoogle(
+  includeDriveScopes = true,
+  scopeMode: DriveScopeMode = 'backup',
+  profileId = getActiveProfileId()
+): Promise<GoogleAuthSession> {
+  if (isElectronDesktop() && includeDriveScopes) {
+    const resolvedDesktopId = getDefaultGoogleClientId(true);
+    const hasDesktopSecret = Boolean(getGoogleDesktopClientSecret(resolvedDesktopId));
+    if (hasDesktopSecret) {
+      return signInWithGoogleOfflineOAuth(scopeMode, profileId);
+    }
+  }
+  return signInWithGoogleQuickFirebase(scopeMode, profileId, includeDriveScopes);
+}
+
+/**
  * Refreshes a Google Drive OAuth access token silently via Electron `safeStorage`
- * `refresh_token` first, or falls back to interactive sign-in if no refresh token exists
- * or scope needs to be upgraded to `'full'`.
+ * `refresh_token` when using Offline Auto-Refresh mode, or runs quick Firebase
+ * popup reconnect when using the 1-hour Firebase session mode.
  */
 export async function reconnectGoogleDriveSession(
   profileId = getActiveProfileId(),
@@ -583,12 +693,13 @@ export async function reconnectGoogleDriveSession(
           driveAccessToken: refreshedToken,
         };
       }
+      return signInWithGoogleOfflineOAuth(scopeMode, profileId);
     }
-    return signInWithGoogle(true, scopeMode, profileId);
+    return signInWithGoogleQuickFirebase(scopeMode, profileId, true);
   }
 
   if (!auth.currentUser) {
-    return signInWithGoogle(true, scopeMode, profileId);
+    return signInWithGoogleQuickFirebase(scopeMode, profileId, true);
   }
 
   const provider = buildGoogleAuthProvider(true, scopeMode);
@@ -597,7 +708,13 @@ export async function reconnectGoogleDriveSession(
     const credential = GoogleAuthProvider.credentialFromResult(result);
     const driveAccessToken = credential?.accessToken ?? null;
     if (driveAccessToken) {
-      persistDriveToken(driveAccessToken, scopeMode, profileId, result.user.email);
+      persistDriveToken(
+        driveAccessToken,
+        scopeMode,
+        profileId,
+        result.user.email,
+        Date.now() + DRIVE_TOKEN_TTL_MS
+      );
     }
     return {
       user: result.user,
@@ -610,7 +727,7 @@ export async function reconnectGoogleDriveSession(
       code === 'auth/credential-already-in-use' ||
       code === 'auth/requires-recent-login'
     ) {
-      return signInWithGoogle(true, scopeMode, profileId);
+      return signInWithGoogleQuickFirebase(scopeMode, profileId, true);
     }
     throw err;
   }

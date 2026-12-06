@@ -114,6 +114,37 @@ export function hasBuiltInGoogleDesktopSecret(): boolean {
   return Boolean(GOOGLE_DESKTOP_CLIENT_SECRET);
 }
 
+export function parseGoogleInstalledClientJson(rawJson: string): {
+  clientId: string;
+  clientSecret: string;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error('Selected file is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Invalid Google OAuth client JSON structure.');
+  }
+  const obj = parsed as {
+    installed?: { client_id?: unknown; client_secret?: unknown };
+    web?: { client_id?: unknown; client_secret?: unknown };
+    client_id?: unknown;
+    client_secret?: unknown;
+  };
+  const section = obj.installed || obj.web || obj;
+  const clientId = typeof section.client_id === 'string' ? section.client_id.trim() : '';
+  const clientSecret =
+    typeof section.client_secret === 'string' ? section.client_secret.trim() : '';
+  if (!clientId || !clientSecret) {
+    throw new Error(
+      'Could not find installed.client_id and installed.client_secret in that JSON file. Choose a Desktop app client_secret_*.json downloaded from Google Cloud Console.'
+    );
+  }
+  return { clientId, clientSecret };
+}
+
 export function isElectronOAuthRuntime(): boolean {
   if (typeof window === 'undefined') return false;
   const bridge = (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI;

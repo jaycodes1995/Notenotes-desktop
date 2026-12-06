@@ -1085,12 +1085,14 @@ function syncQuickNoteGlobalShortcut() {
   }
 }
 
-function buildOAuthCallbackHtml(port) {
+function buildFirebaseQuickAuthPageHtml(port, firebaseConfig, scopes) {
+  const safeConfigJson = JSON.stringify(firebaseConfig || {}).replace(/</g, '\\u003c');
+  const safeScopesJson = JSON.stringify(Array.isArray(scopes) ? scopes : []).replace(/</g, '\\u003c');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <title>NoteNotes Sign-In</title>
+  <title>NoteNotes — Quick Sign-In with Google</title>
   <style>
     body {
       margin: 0;
@@ -1107,57 +1109,111 @@ function buildOAuthCallbackHtml(port) {
       border: 1px solid #27272a;
       border-radius: 14px;
       padding: 28px 32px;
-      max-width: 420px;
+      max-width: 440px;
+      width: 90%;
       text-align: center;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
     }
     h2 { margin: 0 0 10px; font-size: 20px; color: #22d3ee; }
-    p { margin: 0; font-size: 14px; line-height: 1.5; color: #a1a1aa; }
+    p { margin: 0 0 18px; font-size: 14px; line-height: 1.5; color: #a1a1aa; }
+    button {
+      background: #0891b2;
+      color: #ffffff;
+      border: 0;
+      border-radius: 10px;
+      padding: 11px 20px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: #06b6d4; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
   </style>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
 </head>
 <body>
   <div class="card">
-    <h2 id="title">Completing Google Sign-In...</h2>
-    <p id="message">Sending authentication response back to NoteNotes.</p>
+    <h2 id="title">Quick Sign-In with Google</h2>
+    <p id="message">Click below to open the Google account selector for your 1-hour NoteNotes Drive session.</p>
+    <button id="continueBtn" type="button">Continue with Google</button>
   </div>
   <script>
     (function () {
       var titleEl = document.getElementById('title');
       var msgEl = document.getElementById('message');
-      try {
-        var hashParams = new URLSearchParams(window.location.hash ? window.location.hash.slice(1) : '');
-        var queryParams = new URLSearchParams(window.location.search || '');
-        var payload = {
-          idToken: hashParams.get('id_token') || queryParams.get('id_token') || '',
-          accessToken: hashParams.get('access_token') || queryParams.get('access_token') || '',
-          error: hashParams.get('error') || queryParams.get('error') || '',
-          errorDescription: hashParams.get('error_description') || queryParams.get('error_description') || ''
-        };
-        fetch('http://localhost:${port}/callback', {
+      var btnEl = document.getElementById('continueBtn');
+      var fbConfig = ${safeConfigJson};
+      var requestedScopes = ${safeScopesJson};
+
+      function postBack(payload) {
+        return fetch('/callback', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
-        })
-          .then(function (res) {
-            if (!res.ok) throw new Error('Callback rejected with HTTP ' + res.status);
-            if (payload.error || !payload.idToken) {
+        });
+      }
+
+      try {
+        if (!window.firebase || !fbConfig || !fbConfig.apiKey || !fbConfig.authDomain) {
+          throw new Error('Firebase configuration missing for Quick Google Sign-In.');
+        }
+        if (!firebase.apps.length) {
+          firebase.initializeApp(fbConfig);
+        }
+        var provider = new firebase.auth.GoogleAuthProvider();
+        requestedScopes.forEach(function (scope) {
+          if (scope) provider.addScope(scope);
+        });
+        provider.setCustomParameters({ prompt: 'select_account' });
+
+        var runPopup = function () {
+          btnEl.disabled = true;
+          titleEl.textContent = 'Signing in with Google...';
+          titleEl.style.color = '#22d3ee';
+          msgEl.textContent = 'Complete sign-in in the Google popup window.';
+          firebase.auth().signInWithPopup(provider)
+            .then(function (result) {
+              var cred = result && result.credential ? result.credential : {};
+              var payload = {
+                idToken: cred.idToken || '',
+                accessToken: cred.accessToken || '',
+                email: (result && result.user && result.user.email) || ''
+              };
+              if (!payload.accessToken && !payload.idToken) {
+                throw new Error('Google did not return an access token.');
+              }
+              return postBack(payload).then(function (res) {
+                if (!res.ok) throw new Error('Callback rejected with HTTP ' + res.status);
+                titleEl.textContent = 'Signed in to NoteNotes';
+                titleEl.style.color = '#34d399';
+                msgEl.textContent = 'Connected! You can close this browser tab and return to NoteNotes.';
+                btnEl.style.display = 'none';
+              });
+            })
+            .catch(function (err) {
+              btnEl.disabled = false;
+              var code = err && err.code ? String(err.code) : '';
+              if (code === 'auth/popup-blocked') {
+                titleEl.textContent = 'Click Continue to Sign In';
+                titleEl.style.color = '#fbbf24';
+                msgEl.textContent = 'Your browser blocked the automatic popup. Click Continue with Google below.';
+                return;
+              }
               titleEl.textContent = 'Google Sign-In Failed';
               titleEl.style.color = '#f87171';
-              msgEl.textContent = payload.errorDescription || payload.error || 'Missing ID token.';
-            } else {
-              titleEl.textContent = 'Signed in to NoteNotes';
-              msgEl.textContent = 'You can close this browser tab and return to the app.';
-            }
-          })
-          .catch(function (err) {
-            titleEl.textContent = 'Sign-In Callback Error';
-            titleEl.style.color = '#f87171';
-            msgEl.textContent = err && err.message ? err.message : 'Could not communicate with NoteNotes.';
-          });
+              msgEl.textContent = (err && err.message) ? err.message : 'Google sign-in failed.';
+              postBack({ error: code || 'sign_in_failed', errorDescription: msgEl.textContent }).catch(function () {});
+            });
+        };
+
+        btnEl.addEventListener('click', runPopup);
+        setTimeout(runPopup, 150);
       } catch (err) {
-        titleEl.textContent = 'Sign-In Error';
+        btnEl.disabled = false;
+        titleEl.textContent = 'Sign-In Setup Error';
         titleEl.style.color = '#f87171';
-        msgEl.textContent = err && err.message ? err.message : 'Unexpected browser callback error.';
+        msgEl.textContent = err && err.message ? err.message : 'Unexpected browser sign-in error.';
       }
     })();
   </script>
@@ -1165,7 +1221,10 @@ function buildOAuthCallbackHtml(port) {
 </html>`;
 }
 
-function runGoogleOAuthFlow(rawScopes) {
+function runGoogleOAuthFlow(rawInput) {
+  const isLegacyArray = Array.isArray(rawInput);
+  const rawScopes = isLegacyArray ? rawInput : rawInput && rawInput.scopes;
+  const firebaseConfig = !isLegacyArray && rawInput && rawInput.firebaseConfig ? rawInput.firebaseConfig : null;
   const scopes = Array.isArray(rawScopes)
     ? rawScopes.filter((s) => typeof s === 'string' && s.trim().length > 0).map((s) => s.trim())
     : [];
@@ -1184,7 +1243,7 @@ function runGoogleOAuthFlow(rawScopes) {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
         });
-        res.end(buildOAuthCallbackHtml(activePort));
+        res.end(buildFirebaseQuickAuthPageHtml(activePort, firebaseConfig, scopes));
         return;
       }
 
@@ -1221,18 +1280,19 @@ function runGoogleOAuthFlow(rawScopes) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true }));
 
-          if (parsed.error || !parsed.idToken) {
+          if (parsed.error || (!parsed.idToken && !parsed.accessToken)) {
             const msg =
               parsed.errorDescription ||
               parsed.error ||
-              'Missing ID token from Google sign-in.';
+              'Missing authentication token from Google sign-in.';
             finishWithError(new Error(msg));
             return;
           }
 
           finishWithSuccess({
-            idToken: parsed.idToken,
+            idToken: parsed.idToken || '',
             accessToken: parsed.accessToken || null,
+            email: typeof parsed.email === 'string' ? parsed.email : null,
           });
         });
         return;
@@ -1248,6 +1308,9 @@ function runGoogleOAuthFlow(rawScopes) {
         timeoutId = null;
       }
       try {
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
         server.close();
       } catch {
         // Ignore server close errors
@@ -1284,23 +1347,13 @@ function runGoogleOAuthFlow(rawScopes) {
       }
 
       const port = address.port;
-      const redirectUri = `http://localhost:${port}`;
-      const nonce = crypto.randomUUID();
-      const allScopes = ['openid', 'email', 'profile', ...scopes].join(' ');
-
-      const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
-      authUrl.searchParams.set('client_id', GOOGLE_OAUTH_CLIENT_ID);
-      authUrl.searchParams.set('redirect_uri', redirectUri);
-      authUrl.searchParams.set('response_type', 'id_token token');
-      authUrl.searchParams.set('scope', allScopes);
-      authUrl.searchParams.set('nonce', nonce);
-      authUrl.searchParams.set('prompt', 'consent');
+      const localAuthUrl = `http://localhost:${port}`;
 
       timeoutId = setTimeout(() => {
         finishWithError(new Error('Google sign-in timed out after 3 minutes. Please try again.'));
       }, 3 * 60 * 1000);
 
-      shell.openExternal(authUrl.toString()).catch((err) => {
+      shell.openExternal(localAuthUrl).catch((err) => {
         finishWithError(err);
       });
     });
