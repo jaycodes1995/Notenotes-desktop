@@ -164,6 +164,77 @@ function findAllMarkdownTables(doc: Text): ParsedMarkdownTable[] {
   return tables;
 }
 
+const DEFAULT_TABLE_HEADER_RE = /^(Header|Column)\s*\d*$/i;
+const TABLE_IDLE_COMMIT_MS = 850;
+
+function selectAllCellContents(el: HTMLElement) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function getCellSelectionOffsets(cell: HTMLElement): { start: number; end: number } | null {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!cell.contains(range.startContainer) || !cell.contains(range.endContainer)) {
+    return null;
+  }
+  const preStart = document.createRange();
+  preStart.selectNodeContents(cell);
+  preStart.setEnd(range.startContainer, range.startOffset);
+  const start = preStart.toString().length;
+
+  const preEnd = document.createRange();
+  preEnd.selectNodeContents(cell);
+  preEnd.setEnd(range.endContainer, range.endOffset);
+  const end = preEnd.toString().length;
+  return { start, end };
+}
+
+function restoreCellSelectionOffsets(cell: HTMLElement, start: number, end: number) {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const sel = window.getSelection();
+  if (!sel) return;
+
+  const totalLen = (cell.textContent || '').length;
+  const targetStart = Math.max(0, Math.min(start, totalLen));
+  const targetEnd = Math.max(targetStart, Math.min(end, totalLen));
+
+  const findNodeAtOffset = (offset: number): { node: Node; offset: number } => {
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    let remaining = offset;
+    let lastText: Node | null = null;
+    let current = walker.nextNode();
+    while (current) {
+      lastText = current;
+      const len = current.nodeValue ? current.nodeValue.length : 0;
+      if (remaining <= len) {
+        return { node: current, offset: remaining };
+      }
+      remaining -= len;
+      current = walker.nextNode();
+    }
+    if (lastText) {
+      return { node: lastText, offset: lastText.nodeValue ? lastText.nodeValue.length : 0 };
+    }
+    return { node: cell, offset: 0 };
+  };
+
+  const startPos = findNodeAtOffset(targetStart);
+  const endPos = findNodeAtOffset(targetEnd);
+  const range = document.createRange();
+  range.setStart(startPos.node, startPos.offset);
+  range.setEnd(endPos.node, endPos.offset);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
 interface TableWidgetCtx {
   view: EditorView;
   from: number;
@@ -173,7 +244,7 @@ interface TableWidgetCtx {
   rows: string[][];
   activeRow: number; // -1 for header, >=0 for body row
   activeCol: number;
-  pendingFocus: { row: number; col: number } | null;
+  pendingFocus: { row: number; col: number; start?: number; end?: number } | null;
   tableHost: HTMLDivElement;
   toolbarEl: HTMLDivElement;
   commitTimer?: ReturnType<typeof setTimeout> | null;
@@ -182,6 +253,23 @@ interface TableWidgetCtx {
     alignments: TableAlign[];
     rows: string[][];
   } | null;
+  destroyed?: boolean;
+}
+
+export function flushActiveTableWidgets(root?: HTMLElement | null) {
+  if (typeof document === 'undefined') return;
+  const scope = root || document;
+  const widgets = scope.querySelectorAll<HTMLElement>('.cm-nn-table-widget');
+  widgets.forEach(widgetEl => {
+    const flushFn = (widgetEl as unknown as { __nnFlushTable?: () => void }).__nnFlushTable;
+    if (flushFn) {
+      try {
+        flushFn();
+      } catch {
+        // Ignore teardown flush errors
+      }
+    }
+  });
 }
 
 class InteractiveTableWidget extends WidgetType {
@@ -208,26 +296,49 @@ class InteractiveTableWidget extends WidgetType {
     (dom as unknown as { __nnTableCtx?: TableWidgetCtx }).__nnTableCtx = ctx;
   }
 
-  private flushPendingTableCommit(ctx: TableWidgetCtx) {
+  private syncContextFromActiveCell(dom: HTMLElement, ctx: TableWidgetCtx) {
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    if (!activeEl || !dom.contains(activeEl)) return;
+    const cell = activeEl.closest<HTMLElement>('[data-nn-row][data-nn-col]');
+    if (!cell || !dom.contains(cell)) return;
+    const r = Number(cell.getAttribute('data-nn-row'));
+    const c = Number(cell.getAttribute('data-nn-col'));
+    if (!Number.isFinite(r) || !Number.isFinite(c)) return;
+    const cleanVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
+    if (r === -1 && c >= 0 && c < ctx.headers.length) {
+      ctx.headers[c] = cleanVal;
+    } else if (r >= 0 && r < ctx.rows.length && c >= 0 && c < ctx.headers.length) {
+      ctx.rows[r][c] = cleanVal;
+    }
+  }
+
+  private flushPendingTableCommit(dom: HTMLElement, ctx: TableWidgetCtx) {
     if (ctx.commitTimer) {
       clearTimeout(ctx.commitTimer);
       ctx.commitTimer = null;
     }
+    if (ctx.destroyed) {
+      ctx.pendingCommit = null;
+      return;
+    }
+    this.syncContextFromActiveCell(dom, ctx);
     if (ctx.pendingCommit) {
       const { headers, alignments, rows } = ctx.pendingCommit;
       ctx.pendingCommit = null;
-      this.commitTable(ctx, headers, alignments, rows);
+      this.commitTable(dom, ctx, headers, alignments, rows);
     }
   }
 
   private queueCommitTable(
+    dom: HTMLElement,
     ctx: TableWidgetCtx,
     nextHeaders: string[],
     nextAlignments: TableAlign[],
     nextRows: string[][],
-    delayMs = 350
+    delayMs = TABLE_IDLE_COMMIT_MS
   ) {
-    if (ctx.view.state.readOnly) return;
+    if (ctx.view.state.readOnly || ctx.destroyed) return;
     ctx.pendingCommit = {
       headers: nextHeaders,
       alignments: nextAlignments,
@@ -238,43 +349,85 @@ class InteractiveTableWidget extends WidgetType {
     }
     ctx.commitTimer = setTimeout(() => {
       ctx.commitTimer = null;
+      if (ctx.destroyed) {
+        ctx.pendingCommit = null;
+        return;
+      }
       if (ctx.pendingCommit) {
         const { headers, alignments, rows } = ctx.pendingCommit;
         ctx.pendingCommit = null;
-        this.commitTable(ctx, headers, alignments, rows);
+        this.commitTable(dom, ctx, headers, alignments, rows);
       }
     }, delayMs);
   }
 
   private commitTable(
+    dom: HTMLElement,
     ctx: TableWidgetCtx,
     nextHeaders: string[],
     nextAlignments: TableAlign[],
     nextRows: string[][]
   ) {
-    if (ctx.view.state.readOnly) return;
+    if (ctx.view.state.readOnly || ctx.destroyed) return;
     const nextMarkdown = serializeGfmTable(nextHeaders, nextAlignments, nextRows);
-    const currentSlice = ctx.view.state.sliceDoc(ctx.from, ctx.to);
+    const docLen = ctx.view.state.doc.length;
+    const prevFrom = Math.max(0, Math.min(ctx.from, docLen));
+    const prevTo = Math.max(prevFrom, Math.min(ctx.to, docLen));
+    const currentSlice = ctx.view.state.sliceDoc(prevFrom, prevTo);
     if (currentSlice === nextMarkdown) return;
 
-    ctx.headers = nextHeaders;
-    ctx.alignments = nextAlignments;
-    ctx.rows = nextRows;
+    // Preserve active cell index & exact caret offsets across any CodeMirror update
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    let preservedFocus: { row: number; col: number; start: number; end: number } | null = null;
+    if (!ctx.pendingFocus && activeEl && dom.contains(activeEl)) {
+      const activeCell = activeEl.closest<HTMLElement>('[data-nn-row][data-nn-col]');
+      if (activeCell && dom.contains(activeCell)) {
+        const r = Number(activeCell.getAttribute('data-nn-row'));
+        const c = Number(activeCell.getAttribute('data-nn-col'));
+        const offsets = getCellSelectionOffsets(activeCell);
+        if (Number.isFinite(r) && Number.isFinite(c) && offsets) {
+          preservedFocus = { row: r, col: c, start: offsets.start, end: offsets.end };
+        }
+      }
+    }
 
-    const prevFrom = ctx.from;
-    const prevTo = ctx.to;
+    ctx.headers = nextHeaders.slice();
+    ctx.alignments = nextAlignments.slice();
+    ctx.rows = nextRows.map(r => [...r]);
+    ctx.from = prevFrom;
     ctx.to = prevFrom + nextMarkdown.length;
 
     ctx.view.dispatch({
       changes: { from: prevFrom, to: prevTo, insert: nextMarkdown },
     });
+
+    // If CodeMirror or DOM reconciliation moved focus/selection away from the active cell, restore exact caret offset
+    if (preservedFocus && dom.isConnected) {
+      const targetCell = dom.querySelector<HTMLElement>(
+        `[data-nn-row="${preservedFocus.row}"][data-nn-col="${preservedFocus.col}"]`
+      );
+      if (targetCell) {
+        const currentOffsets =
+          document.activeElement === targetCell ? getCellSelectionOffsets(targetCell) : null;
+        if (
+          document.activeElement !== targetCell ||
+          !currentOffsets ||
+          currentOffsets.start !== preservedFocus.start ||
+          currentOffsets.end !== preservedFocus.end
+        ) {
+          targetCell.focus({ preventScroll: true });
+          restoreCellSelectionOffsets(targetCell, preservedFocus.start, preservedFocus.end);
+        }
+      }
+    }
   }
 
   private deleteTable(ctx: TableWidgetCtx) {
     if (ctx.view.state.readOnly) return;
     const doc = ctx.view.state.doc;
-    let delFrom = ctx.from;
-    let delTo = ctx.to;
+    let delFrom = Math.max(0, Math.min(ctx.from, doc.length));
+    let delTo = Math.max(delFrom, Math.min(ctx.to, doc.length));
 
     if (delTo < doc.length && doc.sliceString(delTo, delTo + 1) === '\n') {
       delTo += 1;
@@ -304,6 +457,11 @@ class InteractiveTableWidget extends WidgetType {
     );
     if (!target) return;
     target.focus();
+    if (row === -1 && DEFAULT_TABLE_HEADER_RE.test((target.textContent || '').trim())) {
+      target.dataset.placeholderPristine = 'true';
+      selectAllCellContents(target);
+      return;
+    }
     if (placeAtEnd && typeof window !== 'undefined' && typeof document !== 'undefined') {
       const sel = window.getSelection();
       if (sel) {
@@ -375,15 +533,49 @@ class InteractiveTableWidget extends WidgetType {
       editable.focus();
     });
 
+    wrapperCell.addEventListener('mousedown', e => {
+      e.stopPropagation();
+      if (e.target === wrapperCell) {
+        e.preventDefault();
+        editable.focus();
+      }
+    });
+
     editable.addEventListener('focus', () => {
       ctx.activeRow = row;
       ctx.activeCol = col;
       dom.setAttribute('data-focused', 'true');
       this.updateToolbarState(ctx);
+      if (isHeader && DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
+        editable.dataset.placeholderPristine = 'true';
+        requestAnimationFrame(() => {
+          if (
+            typeof document !== 'undefined' &&
+            document.activeElement === editable &&
+            editable.dataset.placeholderPristine === 'true'
+          ) {
+            selectAllCellContents(editable);
+          }
+        });
+      } else {
+        delete editable.dataset.placeholderPristine;
+      }
+    });
+
+    editable.addEventListener('mouseup', e => {
+      e.stopPropagation();
+      if (
+        isHeader &&
+        editable.dataset.placeholderPristine === 'true' &&
+        DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())
+      ) {
+        selectAllCellContents(editable);
+      }
     });
 
     editable.addEventListener('blur', () => {
-      this.flushPendingTableCommit(ctx);
+      delete editable.dataset.placeholderPristine;
+      this.flushPendingTableCommit(dom, ctx);
       requestAnimationFrame(() => {
         if (!dom.contains(document.activeElement)) {
           dom.removeAttribute('data-focused');
@@ -395,8 +587,18 @@ class InteractiveTableWidget extends WidgetType {
       e.stopPropagation();
     });
 
+    editable.addEventListener('compositionstart', () => {
+      if (isHeader && editable.dataset.placeholderPristine === 'true') {
+        if (DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
+          editable.textContent = '';
+        }
+        delete editable.dataset.placeholderPristine;
+      }
+    });
+
     editable.addEventListener('input', () => {
       if (ctx.view.state.readOnly) return;
+      delete editable.dataset.placeholderPristine;
       const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
       const nextHeaders = [...ctx.headers];
       const nextRows = ctx.rows.map(r => [...r]);
@@ -405,12 +607,21 @@ class InteractiveTableWidget extends WidgetType {
       } else if (nextRows[row]) {
         nextRows[row][col] = cleanVal;
       }
-      this.queueCommitTable(ctx, nextHeaders, ctx.alignments, nextRows, 350);
+      ctx.headers = nextHeaders;
+      ctx.rows = nextRows;
+      this.syncCellImagePreviews(previewStrip, cleanVal);
+      this.queueCommitTable(dom, ctx, nextHeaders, ctx.alignments, nextRows, TABLE_IDLE_COMMIT_MS);
     });
 
     editable.addEventListener('paste', e => {
       e.preventDefault();
       e.stopPropagation();
+      if (isHeader && editable.dataset.placeholderPristine === 'true') {
+        if (DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
+          editable.textContent = '';
+        }
+        delete editable.dataset.placeholderPristine;
+      }
       const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r?\n/g, ' ');
       if (typeof document !== 'undefined') {
         document.execCommand('insertText', false, plain);
@@ -418,10 +629,16 @@ class InteractiveTableWidget extends WidgetType {
     });
 
     editable.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'Enter' || e.key === 's' || e.key === 'S')) {
+        this.flushPendingTableCommit(dom, ctx);
+        return;
+      }
+      e.stopPropagation();
+
       if (e.key === 'Tab') {
-        this.flushPendingTableCommit(ctx);
+        delete editable.dataset.placeholderPristine;
+        this.flushPendingTableCommit(dom, ctx);
         e.preventDefault();
-        e.stopPropagation();
         const cols = ctx.headers.length;
         const totalBodyRows = ctx.rows.length;
         if (e.shiftKey) {
@@ -448,7 +665,7 @@ class InteractiveTableWidget extends WidgetType {
               const newRow = Array.from({ length: cols }, () => '');
               const nextRows = [...ctx.rows.map(r => [...r]), newRow];
               ctx.pendingFocus = { row: nextRows.length - 1, col: 0 };
-              this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+              this.commitTable(dom, ctx, ctx.headers, ctx.alignments, nextRows);
             }
           }
         }
@@ -456,22 +673,23 @@ class InteractiveTableWidget extends WidgetType {
       }
 
       if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        this.flushPendingTableCommit(ctx);
+        delete editable.dataset.placeholderPristine;
+        this.flushPendingTableCommit(dom, ctx);
         e.preventDefault();
-        e.stopPropagation();
         if (ctx.view.state.readOnly) return;
         const insertIdx = row < 0 ? 0 : row + 1;
         const newRow = Array.from({ length: ctx.headers.length }, () => '');
         const nextRows = ctx.rows.map(r => [...r]);
         nextRows.splice(insertIdx, 0, newRow);
         ctx.pendingFocus = { row: insertIdx, col };
-        this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+        this.commitTable(dom, ctx, ctx.headers, ctx.alignments, nextRows);
         return;
       }
 
       if (e.key === 'Escape') {
+        delete editable.dataset.placeholderPristine;
+        this.flushPendingTableCommit(dom, ctx);
         e.preventDefault();
-        e.stopPropagation();
         const exitPos = Math.min(ctx.view.state.doc.length, ctx.to);
         ctx.view.focus();
         ctx.view.dispatch({ selection: { anchor: exitPos } });
@@ -479,8 +697,9 @@ class InteractiveTableWidget extends WidgetType {
       }
 
       if (e.key === 'ArrowUp' && row === -1) {
+        delete editable.dataset.placeholderPristine;
+        this.flushPendingTableCommit(dom, ctx);
         e.preventDefault();
-        e.stopPropagation();
         const exitPos = Math.max(0, ctx.from - 1);
         ctx.view.focus();
         ctx.view.dispatch({ selection: { anchor: exitPos } });
@@ -488,11 +707,38 @@ class InteractiveTableWidget extends WidgetType {
       }
 
       if (e.key === 'ArrowDown' && row === ctx.rows.length - 1) {
+        delete editable.dataset.placeholderPristine;
+        this.flushPendingTableCommit(dom, ctx);
         e.preventDefault();
-        e.stopPropagation();
         const afterPos = Math.min(ctx.view.state.doc.length, ctx.to + 1);
         ctx.view.focus();
         ctx.view.dispatch({ selection: { anchor: afterPos } });
+        return;
+      }
+
+      if (
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'End'
+      ) {
+        delete editable.dataset.placeholderPristine;
+        return;
+      }
+
+      if (
+        isHeader &&
+        editable.dataset.placeholderPristine === 'true' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key.length === 1
+      ) {
+        const currentText = (editable.textContent || '').trim();
+        if (DEFAULT_TABLE_HEADER_RE.test(currentText)) {
+          editable.textContent = '';
+        }
+        delete editable.dataset.placeholderPristine;
       }
     });
 
@@ -592,8 +838,16 @@ class InteractiveTableWidget extends WidgetType {
       pendingFocus: null,
       tableHost,
       toolbarEl,
+      destroyed: false,
     };
     this.setCtx(dom, ctx);
+    (dom as unknown as { __nnFlushTable?: () => void }).__nnFlushTable = () => {
+      this.flushPendingTableCommit(dom, ctx);
+    };
+
+    dom.addEventListener('mousedown', e => {
+      e.stopPropagation();
+    });
 
     const mkBtn = (
       label: string,
@@ -627,25 +881,25 @@ class InteractiveTableWidget extends WidgetType {
     leftGroup.className = 'cm-nn-table-btn-group';
     leftGroup.appendChild(
       mkBtn('+ Row', 'Add row below active row', () => {
-        this.flushPendingTableCommit(ctx);
+        this.flushPendingTableCommit(dom, ctx);
         const insertIdx =
           ctx.activeRow < 0 ? 0 : Math.min(ctx.rows.length, ctx.activeRow + 1);
         const newRow = Array.from({ length: ctx.headers.length }, () => '');
         const nextRows = ctx.rows.map(r => [...r]);
         nextRows.splice(insertIdx, 0, newRow);
         ctx.pendingFocus = { row: insertIdx, col: Math.min(ctx.activeCol, ctx.headers.length - 1) };
-        this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+        this.commitTable(dom, ctx, ctx.headers, ctx.alignments, nextRows);
       })
     );
     leftGroup.appendChild(
       mkBtn('+ Col', 'Add column to the right', () => {
-        this.flushPendingTableCommit(ctx);
+        this.flushPendingTableCommit(dom, ctx);
         const nextColIdx = ctx.headers.length;
         const nextHeaders = [...ctx.headers, `Header ${nextColIdx + 1}`];
         const nextAlignments: TableAlign[] = [...ctx.alignments, 'left'];
         const nextRows = ctx.rows.map(r => [...r, '']);
         ctx.pendingFocus = { row: -1, col: nextColIdx };
-        this.commitTable(ctx, nextHeaders, nextAlignments, nextRows);
+        this.commitTable(dom, ctx, nextHeaders, nextAlignments, nextRows);
       })
     );
     leftGroup.appendChild(
@@ -653,7 +907,7 @@ class InteractiveTableWidget extends WidgetType {
         'Del Row',
         'Delete active row',
         () => {
-          this.flushPendingTableCommit(ctx);
+          this.flushPendingTableCommit(dom, ctx);
           if (ctx.rows.length <= 1) return;
           const targetIdx =
             ctx.activeRow >= 0 && ctx.activeRow < ctx.rows.length
@@ -665,7 +919,7 @@ class InteractiveTableWidget extends WidgetType {
             row: nextFocusRow,
             col: Math.min(ctx.activeCol, ctx.headers.length - 1),
           };
-          this.commitTable(ctx, ctx.headers, ctx.alignments, nextRows);
+          this.commitTable(dom, ctx, ctx.headers, ctx.alignments, nextRows);
         },
         { 'data-action': 'del-row' }
       )
@@ -675,7 +929,7 @@ class InteractiveTableWidget extends WidgetType {
         'Del Col',
         'Delete active column',
         () => {
-          this.flushPendingTableCommit(ctx);
+          this.flushPendingTableCommit(dom, ctx);
           if (ctx.headers.length <= 1) return;
           const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
           const nextHeaders = ctx.headers.filter((_, idx) => idx !== targetCol);
@@ -684,7 +938,7 @@ class InteractiveTableWidget extends WidgetType {
           const nextCol = Math.min(targetCol, nextHeaders.length - 1);
           ctx.activeCol = nextCol;
           ctx.pendingFocus = { row: ctx.activeRow, col: nextCol };
-          this.commitTable(ctx, nextHeaders, nextAlignments, nextRows);
+          this.commitTable(dom, ctx, nextHeaders, nextAlignments, nextRows);
         },
         { 'data-action': 'del-col' }
       )
@@ -711,12 +965,12 @@ class InteractiveTableWidget extends WidgetType {
     ];
     for (const def of alignDefs) {
       const btn = mkBtn('', def.title, () => {
-        this.flushPendingTableCommit(ctx);
+        this.flushPendingTableCommit(dom, ctx);
         const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
         const nextAlignments = [...ctx.alignments];
         nextAlignments[targetCol] = def.align;
         ctx.pendingFocus = { row: ctx.activeRow, col: targetCol };
-        this.commitTable(ctx, ctx.headers, nextAlignments, ctx.rows);
+        this.commitTable(dom, ctx, ctx.headers, nextAlignments, ctx.rows);
       }, { 'data-align': def.align });
       btn.innerHTML = def.svg;
       alignGroup.appendChild(btn);
@@ -726,7 +980,7 @@ class InteractiveTableWidget extends WidgetType {
     rawGroup.className = 'cm-nn-table-btn-group';
     rawGroup.appendChild(
       mkBtn('</> Raw', 'Edit raw Markdown table pipes', () => {
-        this.flushPendingTableCommit(ctx);
+        this.flushPendingTableCommit(dom, ctx);
         ctx.view.focus();
         ctx.view.dispatch({
           effects: setRawTableEffect.of({ from: ctx.from, to: ctx.to }),
@@ -738,7 +992,7 @@ class InteractiveTableWidget extends WidgetType {
       '',
       'Delete entire table (Ctrl+Z to undo)',
       () => {
-        this.flushPendingTableCommit(ctx);
+        this.flushPendingTableCommit(dom, ctx);
         this.deleteTable(ctx);
       },
       { 'data-action': 'del-table', 'data-danger': 'true' }
@@ -770,16 +1024,60 @@ class InteractiveTableWidget extends WidgetType {
     ctx.view = view;
     ctx.from = this.table.from;
     ctx.to = this.table.to;
-    ctx.headers = [...this.table.headers];
-    ctx.alignments = [...this.table.alignments];
-    ctx.rows = this.table.rows.map(r => [...r]);
+    ctx.destroyed = false;
 
     const pending = ctx.pendingFocus;
     ctx.pendingFocus = null;
 
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const isTableFocused = Boolean(activeEl && dom.contains(activeEl));
+
+    // When a cell inside this table is actively focused and no structural toolbar/Tab/Enter
+    // navigation is pending, NEVER overwrite activeElement or rebuild the table child DOM.
+    if (isTableFocused && !pending) {
+      ctx.alignments = [...this.table.alignments];
+      if (prevRows === nextRowsCount && prevCols === nextCols) {
+        const activeCell = activeEl!.closest<HTMLElement>('[data-nn-row][data-nn-col]');
+        const cells = dom.querySelectorAll<HTMLElement>('[data-nn-row][data-nn-col]');
+        cells.forEach(cell => {
+          const r = Number(cell.getAttribute('data-nn-row'));
+          const c = Number(cell.getAttribute('data-nn-col'));
+          const align = ctx.alignments[c] || 'left';
+          cell.style.textAlign = align;
+          if (cell.parentElement) {
+            cell.parentElement.style.textAlign = align;
+          }
+          cell.contentEditable = view.state.readOnly ? 'false' : 'true';
+          if (cell === activeEl || cell === activeCell || cell.contains(activeEl)) {
+            const localVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
+            if (r === -1 && c >= 0 && c < ctx.headers.length) ctx.headers[c] = localVal;
+            else if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = localVal;
+            return;
+          }
+          if (!ctx.pendingCommit) {
+            const expected = r === -1 ? (this.table.headers[c] ?? '') : (this.table.rows[r]?.[c] ?? '');
+            if (r === -1 && c >= 0 && c < ctx.headers.length) ctx.headers[c] = expected;
+            else if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = expected;
+            if (cell.textContent !== expected) {
+              cell.textContent = expected;
+            }
+            const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
+            if (previewEl) {
+              this.syncCellImagePreviews(previewEl, expected);
+            }
+          }
+        });
+      }
+      this.updateToolbarState(ctx);
+      return true;
+    }
+
+    ctx.headers = [...this.table.headers];
+    ctx.alignments = [...this.table.alignments];
+    ctx.rows = this.table.rows.map(r => [...r]);
+
     if (prevRows === nextRowsCount && prevCols === nextCols && !pending) {
-      // Fast surgical DOM sync preserving active cell focus & caret position
-      const activeEl = document.activeElement;
       const cells = dom.querySelectorAll<HTMLElement>('[data-nn-row][data-nn-col]');
       cells.forEach(cell => {
         const r = Number(cell.getAttribute('data-nn-row'));
@@ -791,12 +1089,7 @@ class InteractiveTableWidget extends WidgetType {
           cell.parentElement.style.textAlign = align;
         }
         cell.contentEditable = view.state.readOnly ? 'false' : 'true';
-        if (cell !== activeEl) {
-          if (cell.textContent !== expected) {
-            cell.textContent = expected;
-          }
-        } else if ((cell.textContent || '').replace(/\r?\n/g, ' ') !== expected) {
-          // Sync external undo/redo changes into active cell
+        if (cell.textContent !== expected) {
           cell.textContent = expected;
         }
         const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
@@ -817,14 +1110,38 @@ class InteractiveTableWidget extends WidgetType {
     return true;
   }
 
-  ignoreEvent(): boolean {
+  ignoreEvent(event: Event): boolean {
+    const type = event?.type || '';
+    if (
+      type.startsWith('key') ||
+      type.startsWith('mouse') ||
+      type.startsWith('pointer') ||
+      type.startsWith('focus') ||
+      type.startsWith('composition') ||
+      type === 'input' ||
+      type === 'beforeinput' ||
+      type === 'paste' ||
+      type === 'copy' ||
+      type === 'cut' ||
+      type === 'click' ||
+      type === 'dblclick' ||
+      type === 'contextmenu' ||
+      type === 'blur'
+    ) {
+      return true;
+    }
     return true;
   }
 
   destroy(dom: HTMLElement): void {
     const ctx = this.getCtx(dom);
     if (ctx) {
-      this.flushPendingTableCommit(ctx);
+      ctx.destroyed = true;
+      if (ctx.commitTimer) {
+        clearTimeout(ctx.commitTimer);
+        ctx.commitTimer = null;
+      }
+      ctx.pendingCommit = null;
     }
   }
 }

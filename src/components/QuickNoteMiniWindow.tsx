@@ -71,7 +71,10 @@ import {
   applyRichMarkdownCommand,
   RichMarkdownCommand,
 } from '../services/markdownTools';
-import { liveMarkdownExtension } from '../services/editor/liveMarkdownExtension';
+import {
+  flushActiveTableWidgets,
+  liveMarkdownExtension,
+} from '../services/editor/liveMarkdownExtension';
 import {
   handleSmartListEnter,
   handleSmartTabIndent,
@@ -288,6 +291,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [appendTargetNoteId, setAppendTargetNoteId] = useState<string>('');
   const [titleInput, setTitleInput] = useState<string>('');
   const [bodyInput, setBodyInput] = useState<string>('');
+  const [cmSeedBody, setCmSeedBody] = useState<string>('');
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
@@ -356,6 +360,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const initializedFolderRef = useRef<boolean>(false);
   const hasManualProfileSwitchRef = useRef<boolean>(false);
   const bodyInputRef = useRef<string>('');
+  const bodySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadGenRef = useRef<number>(0);
   const hotstringsRef = useRef<HotstringMap>(resolvedHotstrings);
   hotstringsRef.current = resolvedHotstrings;
@@ -527,7 +532,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       hasManualProfileSwitchRef.current = false;
       setIsProfileMenuOpen(false);
       refreshOnFocus();
-      setTimeout(() => cmViewRef.current?.focus(), 40);
+      setTimeout(() => {
+        if (!document.activeElement?.closest('.cm-nn-table-widget')) {
+          cmViewRef.current?.focus();
+        }
+      }, 40);
     });
     const unsubProfileChanged = api?.onActiveProfileChanged?.((nextProfileId: string) => {
       const cleanId = (nextProfileId || '').trim();
@@ -567,7 +576,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   useEffect(() => {
     if (viewMode === 'edit') {
       setTimeout(() => {
-        cmViewRef.current?.focus();
+        if (!document.activeElement?.closest('.cm-nn-table-widget')) {
+          cmViewRef.current?.focus();
+        }
       }, 30);
     } else {
       cmViewRef.current = null;
@@ -823,21 +834,44 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     ];
   }, [resolvedHotstrings, applyFormatCommand, handleTimestampFromMenu]);
 
+  useEffect(() => {
+    return () => {
+      if (bodySyncTimerRef.current) {
+        clearTimeout(bodySyncTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleCmBodyChange = useCallback((nextVal: string) => {
     bodyInputRef.current = nextVal;
-    setBodyInput(nextVal);
+    if (bodySyncTimerRef.current) {
+      clearTimeout(bodySyncTimerRef.current);
+    }
+    bodySyncTimerRef.current = setTimeout(() => {
+      bodySyncTimerRef.current = null;
+      setBodyInput(bodyInputRef.current);
+    }, 850);
   }, []);
 
   const handleSave = useCallback(
     async (action: 'close' | 'new') => {
+      if (viewMode === 'edit' && cmViewRef.current) {
+        flushActiveTableWidgets(cmViewRef.current.dom);
+      }
+      if (bodySyncTimerRef.current) {
+        clearTimeout(bodySyncTimerRef.current);
+        bodySyncTimerRef.current = null;
+      }
       const currentBody =
         viewMode === 'edit' && cmViewRef.current
           ? cmViewRef.current.state.doc.toString()
           : bodyInputRef.current;
+      bodyInputRef.current = currentBody;
       const trimmedBody = currentBody.trimEnd();
       const trimmedTitle = titleInput.trim();
       if (!trimmedBody && !trimmedTitle) {
         setErrorFeedback('Type a quick note or title first.');
+        setCmSeedBody(bodyInputRef.current);
         setViewMode('edit');
         setTimeout(() => cmViewRef.current?.focus(), 20);
         return;
@@ -919,6 +953,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         setTitleInput('');
         bodyInputRef.current = '';
         setBodyInput('');
+        setCmSeedBody('');
         if (cmViewRef.current && cmViewRef.current.state.doc.length > 0) {
           cmViewRef.current.dispatch({
             changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: '' },
@@ -1074,7 +1109,14 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         })
       ),
       EditorView.updateListener.of(update => {
-        if (!update.docChanged || update.view.composing) return;
+        if (
+          !update.docChanged ||
+          update.view.composing ||
+          (typeof document !== 'undefined' &&
+            Boolean((document.activeElement as HTMLElement | null)?.closest('.cm-nn-table-widget')))
+        ) {
+          return;
+        }
         const isTyping = update.transactions.some(
           tr => tr.isUserEvent('input') && !tr.isUserEvent('input.paste') && !tr.isUserEvent('input.drop')
         );
@@ -1161,6 +1203,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             const nextVal = lines.join('\n');
             bodyInputRef.current = nextVal;
             setBodyInput(nextVal);
+            setCmSeedBody(nextVal);
             if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== nextVal) {
               cmViewRef.current.dispatch({
                 changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: nextVal },
@@ -1174,6 +1217,37 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     },
     [bodyInput]
   );
+
+  const quickCmBasicSetup = useMemo(
+    () => ({
+      lineNumbers: false,
+      foldGutter: false,
+      highlightActiveLineGutter: false,
+      autocompletion: false,
+    }),
+    []
+  );
+
+  const handleSwitchToEdit = useCallback(() => {
+    setCmSeedBody(bodyInputRef.current);
+    setViewMode('edit');
+  }, []);
+
+  const handleSwitchToPreview = useCallback(() => {
+    if (cmViewRef.current) {
+      flushActiveTableWidgets(cmViewRef.current.dom);
+      const latest = cmViewRef.current.state.doc.toString();
+      bodyInputRef.current = latest;
+      setBodyInput(latest);
+    } else {
+      setBodyInput(bodyInputRef.current);
+    }
+    if (bodySyncTimerRef.current) {
+      clearTimeout(bodySyncTimerRef.current);
+      bodySyncTimerRef.current = null;
+    }
+    setViewMode('preview');
+  }, []);
 
   const containerClass =
     mode === 'window'
@@ -1708,7 +1782,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         <div className="inline-flex items-center p-0.5 bg-zinc-950 border border-zinc-800 rounded-md text-[11px] shrink-0">
           <button
             type="button"
-            onClick={() => setViewMode('edit')}
+            onClick={handleSwitchToEdit}
             className={`px-2 py-0.5 rounded font-medium flex items-center gap-1 transition ${
               viewMode === 'edit'
                 ? 'bg-zinc-800 text-white'
@@ -1721,7 +1795,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setViewMode('preview')}
+            onClick={handleSwitchToPreview}
             className={`px-2 py-0.5 rounded font-medium flex items-center gap-1 transition ${
               viewMode === 'preview'
                 ? 'bg-cyan-600 text-white'
@@ -1743,15 +1817,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             className="w-full h-full flex-1 min-h-0 nn-quicknote-editor bg-zinc-900/40 border border-zinc-800/80 rounded-lg overflow-hidden focus-within:border-cyan-500 select-text"
           >
             <CodeMirror
-              value={bodyInput}
+              value={cmSeedBody}
               height="100%"
               theme={quickTheme}
-              basicSetup={{
-                lineNumbers: false,
-                foldGutter: false,
-                highlightActiveLineGutter: false,
-                autocompletion: false,
-              }}
+              basicSetup={quickCmBasicSetup}
               extensions={cmExtensions}
               onCreateEditor={view => {
                 cmViewRef.current = view;
@@ -1760,7 +1829,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 requestAnimationFrame(() => {
                   if (pending) {
                     pending(view);
-                  } else if (viewMode === 'edit') {
+                  } else if (
+                    viewMode === 'edit' &&
+                    !document.activeElement?.closest('.cm-nn-table-widget')
+                  ) {
                     view.focus();
                   }
                 });

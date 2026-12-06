@@ -12,7 +12,10 @@ import {
 } from '../types/note';
 import { applyRichMarkdownCommand, RichMarkdownCommand } from '../services/markdownTools';
 import { matchesShortcut, resolveDynamicHotstringReplacement } from '../services/shortcuts';
-import { liveMarkdownExtension } from '../services/editor/liveMarkdownExtension';
+import {
+  flushActiveTableWidgets,
+  liveMarkdownExtension,
+} from '../services/editor/liveMarkdownExtension';
 import {
   handleSmartListEnter,
   handleSmartTabIndent,
@@ -93,14 +96,30 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   } | null>(null);
 
   // Uncontrolled draft buffer: zero React re-renders or vault round-trips while typing
+  const [cmInitialValue, setCmInitialValue] = useState<string>(value);
   const draftRef = useRef<string>(value);
   const lastFlushedRef = useRef<string>(value);
+  const latestPropValueRef = useRef<string>(value);
+  latestPropValueRef.current = value;
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const noteIdRef = useRef<string>(noteId);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
+  const isEditorOrTableFocused = useCallback((view: EditorView | null): boolean => {
+    if (typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null;
+      if (active?.closest('.cm-nn-table-widget')) return true;
+      if (view && active && view.dom.contains(active)) return true;
+    }
+    return Boolean(view?.hasFocus);
+  }, []);
+
   const flushChanges = useCallback(() => {
+    const view = editorViewRef.current;
+    if (view) {
+      flushActiveTableWidgets(view.dom);
+    }
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
@@ -110,13 +129,17 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       lastFlushedRef.current = currentDraft;
       onChangeRef.current(currentDraft);
     }
-  }, []);
+  }, [editorViewRef]);
   const flushChangesRef = useRef(flushChanges);
   flushChangesRef.current = flushChanges;
 
   // Flush pending changes before switching notes
   useEffect(() => {
     if (noteIdRef.current !== noteId) {
+      const prevView = editorViewRef.current;
+      if (prevView) {
+        flushActiveTableWidgets(prevView.dom);
+      }
       if (draftRef.current !== lastFlushedRef.current) {
         onChangeRef.current(draftRef.current);
       }
@@ -127,18 +150,14 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       noteIdRef.current = noteId;
       draftRef.current = value;
       lastFlushedRef.current = value;
+      setCmInitialValue(value);
     }
-  }, [noteId, value]);
+  }, [noteId, value, editorViewRef]);
 
   // Flush pending changes on unmount
   useEffect(() => {
     return () => {
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current);
-      }
-      if (draftRef.current !== lastFlushedRef.current) {
-        onChangeRef.current(draftRef.current);
-      }
+      flushChangesRef.current();
     };
   }, []);
 
@@ -158,19 +177,23 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     };
   }, []);
 
-  // Sync external changes (e.g. undo, search replace-all, cloud sync) when idle
+  // Sync external changes (e.g. undo, search replace-all, cloud sync) ONLY when idle and unfocused
   useEffect(() => {
-    if (noteIdRef.current === noteId && !debounceTimerRef.current && value !== draftRef.current) {
-      draftRef.current = value;
-      lastFlushedRef.current = value;
-      const view = editorViewRef.current;
-      if (view && view.state.doc.toString() !== value) {
-        view.dispatch({
-          changes: { from: 0, to: view.state.doc.length, insert: value },
-        });
-      }
+    if (noteIdRef.current !== noteId || debounceTimerRef.current || value === draftRef.current) {
+      return;
     }
-  }, [value, noteId, editorViewRef]);
+    const view = editorViewRef.current;
+    if (view && isEditorOrTableFocused(view)) {
+      return;
+    }
+    draftRef.current = value;
+    lastFlushedRef.current = value;
+    if (view && view.state.doc.toString() !== value) {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: value },
+      });
+    }
+  }, [value, noteId, editorViewRef, isEditorOrTableFocused]);
 
   const handleCmChange = useCallback(
     (nextVal: string) => {
@@ -299,8 +322,24 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       }),
       Prec.highest(
         EditorView.domEventHandlers({
-          blur() {
-            flushChangesRef.current();
+          blur(_e, view) {
+            // Do not force external-sync overwrite if user merely clicked into an embedded table cell
+            if (!isEditorOrTableFocused(view)) {
+              flushChangesRef.current();
+              if (
+                !debounceTimerRef.current &&
+                draftRef.current === lastFlushedRef.current &&
+                latestPropValueRef.current !== draftRef.current &&
+                view.state.doc.toString() !== latestPropValueRef.current
+              ) {
+                const nextExternal = latestPropValueRef.current;
+                draftRef.current = nextExternal;
+                lastFlushedRef.current = nextExternal;
+                view.dispatch({
+                  changes: { from: 0, to: view.state.doc.length, insert: nextExternal },
+                });
+              }
+            }
             return false;
           },
           keydown(e, view) {
@@ -439,9 +478,13 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
         })
       ),
       EditorView.updateListener.of(update => {
+        const insideTable =
+          typeof document !== 'undefined' &&
+          Boolean((document.activeElement as HTMLElement | null)?.closest('.cm-nn-table-widget'));
+
         if (update.docChanged || update.selectionSet) {
           const sel = update.state.selection.main;
-          if (!lockedRef.current && sel.empty) {
+          if (!insideTable && !lockedRef.current && sel.empty) {
             const head = sel.head;
             const line = update.state.doc.lineAt(head);
             const before = line.text.slice(0, head - line.from);
@@ -473,7 +516,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
           }
         }
 
-        if (!update.docChanged) return;
+        if (!update.docChanged || insideTable) return;
         const isTyping = update.transactions.some(
           tr => tr.isUserEvent('input') && !tr.isUserEvent('input.paste') && !tr.isUserEvent('input.drop')
         );
@@ -547,7 +590,12 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       exts.push(EditorView.lineWrapping);
     }
     return exts;
-  }, [editorPrefs.wordWrap, editorViewRef]);
+  }, [editorPrefs.wordWrap, editorViewRef, isEditorOrTableFocused]);
+
+  const cmBasicSetup = useMemo(
+    () => ({ lineNumbers: editorPrefs.lineNumbers }),
+    [editorPrefs.lineNumbers]
+  );
 
   return (
     <div
@@ -602,11 +650,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
 
       <CodeMirror
         key={noteId}
-        value={value}
+        value={cmInitialValue}
         height="100%"
         theme={editorPrefs.theme === 'light' ? 'light' : 'dark'}
         editable={!locked}
-        basicSetup={{ lineNumbers: editorPrefs.lineNumbers }}
+        basicSetup={cmBasicSetup}
         extensions={cmExtensions}
         onCreateEditor={view => {
           editorViewRef.current = view;
