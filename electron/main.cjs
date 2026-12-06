@@ -1472,9 +1472,11 @@ function listenOnPreferredPort(server, preferredPorts, providerLabel) {
 
 function runGenericOAuthCapture(options) {
   const {
-    provider,
+    provider = 'gdrive',
     clientId,
     clientSecret,
+    redirectUri,
+    scopes,
     state,
     profileId = 'default',
     driveScopeMode = 'full',
@@ -1494,9 +1496,23 @@ function runGenericOAuthCapture(options) {
       : trimmedClientId;
   const resolvedGoogleSecret =
     provider === 'gdrive' ? resolveGoogleClientSecret(resolvedClientId, clientSecret) : '';
+  let parsedRedirectPort = null;
+  if (typeof redirectUri === 'string' && redirectUri.trim()) {
+    try {
+      const parsedRedirect = new URL(redirectUri.trim());
+      const p = Number(parsedRedirect.port);
+      if (Number.isInteger(p) && p > 0) {
+        parsedRedirectPort = p;
+      }
+    } catch {
+      // Ignore invalid redirectUri string
+    }
+  }
   const resolvedPreferredPorts =
     Array.isArray(preferredPorts) && preferredPorts.length > 0
       ? preferredPorts
+      : parsedRedirectPort
+      ? [parsedRedirectPort]
       : provider === 'dropbox' || provider === 'gdrive'
       ? [DROPBOX_OAUTH_PORT]
       : [0];
@@ -1528,11 +1544,16 @@ function runGenericOAuthCapture(options) {
       });
       const tokenData = await tokenRes.json().catch(() => ({}));
       if (!tokenRes.ok || !tokenData.access_token) {
-        throw new Error(
+        const rawErr =
           tokenData.error_description ||
-            tokenData.error ||
-            `Token exchange failed (HTTP ${tokenRes.status}).`
-        );
+          tokenData.error ||
+          `Token exchange failed (HTTP ${tokenRes.status}).`;
+        if (provider === 'gdrive' && /client_secret is missing/i.test(rawErr)) {
+          throw new Error(
+            'client_secret is missing. Open Options -> Sync & Backup -> "Advanced: Custom Client ID / Secret Override" to paste your Google Desktop Client Secret and sign in again.'
+          );
+        }
+        throw new Error(rawErr);
       }
       return {
         accessToken: tokenData.access_token,
@@ -1850,10 +1871,16 @@ function runGenericOAuthCapture(options) {
           }
         } else {
           authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+          const requestedScope = Array.isArray(scopes)
+            ? scopes.map((s) => String(s || '').trim()).filter(Boolean).join(' ')
+            : typeof scopes === 'string'
+            ? scopes.trim()
+            : '';
           const scope =
-            driveScopeMode === 'backup'
+            requestedScope ||
+            (driveScopeMode === 'backup'
               ? 'https://www.googleapis.com/auth/drive.file openid email profile'
-              : 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file openid email profile';
+              : 'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.file openid email profile');
           authUrl.searchParams.set('client_id', resolvedClientId || GOOGLE_OAUTH_CLIENT_ID);
           authUrl.searchParams.set('redirect_uri', activeRedirectUri);
           authUrl.searchParams.set('scope', scope);
@@ -1952,6 +1979,18 @@ ipcMain.handle('auth:dropbox-clear-token', async (_event, profileId) => {
 });
 
 ipcMain.handle('auth:google-refresh-token', async (_event, payload) => {
+  const profileId = payload && typeof payload.profileId === 'string' ? payload.profileId : 'default';
+  const clientId = payload && typeof payload.clientId === 'string' ? payload.clientId : undefined;
+  const clientSecret =
+    payload && typeof payload.clientSecret === 'string' ? payload.clientSecret : undefined;
+  return refreshGoogleAccessTokenOnMain(profileId, clientId, clientSecret);
+});
+
+ipcMain.handle('auth:google-oauth-start', async (_event, options) => {
+  return runGenericOAuthCapture({ ...(options || {}), provider: 'gdrive' });
+});
+
+ipcMain.handle('auth:google-oauth-refresh', async (_event, payload) => {
   const profileId = payload && typeof payload.profileId === 'string' ? payload.profileId : 'default';
   const clientId = payload && typeof payload.clientId === 'string' ? payload.clientId : undefined;
   const clientSecret =

@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveDropboxSession: (payload) => ipcRenderer.invoke('auth:dropbox-save-session', payload),
   clearDropboxRefreshToken: (profileId) => ipcRenderer.invoke('auth:dropbox-clear-token', profileId),
   refreshGoogleAccessToken: (payload) => ipcRenderer.invoke('auth:google-refresh-token', payload),
+  startGoogleOAuth: (options) => ipcRenderer.invoke('auth:google-oauth-start', options),
+  refreshGoogleOAuth: (payload) => ipcRenderer.invoke('auth:google-oauth-refresh', payload),
   getGoogleRefreshTokenStatus: (profileId) => ipcRenderer.invoke('auth:google-token-status', profileId),
   getGoogleSession: (profileId) => ipcRenderer.invoke('auth:google-get-session', profileId),
   saveGoogleSession: (payload) => ipcRenderer.invoke('auth:google-save-session', payload),

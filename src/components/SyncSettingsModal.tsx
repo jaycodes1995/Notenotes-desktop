@@ -86,13 +86,20 @@ import {
   getExpectedWebRedirectUri,
   getPersistedOAuthRecord,
   getPersistedOAuthToken,
+  getSavedGoogleClientIdOverride,
+  getSavedGoogleClientSecretOverride,
   getValidGoogleAccessToken,
+  GOOGLE_DESKTOP_CLIENT_ID,
+  GOOGLE_ELECTRON_REDIRECT_URI,
+  hasBuiltInGoogleDesktopSecret,
   hasGoogleRefreshSession,
   hydrateDropboxSessionFromSafeStorage,
   hydrateGoogleSessionFromSafeStorage,
   launchDirectOAuthFlow,
   OAuthSyncProvider,
   savePersistedOAuthToken,
+  setSavedGoogleClientIdOverride,
+  setSavedGoogleClientSecretOverride,
   signInWithDropbox,
 } from '../services/auth/directOAuth';
 import { ToggleSwitch } from './ToggleSwitch';
@@ -198,6 +205,13 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<'cloud' | 'security'>('cloud');
   const [oauthLoadingProvider, setOauthLoadingProvider] = useState<OAuthSyncProvider | null>(null);
   const [revealTokenFor, setRevealTokenFor] = useState<Partial<Record<OAuthSyncProvider, boolean>>>({});
+  const [customGoogleClientId, setCustomGoogleClientId] = useState<string>(() =>
+    getSavedGoogleClientIdOverride()
+  );
+  const [customGoogleClientSecret, setCustomGoogleClientSecret] = useState<string>(() =>
+    getSavedGoogleClientSecretOverride()
+  );
+  const [revealGoogleClientSecret, setRevealGoogleClientSecret] = useState<boolean>(false);
   const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
   const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
   const [testDetailMessage, setTestDetailMessage] = useState<string | null>(null);
@@ -882,6 +896,92 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                           </button>
                         </div>
                       )}
+
+                      <details className="pt-2 border-t border-zinc-800/70">
+                        <summary className="text-[11px] text-zinc-400 cursor-pointer hover:text-zinc-200 font-medium flex items-center justify-between gap-2 select-none">
+                          <span className="flex items-center gap-1.5">
+                            <KeyRound size={12} className="text-cyan-400" />
+                            Advanced: Custom Client ID / Secret Override
+                          </span>
+                          <span
+                            className={`text-[10px] px-2 py-0.5 rounded border ${
+                              customGoogleClientSecret.trim()
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                : hasBuiltInGoogleDesktopSecret()
+                                ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+                                : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                            }`}
+                          >
+                            {customGoogleClientSecret.trim()
+                              ? 'Custom Secret Saved'
+                              : hasBuiltInGoogleDesktopSecret()
+                              ? 'Built-in Secret Active'
+                              : 'Using Default Client ID'}
+                          </span>
+                        </summary>
+                        <div className="mt-3 space-y-2.5 bg-zinc-900/60 border border-zinc-800/80 rounded-lg p-3">
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-zinc-300">
+                              Google Desktop OAuth Client ID (optional override)
+                            </label>
+                            <input
+                              type="text"
+                              placeholder={GOOGLE_DESKTOP_CLIENT_ID}
+                              value={customGoogleClientId}
+                              onChange={e => {
+                                const next = e.target.value;
+                                setCustomGoogleClientId(next);
+                                setSavedGoogleClientIdOverride(next);
+                              }}
+                              className="w-full bg-zinc-950 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-zinc-300">
+                              Google Desktop OAuth Client Secret (masked)
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type={revealGoogleClientSecret ? 'text' : 'password'}
+                                placeholder="Paste Client Secret if not baked into this build..."
+                                value={customGoogleClientSecret}
+                                onChange={e => {
+                                  const next = e.target.value;
+                                  setCustomGoogleClientSecret(next);
+                                  setSavedGoogleClientSecretOverride(next);
+                                }}
+                                className="flex-1 bg-zinc-950 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setRevealGoogleClientSecret(prev => !prev)}
+                                className="p-2 bg-zinc-800 hover:bg-zinc-700 rounded-lg text-zinc-300"
+                                title={revealGoogleClientSecret ? 'Hide Client Secret' : 'Show Client Secret'}
+                              >
+                                {revealGoogleClientSecret ? <EyeOff size={13} /> : <Eye size={13} />}
+                              </button>
+                              {(customGoogleClientId || customGoogleClientSecret) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCustomGoogleClientId('');
+                                    setCustomGoogleClientSecret('');
+                                    setSavedGoogleClientIdOverride('');
+                                    setSavedGoogleClientSecretOverride('');
+                                  }}
+                                  className="p-2 bg-zinc-800 hover:bg-red-500/20 rounded-lg text-zinc-400 hover:text-red-400 transition"
+                                  title="Clear custom Google Client ID & Secret override"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-zinc-500 leading-relaxed">
+                            Desktop loopback redirect URI: <code className="text-zinc-300">{GOOGLE_ELECTRON_REDIRECT_URI}</code>. Values entered here are stored locally so you can sign in immediately without rebuilding.
+                          </p>
+                        </div>
+                      </details>
                     </div>
 
                     {/* Upload-Only Backup Panel */}

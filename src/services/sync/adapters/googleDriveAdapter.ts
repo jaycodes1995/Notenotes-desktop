@@ -8,6 +8,7 @@ import {
 } from '../../auth/firebaseAuth';
 import {
   getDefaultGoogleClientId,
+  getGoogleDesktopClientSecret,
   getValidGoogleAccessToken,
   GOOGLE_DESKTOP_CLIENT_ID,
   GOOGLE_DESKTOP_CLIENT_SECRET,
@@ -115,11 +116,13 @@ async function resolveDriveTokenAsync(
   forceRefresh = false
 ): Promise<string | null> {
   const profileId = resolveSyncProfileId(config);
+  const resolvedClientId = getDefaultGoogleClientId();
   const fresh = await getValidGoogleAccessToken({
     profileId,
     forceRefresh,
     fallbackToken: config?.gdriveAccessToken,
-    clientId: getDefaultGoogleClientId(),
+    clientId: resolvedClientId,
+    clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
   });
   if (fresh?.trim()) {
     if (config) {
@@ -170,9 +173,11 @@ async function fetchDriveWithRetry(
 ): Promise<Response> {
   let activeToken = token;
   if (attempt === 0 && !hasRetried401) {
+    const resolvedClientId = getDefaultGoogleClientId();
     const valid = await getValidGoogleAccessToken({
       fallbackToken: token,
-      clientId: getDefaultGoogleClientId(),
+      clientId: resolvedClientId,
+      clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
     }).catch(() => null);
     if (valid?.trim()) {
       activeToken = valid.trim();
@@ -190,9 +195,11 @@ async function fetchDriveWithRetry(
 
   if (res.status === 401) {
     if (!hasRetried401) {
+      const resolvedClientId = getDefaultGoogleClientId();
       const refreshed = await getValidGoogleAccessToken({
         forceRefresh: true,
-        clientId: getDefaultGoogleClientId(),
+        clientId: resolvedClientId,
+        clientSecret: getGoogleDesktopClientSecret(resolvedClientId),
       }).catch(() => null);
       if (refreshed?.trim()) {
         return fetchDriveWithRetry(url, refreshed.trim(), buildInit, attempt, true);
