@@ -447,14 +447,19 @@ function toggleMainWindowVisibility() {
   showAndFocusMainWindow();
 }
 
-function loadAppIconImage() {
+function resolveAppIconPath() {
+  const iconPath = app.isPackaged
+    ? path.join(process.resourcesPath, 'build', 'icon.ico')
+    : path.join(__dirname, '..', 'build', 'icon.ico');
+  if (iconPath && fsSync.existsSync(iconPath)) {
+    return iconPath;
+  }
+
   const resPath = process.resourcesPath || '';
-  const possiblePaths = [
-    path.join(resPath, 'build', 'icon.ico'),
+  const fallbacks = [
     path.join(resPath, 'build', 'icon.png'),
     path.join(resPath, 'icon.ico'),
     path.join(resPath, 'icon.png'),
-    path.join(__dirname, '../build/icon.ico'),
     path.join(__dirname, '../build/icon.png'),
     path.join(__dirname, '../dist/icon.ico'),
     path.join(__dirname, '../dist/icon.png'),
@@ -462,41 +467,79 @@ function loadAppIconImage() {
     path.join(__dirname, '../public/icon.png'),
   ];
 
-  for (const p of possiblePaths) {
+  for (const p of fallbacks) {
     try {
       if (p && fsSync.existsSync(p)) {
-        const img = nativeImage.createFromPath(p);
-        if (img && !img.isEmpty()) {
-          return img.resize({ width: 16, height: 16 });
-        }
+        return p;
       }
     } catch {
-      // Ignore
+      // Ignore path check failures
     }
   }
+  return '';
+}
 
-  // Fallback 32x32 cyan N badge DataURL
+function loadFallbackIconImage() {
+  // Fallback 32x32 cyan N badge DataURL if icon.ico is missing in dev
   const fallbackPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAAAsTAAALEwEAmpwYAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAABMSURBVHgB7dJBDQAwDAPBUf8uHwRzXwR76H15M8w0mU8w2Yn7M5qNsO3ODNvN3L3bLdvt2w/b7cfN9vuJ+zf839l/AHs6T5tT+eX5AAAAAElFTkSuQmCC';
   try {
     const fallback = nativeImage.createFromDataURL(fallbackPng);
     if (fallback && !fallback.isEmpty()) {
-      return fallback.resize({ width: 16, height: 16 });
+      return fallback;
     }
   } catch {
     // Ignore
   }
-
   return nativeImage.createEmpty();
 }
 
-function createMainWindow() {
+function getWindowIconOption() {
+  const iconPath = resolveAppIconPath();
+  if (iconPath) return iconPath;
+  return loadFallbackIconImage();
+}
+
+function loadAppIconImage() {
+  const iconPath = resolveAppIconPath();
+  if (iconPath) {
+    try {
+      const img = nativeImage.createFromPath(iconPath);
+      if (img && !img.isEmpty()) {
+        return img;
+      }
+    } catch {
+      // Ignore and fall back
+    }
+  }
+  return loadFallbackIconImage().resize({ width: 16, height: 16 });
+}
+
+function wasLaunchedHiddenAtLogin() {
+  if (process.argv.includes('--hidden')) {
+    return true;
+  }
+  try {
+    const loginSettings =
+      process.platform === 'win32'
+        ? app.getLoginItemSettings({ path: process.execPath, args: ['--hidden'] })
+        : app.getLoginItemSettings();
+    return Boolean(loginSettings && loginSettings.wasOpenedAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+function createMainWindow(options = {}) {
+  const startHidden = Boolean(options.startHidden && traySettings.minimizeToTray);
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 800,
     minWidth: 800,
     minHeight: 600,
+    show: !startHidden,
     title: 'NoteNotes',
-    icon: path.join(__dirname, '../build/icon.ico'),
+    icon: getWindowIconOption(),
     backgroundColor: '#09090b',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -573,7 +616,7 @@ function openOrFocusQuickNoteWindow() {
     resizable: true,
     autoHideMenuBar: true,
     title: 'NoteNotes — Quick Note',
-    icon: path.join(__dirname, '../build/icon.ico'),
+    icon: getWindowIconOption(),
     backgroundColor: '#09090b',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
@@ -1687,6 +1730,51 @@ ipcMain.handle('window:open-main', () => {
   showAndFocusMainWindow();
 });
 
+function getAutoStartEnabled() {
+  try {
+    const loginSettings = app.getLoginItemSettings(
+      process.platform === 'win32'
+        ? { path: process.execPath, args: ['--hidden'] }
+        : { args: ['--hidden'] }
+    );
+    return Boolean(loginSettings && loginSettings.openAtLogin);
+  } catch {
+    return false;
+  }
+}
+
+ipcMain.handle('get-auto-start', () => {
+  return { enabled: getAutoStartEnabled() };
+});
+
+ipcMain.handle('set-auto-start', (_event, enabled) => {
+  const nextEnabled = Boolean(enabled);
+  try {
+    if (process.platform === 'win32') {
+      app.setLoginItemSettings({
+        openAtLogin: nextEnabled,
+        path: process.execPath,
+        args: nextEnabled ? ['--hidden'] : [],
+      });
+      if (!nextEnabled) {
+        app.setLoginItemSettings({
+          openAtLogin: false,
+          path: process.execPath,
+          args: ['--hidden'],
+        });
+      }
+    } else {
+      app.setLoginItemSettings({
+        openAtLogin: nextEnabled,
+        args: nextEnabled ? ['--hidden'] : [],
+      });
+    }
+  } catch {
+    // Ignore login-item registration errors on unsupported environments
+  }
+  return { enabled: getAutoStartEnabled() };
+});
+
 if (hasSingleInstanceLock) {
   app.on('second-instance', () => {
     showAndFocusMainWindow();
@@ -1695,8 +1783,9 @@ if (hasSingleInstanceLock) {
   app.whenReady().then(() => {
     loadAppStateFromDisk();
     loadTraySettingsFromDisk();
-    createMainWindow();
+    const startHidden = wasLaunchedHiddenAtLogin() && traySettings.minimizeToTray;
     createSystemTray();
+    createMainWindow({ startHidden });
     syncQuickNoteGlobalShortcut();
 
     app.on('activate', () => {

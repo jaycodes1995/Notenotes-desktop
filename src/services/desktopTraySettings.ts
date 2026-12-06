@@ -29,6 +29,8 @@ export interface ElectronDesktopBridge {
   setTraySettings?: (
     settings: Partial<TrayBehaviorSettings>
   ) => Promise<TraySettingsSyncResult | TrayBehaviorSettings>;
+  getAutoStart?: () => Promise<{ enabled: boolean }>;
+  setAutoStart?: (enabled: boolean) => Promise<{ enabled: boolean }>;
   openQuickNoteWindow?: () => Promise<void>;
   closeQuickNoteWindow?: () => Promise<void>;
   setQuickNoteAlwaysOnTop?: (pinned: boolean) => Promise<void>;

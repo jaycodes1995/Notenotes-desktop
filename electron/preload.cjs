@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
   getTraySettings: () => ipcRenderer.invoke('tray:get-settings'),
   setTraySettings: (settings) => ipcRenderer.invoke('tray:set-settings', settings),
+  getAutoStart: () => ipcRenderer.invoke('get-auto-start'),
+  setAutoStart: (enabled) => ipcRenderer.invoke('set-auto-start', Boolean(enabled)),
   openQuickNoteWindow: () => ipcRenderer.invoke('quick-note:open'),
   closeQuickNoteWindow: () => ipcRenderer.invoke('quick-note:close'),
   setQuickNoteAlwaysOnTop: (pinned) => ipcRenderer.invoke('quick-note:set-always-on-top', pinned),

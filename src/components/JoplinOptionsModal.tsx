@@ -68,6 +68,7 @@ import {
   QUICK_NOTE_SHORTCUT_PRESETS,
   TrayBehaviorSettings,
   formatElectronAcceleratorFromEvent,
+  getElectronDesktopBridge,
   getTrayBehaviorSettings,
   saveTrayBehaviorSettings,
 } from '../services/desktopTraySettings';
@@ -187,6 +188,8 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
   const [trayBehavior, setTrayBehavior] = useState<TrayBehaviorSettings>(() => getTrayBehaviorSettings());
+  const [autoStartAtLogin, setAutoStartAtLogin] = useState<boolean>(false);
+  const [isUpdatingAutoStart, setIsUpdatingAutoStart] = useState<boolean>(false);
   const [recordingQuickNoteHotkey, setRecordingQuickNoteHotkey] = useState(false);
   const [quickNoteHotkeyFeedback, setQuickNoteHotkeyFeedback] = useState<{
     tone: 'success' | 'error' | 'info';
@@ -196,6 +199,9 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     tone: 'info' | 'success' | 'error';
     text: string;
   } | null>(null);
+
+  const electronBridge = getElectronDesktopBridge();
+  const isDesktopApp = isElectronEnvironment() && Boolean(electronBridge?.setAutoStart);
 
   useEffect(() => {
     if (startupUpdate) {
@@ -226,6 +232,47 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
       setNewReplacement('');
     }
   }, [isOpen, initialTab]);
+
+  useEffect(() => {
+    let active = true;
+    const bridge = getElectronDesktopBridge();
+    if (!isOpen || !isElectronEnvironment() || !bridge?.getAutoStart) {
+      return () => {
+        active = false;
+      };
+    }
+    bridge
+      .getAutoStart()
+      .then(res => {
+        if (active && typeof res?.enabled === 'boolean') {
+          setAutoStartAtLogin(res.enabled);
+        }
+      })
+      .catch(() => {
+        // Keep safe default (false) if bridge call fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
+  const handleToggleAutoStart = async (next: boolean) => {
+    const bridge = getElectronDesktopBridge();
+    if (!isElectronEnvironment() || !bridge?.setAutoStart) return;
+    const prev = autoStartAtLogin;
+    setAutoStartAtLogin(next);
+    setIsUpdatingAutoStart(true);
+    try {
+      const res = await bridge.setAutoStart(next);
+      if (typeof res?.enabled === 'boolean') {
+        setAutoStartAtLogin(res.enabled);
+      }
+    } catch {
+      setAutoStartAtLogin(prev);
+    } finally {
+      setIsUpdatingAutoStart(false);
+    }
+  };
 
   const applyTrayBehavior = async (next: TrayBehaviorSettings, showSuccessFeedback = false) => {
     setTrayBehavior(next);
@@ -791,6 +838,28 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                       });
                     }}
                     ariaLabel="Minimize to System Tray when closed / idle"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200 flex items-center gap-2">
+                      <span>Launch NoteNotes when Windows starts</span>
+                      {!isDesktopApp && (
+                        <span className="text-[11px] font-normal text-zinc-500">(Desktop app only)</span>
+                      )}
+                    </div>
+                    <div className="text-zinc-500">
+                      Starts minimized in the Windows System Tray so Quick Note (Alt+Q) is ready immediately.
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={autoStartAtLogin}
+                    disabled={!isDesktopApp || isUpdatingAutoStart}
+                    onChange={next => {
+                      void handleToggleAutoStart(next);
+                    }}
+                    ariaLabel="Launch NoteNotes when Windows starts"
                   />
                 </div>
 
