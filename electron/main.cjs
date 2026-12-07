@@ -949,13 +949,23 @@ function createMainWindow(options = {}) {
   });
 }
 
+function safeSetQuickNoteOpacity(opacity) {
+  if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
+  if (typeof quickNoteWindow.setOpacity !== 'function') return;
+  try {
+    quickNoteWindow.setOpacity(opacity);
+  } catch {
+    // Ignore Linux Wayland/X11 compositors or platforms without native window opacity support
+  }
+}
+
 function openOrFocusQuickNoteWindow() {
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
     if (!quickNoteWindow.isVisible()) quickNoteWindow.show();
     if (quickNoteWindow.isMinimized()) quickNoteWindow.restore();
     quickNoteWindow.focus();
+    safeSetQuickNoteOpacity(1.0);
     try {
-      quickNoteWindow.setOpacity(1.0);
       quickNoteWindow.webContents.send('quick-note:focus');
     } catch {
       // Ignore if not ready
@@ -987,20 +997,11 @@ function openOrFocusQuickNoteWindow() {
 
   quickNoteWindow.once('ready-to-show', () => {
     if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
-    try {
-      quickNoteWindow.setOpacity(quickNoteWindow.isFocused() ? 1.0 : savedRestingOpacity);
-    } catch {
-      // Ignore platforms where setOpacity is unsupported
-    }
+    safeSetQuickNoteOpacity(quickNoteWindow.isFocused() ? 1.0 : savedRestingOpacity);
   });
 
   quickNoteWindow.on('focus', () => {
-    if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
-    try {
-      quickNoteWindow.setOpacity(1.0);
-    } catch {
-      // Ignore platforms where setOpacity is unsupported
-    }
+    safeSetQuickNoteOpacity(1.0);
   });
 
   attachSpellcheckContextMenu(quickNoteWindow);
@@ -1091,15 +1092,24 @@ function updateSystemTrayMenu() {
 
 function createSystemTray() {
   if (tray) return;
+  let candidateTray = null;
   try {
     const icon = loadAppIconImage();
-    tray = new Tray(icon);
-    tray.setToolTip('NoteNotes — Click to open');
-    tray.setContextMenu(buildTrayContextMenu());
-    tray.on('click', () => {
+    candidateTray = new Tray(icon);
+    candidateTray.setToolTip('NoteNotes — Click to open');
+    candidateTray.setContextMenu(buildTrayContextMenu());
+    candidateTray.on('click', () => {
       toggleMainWindowVisibility();
     });
+    tray = candidateTray;
   } catch {
+    if (candidateTray && typeof candidateTray.destroy === 'function') {
+      try {
+        candidateTray.destroy();
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
     tray = null;
   }
 }
@@ -2255,7 +2265,11 @@ ipcMain.handle('quick-note:close', () => {
 
 ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
-    quickNoteWindow.setAlwaysOnTop(Boolean(pinned));
+    try {
+      quickNoteWindow.setAlwaysOnTop(Boolean(pinned));
+    } catch {
+      // Ignore Wayland/compositor restrictions on always-on-top
+    }
   }
 });
 
@@ -2265,12 +2279,8 @@ ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true, apply
     quickNoteOpacity = clamped;
     saveQuickNotePrefsToDisk();
   }
-  if (applyWindow !== false && quickNoteWindow && !quickNoteWindow.isDestroyed()) {
-    try {
-      quickNoteWindow.setOpacity(clamped);
-    } catch {
-      // Ignore platforms where setOpacity is unsupported
-    }
+  if (applyWindow !== false) {
+    safeSetQuickNoteOpacity(clamped);
   }
   return clamped;
 });
@@ -2415,7 +2425,10 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && (!traySettings.minimizeToTray || isQuitting || !mainWindow)) {
+  if (
+    process.platform !== 'darwin' &&
+    (!traySettings.minimizeToTray || !tray || isQuitting || !mainWindow)
+  ) {
     app.quit();
   }
 });

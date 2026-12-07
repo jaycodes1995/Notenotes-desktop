@@ -1,4 +1,4 @@
-name: Build and Release Windows Installer
+name: Build and Release Desktop Installers
 
 on:
   push:
@@ -14,7 +14,7 @@ on:
         default: ''
 
 concurrency:
-  group: windows-build-${{ github.ref }}
+  group: desktop-build-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -81,3 +81,75 @@ jobs:
           VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
         run: npx electron-builder --win nsis --publish always
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Resolve version for main/tag release
+        id: version
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          INPUT_VER="${{ github.event.inputs.version }}"
+          INPUT_VER="$(echo "$INPUT_VER" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^v//')"
+          if [ -n "$INPUT_VER" ]; then
+            VER="$INPUT_VER"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="1.0.${GITHUB_RUN_NUMBER}"
+          fi
+
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.argv[1];fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');" "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build Vite frontend
+        env:
+          VITE_GITHUB_REPO: ${{ github.repository }}
+          VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
+          VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: npm run build
+
+      - name: Build and publish Linux AppImage on release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
+          VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: npx electron-builder --linux AppImage --publish always
+
+      - name: Build Linux AppImage (workflow dispatch / branch)
+        if: "!startsWith(github.ref, 'refs/tags/v')"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
+          VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
+        run: npx electron-builder --linux AppImage --publish never
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoteNotes-Linux-AppImage-${{ github.sha }}
+          path: release/*.AppImage
+          if-no-files-found: error
+
+      - name: Attach Linux AppImage to GitHub Release
+        if: "!startsWith(github.ref, 'refs/tags/v') && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          files: release/*.AppImage
+          draft: true
+          fail_on_unmatched_files: true
+          token: ${{ secrets.GITHUB_TOKEN }}

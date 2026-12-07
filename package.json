@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "electron:dev": "electron .",
     "electron:build": "vite build && electron-builder --win nsis",
+    "electron:build:linux": "vite build && electron-builder --linux AppImage",
     "clean": "rm -rf dist release",
     "lint": "tsc --noEmit"
   },
@@ -88,6 +89,18 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
+    },
+    "linux": {
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "Utility",
+      "icon": "build/icon.png"
     },
     "publish": [
       {
