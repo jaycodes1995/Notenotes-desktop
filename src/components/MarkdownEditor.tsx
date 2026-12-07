@@ -28,6 +28,7 @@ import {
   SUPPORTED_IMAGE_ACCEPT,
 } from '../services/storage/imageStore';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
+import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -108,6 +109,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const noteIdRef = useRef<string>(noteId);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const plainPasteRequestedAtRef = useRef<number>(0);
 
   const isEditorOrTableFocused = useCallback((view: EditorView | null): boolean => {
     if (typeof document !== 'undefined') {
@@ -374,6 +376,11 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
               return false;
             }
 
+            if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+              plainPasteRequestedAtRef.current = Date.now();
+              return false;
+            }
+
             // 1. Slash command popup navigation takes priority when open
             const menu = slashMenuRef.current;
             const items = slashItemsRef.current;
@@ -452,26 +459,52 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
             const clipboard = e.clipboardData;
             if (!clipboard) return false;
 
+            const forcePlainText = Date.now() - plainPasteRequestedAtRef.current < 500;
+            plainPasteRequestedAtRef.current = 0;
+
+            const html = clipboard.getData('text/html') || '';
+            const plain = clipboard.getData('text/plain') || '';
+
             const pastedImages: File[] = [];
-            if (clipboard.items && clipboard.items.length > 0) {
-              for (const item of Array.from(clipboard.items)) {
-                if (item.kind === 'file' && item.type.startsWith('image/')) {
-                  const file = item.getAsFile();
-                  if (file) pastedImages.push(file);
+            if (!forcePlainText) {
+              if (clipboard.items && clipboard.items.length > 0) {
+                for (const item of Array.from(clipboard.items)) {
+                  if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const file = item.getAsFile();
+                    if (file) pastedImages.push(file);
+                  }
                 }
               }
-            }
-            if (pastedImages.length === 0 && clipboard.files && clipboard.files.length > 0) {
-              for (const file of Array.from(clipboard.files)) {
-                if (isSupportedImageFile(file.name, file.type)) {
-                  pastedImages.push(file);
+              if (pastedImages.length === 0 && clipboard.files && clipboard.files.length > 0) {
+                for (const file of Array.from(clipboard.files)) {
+                  if (isSupportedImageFile(file.name, file.type)) {
+                    pastedImages.push(file);
+                  }
                 }
               }
             }
 
-            if (pastedImages.length === 0) return false;
+            // Excel / Sheets often attach a fallback preview PNG alongside an HTML <table>;
+            // prefer Markdown table conversion when tabular HTML is present.
+            const hasHtmlTable = /<table\b/i.test(html);
+            if (pastedImages.length > 0 && !hasHtmlTable) {
+              e.preventDefault();
+              void insertImageFilesRef.current(view, pastedImages);
+              return true;
+            }
+
+            const converted = convertClipboardToMarkdown({ html, plain, forcePlainText });
+            if (!converted.handled) return false;
+
             e.preventDefault();
-            void insertImageFilesRef.current(view, pastedImages);
+            e.stopPropagation();
+            const { from, to } = view.state.selection.main;
+            view.dispatch({
+              changes: { from, to, insert: converted.text },
+              selection: { anchor: from + converted.text.length },
+              userEvent: 'input.paste',
+              scrollIntoView: true,
+            });
             return true;
           },
           dragover(e) {

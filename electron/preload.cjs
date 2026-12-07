@@ -26,8 +26,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openQuickNoteWindow: () => ipcRenderer.invoke('quick-note:open'),
   closeQuickNoteWindow: () => ipcRenderer.invoke('quick-note:close'),
   setQuickNoteAlwaysOnTop: (pinned) => ipcRenderer.invoke('quick-note:set-always-on-top', pinned),
-  setQuickNoteOpacity: (opacity, persist = true, preview = false) =>
-    ipcRenderer.invoke('quick-note:set-opacity', opacity, persist, preview),
+  setQuickNoteOpacity: (opacity, persist = true) =>
+    ipcRenderer.invoke('quick-note:set-opacity', opacity, persist),
   notifyQuickNoteSaved: (payload) => ipcRenderer.invoke('quick-note:notify-saved', payload),
   focusMainWindow: () => ipcRenderer.invoke('window:open-main'),
   getIsHiddenToTray: () => ipcRenderer.invoke('window:is-hidden-to-tray'),
@@ -72,5 +72,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const listener = () => callback();
     ipcRenderer.on('quick-note:focus', listener);
     return () => ipcRenderer.removeListener('quick-note:focus', listener);
+  },
+  checkDesktopUpdate: () => ipcRenderer.invoke('updater:check'),
+  downloadDesktopUpdate: () => ipcRenderer.invoke('updater:download'),
+  quitAndInstallUpdate: () => ipcRenderer.invoke('updater:quit-and-install'),
+  onUpdaterEvent: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('updater:event', listener);
+    return () => ipcRenderer.removeListener('updater:event', listener);
   },
 });

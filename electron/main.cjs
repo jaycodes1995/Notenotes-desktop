@@ -5,6 +5,13 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 
+let autoUpdater = null;
+try {
+  ({ autoUpdater } = require('electron-updater'));
+} catch {
+  autoUpdater = null;
+}
+
 const GOOGLE_DESKTOP_CLIENT_ID =
   (process.env.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
   '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
@@ -949,15 +956,6 @@ function createMainWindow(options = {}) {
   });
 }
 
-let quickNoteSliderPreviewTimer = null;
-
-function clearQuickNoteSliderPreviewTimer() {
-  if (quickNoteSliderPreviewTimer) {
-    clearTimeout(quickNoteSliderPreviewTimer);
-    quickNoteSliderPreviewTimer = null;
-  }
-}
-
 function safeSetQuickNoteOpacity(opacity) {
   if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
   if (typeof quickNoteWindow.setOpacity !== 'function') return;
@@ -969,12 +967,12 @@ function safeSetQuickNoteOpacity(opacity) {
 }
 
 function openOrFocusQuickNoteWindow() {
+  const savedOpacity = clampQuickNoteOpacity(quickNoteOpacity);
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
-    clearQuickNoteSliderPreviewTimer();
     if (!quickNoteWindow.isVisible()) quickNoteWindow.show();
     if (quickNoteWindow.isMinimized()) quickNoteWindow.restore();
     quickNoteWindow.focus();
-    safeSetQuickNoteOpacity(1.0);
+    safeSetQuickNoteOpacity(savedOpacity);
     try {
       quickNoteWindow.webContents.send('quick-note:focus');
     } catch {
@@ -983,7 +981,6 @@ function openOrFocusQuickNoteWindow() {
     return;
   }
 
-  const savedRestingOpacity = clampQuickNoteOpacity(quickNoteOpacity);
   quickNoteWindow = new BrowserWindow({
     width: 420,
     height: 340,
@@ -992,7 +989,7 @@ function openOrFocusQuickNoteWindow() {
     alwaysOnTop: true,
     resizable: true,
     autoHideMenuBar: true,
-    opacity: 1.0,
+    opacity: savedOpacity,
     title: 'NoteNotes — Quick Note',
     icon: getWindowIconOption(),
     backgroundColor: '#09090b',
@@ -1007,16 +1004,6 @@ function openOrFocusQuickNoteWindow() {
 
   quickNoteWindow.once('ready-to-show', () => {
     if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
-    safeSetQuickNoteOpacity(quickNoteWindow.isFocused() ? 1.0 : savedRestingOpacity);
-  });
-
-  quickNoteWindow.on('focus', () => {
-    clearQuickNoteSliderPreviewTimer();
-    safeSetQuickNoteOpacity(1.0);
-  });
-
-  quickNoteWindow.on('blur', () => {
-    clearQuickNoteSliderPreviewTimer();
     safeSetQuickNoteOpacity(clampQuickNoteOpacity(quickNoteOpacity));
   });
 
@@ -1053,7 +1040,6 @@ function openOrFocusQuickNoteWindow() {
   }
 
   quickNoteWindow.on('closed', () => {
-    clearQuickNoteSliderPreviewTimer();
     quickNoteWindow = null;
   });
 }
@@ -2290,36 +2276,13 @@ ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
   }
 });
 
-ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true, preview = false) => {
+ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true) => {
   const clamped = clampQuickNoteOpacity(opacity);
   if (persist !== false) {
     quickNoteOpacity = clamped;
     saveQuickNotePrefsToDisk();
   }
-  clearQuickNoteSliderPreviewTimer();
-  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
-    const isFocused =
-      typeof quickNoteWindow.isFocused === 'function' && quickNoteWindow.isFocused();
-    if (isFocused) {
-      if (preview === true && clamped < 1.0) {
-        safeSetQuickNoteOpacity(clamped);
-        quickNoteSliderPreviewTimer = setTimeout(() => {
-          quickNoteSliderPreviewTimer = null;
-          if (
-            quickNoteWindow &&
-            !quickNoteWindow.isDestroyed() &&
-            quickNoteWindow.isFocused()
-          ) {
-            safeSetQuickNoteOpacity(1.0);
-          }
-        }, 1200);
-      } else {
-        safeSetQuickNoteOpacity(1.0);
-      }
-    } else {
-      safeSetQuickNoteOpacity(clamped);
-    }
-  }
+  safeSetQuickNoteOpacity(clamped);
   return clamped;
 });
 
@@ -2425,6 +2388,135 @@ ipcMain.handle('set-auto-start', (_event, enabled) => {
   return { enabled: getAutoStartEnabled() };
 });
 
+function sendUpdaterEvent(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('updater:event', payload);
+    } catch {
+      // Ignore send errors
+    }
+  }
+}
+
+function setupAutoUpdater() {
+  if (!autoUpdater) return;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => {
+    sendUpdaterEvent({ type: 'checking-for-update' });
+  });
+
+  autoUpdater.on('update-available', (info) => {
+    sendUpdaterEvent({
+      type: 'update-available',
+      version: info?.version || '',
+      releaseDate: info?.releaseDate || '',
+      releaseNotes: typeof info?.releaseNotes === 'string' ? info.releaseNotes : '',
+    });
+  });
+
+  autoUpdater.on('update-not-available', (info) => {
+    sendUpdaterEvent({
+      type: 'update-not-available',
+      version: info?.version || app.getVersion(),
+    });
+  });
+
+  autoUpdater.on('download-progress', (progress) => {
+    sendUpdaterEvent({
+      type: 'download-progress',
+      percent: typeof progress?.percent === 'number' ? Math.round(progress.percent) : 0,
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdaterEvent({
+      type: 'update-downloaded',
+      version: info?.version || '',
+    });
+  });
+
+  autoUpdater.on('error', (err) => {
+    sendUpdaterEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : String(err || 'Auto-updater error'),
+    });
+  });
+}
+
+function quitAndInstallDesktopUpdate() {
+  isQuitting = true;
+  saveAppStateToDisk();
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    try {
+      quickNoteWindow.close();
+    } catch {
+      // Ignore quick note teardown errors
+    }
+  }
+  if (autoUpdater && app.isPackaged) {
+    try {
+      // isSilent = false, isForceRunAfter = true: relaunches NoteNotes automatically after install
+      autoUpdater.quitAndInstall(false, true);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to quit and install update.',
+      };
+    }
+  }
+  return {
+    ok: false,
+    error: 'In-app auto-updater is only available in packaged desktop builds.',
+  };
+}
+
+ipcMain.handle('updater:check', async () => {
+  if (!autoUpdater || !app.isPackaged) {
+    return { supported: false };
+  }
+  try {
+    const result = await autoUpdater.checkForUpdates();
+    const info = result?.updateInfo;
+    return {
+      supported: true,
+      updateInfo: info
+        ? {
+            version: info.version || '',
+            releaseDate: info.releaseDate || '',
+            releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
+          }
+        : null,
+    };
+  } catch (err) {
+    return {
+      supported: true,
+      error: err instanceof Error ? err.message : 'Failed to check for updates.',
+    };
+  }
+});
+
+ipcMain.handle('updater:download', async () => {
+  if (!autoUpdater || !app.isPackaged) {
+    return { ok: false, error: 'In-app auto-updater is only available in packaged desktop builds.' };
+  }
+  try {
+    await autoUpdater.downloadUpdate();
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to download update.',
+    };
+  }
+});
+
+ipcMain.handle('updater:quit-and-install', () => {
+  return quitAndInstallDesktopUpdate();
+});
+
 if (hasSingleInstanceLock) {
   app.on('second-instance', () => {
     showAndFocusMainWindow();
@@ -2434,6 +2526,7 @@ if (hasSingleInstanceLock) {
     loadAppStateFromDisk();
     loadTraySettingsFromDisk();
     loadQuickNotePrefsFromDisk();
+    setupAutoUpdater();
     const startHidden = wasLaunchedHiddenAtLogin() && traySettings.minimizeToTray;
     createSystemTray();
     createMainWindow({ startHidden });

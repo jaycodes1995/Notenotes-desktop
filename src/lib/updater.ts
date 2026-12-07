@@ -7,7 +7,7 @@ export interface ReleaseAssetLink {
 }
 
 export interface AvailableAppUpdate {
-  mode: 'github-release';
+  mode: 'electron-updater' | 'github-release';
   version: string;
   currentVersion: string;
   date?: string;
@@ -33,6 +33,16 @@ interface ElectronUpdaterBridge {
   isElectron?: boolean;
   openExternal?: (url: string) => Promise<void>;
   getAppVersion?: () => Promise<string>;
+  checkDesktopUpdate?: () => Promise<{
+    supported: boolean;
+    updateInfo?: { version: string; releaseDate?: string; releaseNotes?: string } | null;
+    error?: string;
+  }>;
+  downloadDesktopUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  quitAndInstallUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  onUpdaterEvent?: (
+    callback: (payload: { type: string; version?: string; percent?: number; message?: string }) => void
+  ) => () => void;
 }
 
 function getElectronBridge(): ElectronUpdaterBridge | undefined {
@@ -266,6 +276,73 @@ export async function checkForUpdates(options?: { githubRepo?: string }): Promis
       if (electronVer) currentVersion = electronVer.replace(/^v/i, '');
     } catch {
       // Keep Vite build version fallback
+    }
+  }
+
+  if (bridge?.checkDesktopUpdate) {
+    try {
+      const desktopRes = await bridge.checkDesktopUpdate();
+      if (desktopRes?.supported) {
+        if (desktopRes.error) {
+          // Fall through to GitHub Release check if native check failed transiently
+        } else if (
+          desktopRes.updateInfo?.version &&
+          compareSemver(desktopRes.updateInfo.version, currentVersion) > 0
+        ) {
+          const remoteVersion = desktopRes.updateInfo.version.replace(/^v/i, '').trim();
+          const releaseUrl = configuredRepo
+            ? `https://github.com/${configuredRepo}/releases/latest`
+            : undefined;
+          return {
+            status: 'available',
+            update: {
+              mode: 'electron-updater',
+              version: remoteVersion,
+              currentVersion,
+              date: desktopRes.updateInfo.releaseDate,
+              body: desktopRes.updateInfo.releaseNotes,
+              releaseUrl,
+              downloadAndInstall: async (onProgress) => {
+                let unsub: (() => void) | undefined;
+                if (bridge.onUpdaterEvent) {
+                  unsub = bridge.onUpdaterEvent((evt) => {
+                    if (evt.type === 'download-progress') {
+                      onProgress?.(typeof evt.percent === 'number' ? evt.percent : null);
+                    } else if (evt.type === 'update-downloaded') {
+                      onProgress?.(100);
+                    }
+                  });
+                }
+                try {
+                  const dl = await bridge.downloadDesktopUpdate?.();
+                  if (dl && !dl.ok) {
+                    throw new Error(dl.error || 'Failed to download desktop update.');
+                  }
+                  onProgress?.(100);
+                } finally {
+                  unsub?.();
+                }
+              },
+              relaunchApp: async () => {
+                const res = await bridge.quitAndInstallUpdate?.();
+                if (res && !res.ok) {
+                  throw new Error(res.error || 'Failed to restart and install update.');
+                }
+              },
+              close: async () => {},
+            },
+          };
+        } else {
+          return {
+            status: 'up-to-date',
+            message: configuredRepo
+              ? `You are running the latest version (v${currentVersion}) synced with ${configuredRepo}.`
+              : `You are running the latest version (v${currentVersion}).`,
+          };
+        }
+      }
+    } catch {
+      // Fall back to GitHub Releases API check cleanly
     }
   }
 

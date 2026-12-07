@@ -45,6 +45,10 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
 }) => {
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
+  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const [updateDownloadPercent, setUpdateDownloadPercent] = useState<number | null>(null);
+  const [isUpdateDownloaded, setIsUpdateDownloaded] = useState(false);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
   const [pinUnlockInput, setPinUnlockInput] = useState('');
   const [pinUnlockError, setPinUnlockError] = useState<string | null>(null);
 
@@ -211,8 +215,15 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
                   NoteNotes v{startupUpdate.version} Available
                 </div>
                 <div className="text-zinc-400">
-                  New GitHub release found (current: v{startupUpdate.currentVersion}).
+                  {isUpdateDownloaded
+                    ? 'Update downloaded and ready — restarting to install.'
+                    : isDownloadingUpdate
+                    ? `Downloading update${updateDownloadPercent !== null ? ` (${updateDownloadPercent}%)` : '...'}`
+                    : `New GitHub release found (current: v${startupUpdate.currentVersion}).`}
                 </div>
+                {updateInstallError && (
+                  <div className="text-red-400 text-[11px] mt-1">{updateInstallError}</div>
+                )}
               </div>
             </div>
             <button
@@ -232,16 +243,65 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
             >
               Later
             </button>
-            <a
-              href={startupUpdate.installerAssets?.[0]?.url || startupUpdate.releaseUrl || '#'}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={() => setShowUpdatePrompt(false)}
-              className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-            >
-              <Download size={12} />
-              Download Update
-            </a>
+            {startupUpdate.mode === 'electron-updater' ? (
+              isUpdateDownloaded ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUpdateInstallError(null);
+                    void startupUpdate.relaunchApp().catch(err => {
+                      setUpdateInstallError(
+                        err instanceof Error ? err.message : 'Failed to restart and install update.'
+                      );
+                    });
+                  }}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw size={12} />
+                  Restart &amp; Install
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isDownloadingUpdate}
+                  onClick={() => {
+                    setIsDownloadingUpdate(true);
+                    setUpdateDownloadPercent(0);
+                    setUpdateInstallError(null);
+                    void startupUpdate
+                      .downloadAndInstall(pct => setUpdateDownloadPercent(pct))
+                      .then(async () => {
+                        setIsUpdateDownloaded(true);
+                        setIsDownloadingUpdate(false);
+                        await startupUpdate.relaunchApp();
+                      })
+                      .catch(err => {
+                        setIsDownloadingUpdate(false);
+                        setUpdateInstallError(
+                          err instanceof Error ? err.message : 'Update download failed.'
+                        );
+                      });
+                  }}
+                  className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                >
+                  <Download size={12} />
+                  {isDownloadingUpdate
+                    ? `Downloading${updateDownloadPercent !== null ? ` ${updateDownloadPercent}%` : '...'}`
+                    : 'Install & Relaunch'}
+                </button>
+              )
+            ) : (
+              <a
+                href={startupUpdate.installerAssets?.[0]?.url || startupUpdate.releaseUrl || '#'}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setShowUpdatePrompt(false)}
+                className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+              >
+                <Download size={12} />
+                Download Update
+              </a>
+            )}
           </div>
         </div>
       )}

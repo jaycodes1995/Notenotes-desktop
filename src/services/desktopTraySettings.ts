@@ -36,8 +36,7 @@ export interface ElectronDesktopBridge {
   setQuickNoteAlwaysOnTop?: (pinned: boolean) => Promise<void>;
   setQuickNoteOpacity?: (
     opacity: number,
-    persist?: boolean,
-    preview?: boolean
+    persist?: boolean
   ) => Promise<number | void>;
   notifyQuickNoteSaved?: (payload: VaultExternalUpdatePayload) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
@@ -62,6 +61,16 @@ export interface ElectronDesktopBridge {
   onTraySyncNow?: (callback: () => void) => () => void;
   onVaultExternalUpdate?: (callback: (payload: VaultExternalUpdatePayload) => void) => () => void;
   onQuickNoteFocus?: (callback: () => void) => () => void;
+  checkDesktopUpdate?: () => Promise<{
+    supported: boolean;
+    updateInfo?: { version: string; releaseDate?: string; releaseNotes?: string } | null;
+    error?: string;
+  }>;
+  downloadDesktopUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  quitAndInstallUpdate?: () => Promise<{ ok: boolean; error?: string }>;
+  onUpdaterEvent?: (
+    callback: (payload: { type: string; version?: string; percent?: number; message?: string }) => void
+  ) => () => void;
 }
 
 export const TRAY_SETTINGS_STORAGE_KEY = 'notenotes_tray_settings_v1';

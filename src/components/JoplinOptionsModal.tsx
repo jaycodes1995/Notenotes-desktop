@@ -184,6 +184,9 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [isCleaningDups, setIsCleaningDups] = useState(false);
   const [cleanResultMsg, setCleanResultMsg] = useState<string | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const [updateDownloadPercent, setUpdateDownloadPercent] = useState<number | null>(null);
+  const [isUpdateDownloaded, setIsUpdateDownloaded] = useState(false);
   const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
   const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
@@ -1258,7 +1261,64 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        {pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
+                        {pendingUpdate.mode === 'electron-updater' ? (
+                          isUpdateDownloaded ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void pendingUpdate.relaunchApp().catch(err => {
+                                  setUpdateStatusMsg({
+                                    tone: 'error',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to restart and install update.',
+                                  });
+                                });
+                              }}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <RefreshCw size={12} /> Restart &amp; Install
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isDownloadingUpdate}
+                              onClick={async () => {
+                                setIsDownloadingUpdate(true);
+                                setUpdateDownloadPercent(0);
+                                setUpdateStatusMsg(null);
+                                try {
+                                  await pendingUpdate.downloadAndInstall(pct =>
+                                    setUpdateDownloadPercent(pct)
+                                  );
+                                  setIsUpdateDownloaded(true);
+                                  setIsDownloadingUpdate(false);
+                                  setUpdateStatusMsg({
+                                    tone: 'success',
+                                    text: `Update v${pendingUpdate.version} downloaded — restarting NoteNotes to install.`,
+                                  });
+                                  await pendingUpdate.relaunchApp();
+                                } catch (err) {
+                                  setIsDownloadingUpdate(false);
+                                  setUpdateStatusMsg({
+                                    tone: 'error',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to download desktop update.',
+                                  });
+                                }
+                              }}
+                              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                            >
+                              <Download size={12} />
+                              {isDownloadingUpdate
+                                ? `Downloading${updateDownloadPercent !== null ? ` ${updateDownloadPercent}%` : '...'}`
+                                : 'Install & Relaunch'}
+                            </button>
+                          )
+                        ) : pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
                           pendingUpdate.installerAssets.slice(0, 2).map((asset) => (
                             <a
                               key={asset.name}

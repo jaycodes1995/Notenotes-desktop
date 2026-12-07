@@ -82,6 +82,12 @@ import {
 } from '../services/editor/markdownKeymapHelpers';
 import { MarkdownPreview } from './MarkdownPreview';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
+import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
+import {
+  buildNoteImageUri,
+  isSupportedImageFile,
+  saveImageBlob,
+} from '../services/storage/imageStore';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -329,13 +335,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [opacityPercent, setOpacityPercent] = useState<number>(() =>
     readSavedQuickNoteOpacityPercent()
   );
-  const [isWindowHovered, setIsWindowHovered] = useState<boolean>(false);
-  const [isWindowFocused, setIsWindowFocused] = useState<boolean>(() =>
-    typeof document !== 'undefined' ? document.hasFocus() : false
-  );
-  const [lastTypedAt, setLastTypedAt] = useState<number>(0);
-  const [isTypingRecent, setIsTypingRecent] = useState<boolean>(false);
-  const [isSliderPreviewActive, setIsSliderPreviewActive] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
@@ -399,13 +398,13 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const pendingCommandRef = useRef<((view: EditorView) => void) | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const formatMenuRef = useRef<HTMLDivElement | null>(null);
-  const sliderPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isFormatMenuOpenRef = useRef<boolean>(isFormatMenuOpen);
   isFormatMenuOpenRef.current = isFormatMenuOpen;
   const initializedFolderRef = useRef<boolean>(false);
   const hasManualProfileSwitchRef = useRef<boolean>(false);
   const bodyInputRef = useRef<string>('');
   const bodySyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const plainPasteRequestedAtRef = useRef<number>(0);
   const loadGenRef = useRef<number>(0);
   const hotstringsRef = useRef<HotstringMap>(resolvedHotstrings);
   hotstringsRef.current = resolvedHotstrings;
@@ -680,60 +679,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [opacityPercent]
   );
 
-  const markTypingActivity = useCallback((target?: EventTarget | null) => {
-    if (target instanceof HTMLInputElement && target.type === 'range') {
-      return;
-    }
-    setLastTypedAt(Date.now());
-    setIsTypingRecent(true);
-    setIsWindowFocused(true);
-  }, []);
-
-  useEffect(() => {
-    if (!lastTypedAt) return;
-    setIsTypingRecent(true);
-    const timer = setTimeout(() => {
-      setIsTypingRecent(false);
-    }, 2000);
-    return () => clearTimeout(timer);
-  }, [lastTypedAt]);
-
-  useEffect(() => {
-    return () => {
-      if (sliderPreviewTimerRef.current) {
-        clearTimeout(sliderPreviewTimerRef.current);
-        sliderPreviewTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const hasOpenPopover =
-    isProfileMenuOpen ||
-    isFormatMenuOpen ||
-    activeBreadcrumbPath !== null ||
-    isCreatingSubfolder;
-
-  const effectiveOpacity = useMemo(() => {
-    if (opacityPercent >= 100) return 1;
-    if (isSliderPreviewActive) return preferredOpacity;
-    const isActivelyFocused =
-      isWindowFocused ||
-      (mode === 'window' && typeof document !== 'undefined' && document.hasFocus());
-    if (isActivelyFocused || isWindowHovered || isTypingRecent || hasOpenPopover) {
-      return 1;
-    }
-    return preferredOpacity;
-  }, [
-    mode,
-    opacityPercent,
-    preferredOpacity,
-    isSliderPreviewActive,
-    isWindowHovered,
-    isWindowFocused,
-    isTypingRecent,
-    hasOpenPopover,
-  ]);
-
   const handleOpacitySliderChange = useCallback(
     (rawPercent: number) => {
       const normalized = normalizeQuickNoteOpacityPercent(rawPercent);
@@ -743,23 +688,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       } catch {
         // Ignore storage errors
       }
-      if (sliderPreviewTimerRef.current) {
-        clearTimeout(sliderPreviewTimerRef.current);
-        sliderPreviewTimerRef.current = null;
-      }
-      if (normalized < 100) {
-        setIsSliderPreviewActive(true);
-        sliderPreviewTimerRef.current = setTimeout(() => {
-          sliderPreviewTimerRef.current = null;
-          setIsSliderPreviewActive(false);
-        }, 1200);
-      } else {
-        setIsSliderPreviewActive(false);
-      }
       if (mode === 'window') {
         const api = getElectronDesktopBridge();
         if (api?.setQuickNoteOpacity) {
-          void api.setQuickNoteOpacity(normalized / 100, true, true);
+          void api.setQuickNoteOpacity(normalized / 100, true);
         }
       }
     },
@@ -767,32 +699,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   );
 
   useEffect(() => {
-    if (mode !== 'window' || typeof window === 'undefined') return;
-    setIsWindowFocused(document.hasFocus());
-    const handleWinFocus = () => setIsWindowFocused(true);
-    const handleWinBlur = () => setIsWindowFocused(false);
-    const handleDocMouseLeave = () => {
-      setIsWindowHovered(false);
-      if (document.hasFocus()) {
-        setIsWindowFocused(true);
-      }
-    };
-    window.addEventListener('focus', handleWinFocus);
-    window.addEventListener('blur', handleWinBlur);
-    document.documentElement.addEventListener('mouseleave', handleDocMouseLeave);
-    return () => {
-      window.removeEventListener('focus', handleWinFocus);
-      window.removeEventListener('blur', handleWinBlur);
-      document.documentElement.removeEventListener('mouseleave', handleDocMouseLeave);
-    };
-  }, [mode]);
-
-  useEffect(() => {
     if (mode !== 'window') return;
     const api = getElectronDesktopBridge();
     if (!api?.setQuickNoteOpacity) return;
     const initialPreferred = readSavedQuickNoteOpacityPercent() / 100;
-    void api.setQuickNoteOpacity(initialPreferred, true, false);
+    void api.setQuickNoteOpacity(initialPreferred, true);
   }, [mode]);
 
   const runEditorCommand = useCallback(
@@ -1007,20 +918,16 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     };
   }, []);
 
-  const handleCmBodyChange = useCallback(
-    (nextVal: string) => {
-      bodyInputRef.current = nextVal;
-      markTypingActivity();
-      if (bodySyncTimerRef.current) {
-        clearTimeout(bodySyncTimerRef.current);
-      }
-      bodySyncTimerRef.current = setTimeout(() => {
-        bodySyncTimerRef.current = null;
-        setBodyInput(bodyInputRef.current);
-      }, 850);
-    },
-    [markTypingActivity]
-  );
+  const handleCmBodyChange = useCallback((nextVal: string) => {
+    bodyInputRef.current = nextVal;
+    if (bodySyncTimerRef.current) {
+      clearTimeout(bodySyncTimerRef.current);
+    }
+    bodySyncTimerRef.current = setTimeout(() => {
+      bodySyncTimerRef.current = null;
+      setBodyInput(bodyInputRef.current);
+    }, 850);
+  }, []);
 
   const handleSave = useCallback(
     async (action: 'close' | 'new') => {
@@ -1190,6 +1097,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               return false;
             }
 
+            if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v') {
+              plainPasteRequestedAtRef.current = Date.now();
+              return false;
+            }
+
             if (mod && !e.shiftKey && !e.altKey) {
               const lower = e.key.toLowerCase();
               if (lower === 'b') {
@@ -1274,6 +1186,80 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             }
 
             return false;
+          },
+          paste(e, view) {
+            const targetEl = e.target as HTMLElement | null;
+            if (targetEl?.closest('.cm-nn-table-widget')) return false;
+
+            const clipboard = e.clipboardData;
+            if (!clipboard) return false;
+
+            const forcePlainText = Date.now() - plainPasteRequestedAtRef.current < 500;
+            plainPasteRequestedAtRef.current = 0;
+
+            const html = clipboard.getData('text/html') || '';
+            const plain = clipboard.getData('text/plain') || '';
+
+            const pastedImages: File[] = [];
+            if (!forcePlainText) {
+              if (clipboard.items && clipboard.items.length > 0) {
+                for (const item of Array.from(clipboard.items)) {
+                  if (item.kind === 'file' && item.type.startsWith('image/')) {
+                    const file = item.getAsFile();
+                    if (file) pastedImages.push(file);
+                  }
+                }
+              }
+              if (pastedImages.length === 0 && clipboard.files && clipboard.files.length > 0) {
+                for (const file of Array.from(clipboard.files)) {
+                  if (isSupportedImageFile(file.name, file.type)) {
+                    pastedImages.push(file);
+                  }
+                }
+              }
+            }
+
+            const hasHtmlTable = /<table\b/i.test(html);
+            if (pastedImages.length > 0 && !hasHtmlTable) {
+              e.preventDefault();
+              e.stopPropagation();
+              void (async () => {
+                const snippets: string[] = [];
+                for (const file of pastedImages) {
+                  const imageId = await saveImageBlob(file, {
+                    fileName: file.name || 'image.png',
+                    mimeType: file.type,
+                  });
+                  const baseAlt = file.name ? file.name.replace(/\.[^.]+$/, '').trim() : '';
+                  const alt = baseAlt && baseAlt.toLowerCase() !== 'image' ? baseAlt : 'image';
+                  snippets.push(`![${alt}](${buildNoteImageUri(imageId)})`);
+                }
+                if (snippets.length === 0) return;
+                const insertText = snippets.join('\n');
+                const { from, to } = view.state.selection.main;
+                view.dispatch({
+                  changes: { from, to, insert: insertText },
+                  selection: { anchor: from + insertText.length },
+                  userEvent: 'input.paste',
+                  scrollIntoView: true,
+                });
+              })();
+              return true;
+            }
+
+            const converted = convertClipboardToMarkdown({ html, plain, forcePlainText });
+            if (!converted.handled) return false;
+
+            e.preventDefault();
+            e.stopPropagation();
+            const { from, to } = view.state.selection.main;
+            view.dispatch({
+              changes: { from, to, insert: converted.text },
+              selection: { anchor: from + converted.text.length },
+              userEvent: 'input.paste',
+              scrollIntoView: true,
+            });
+            return true;
           },
         })
       ),
@@ -1432,35 +1418,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       role={mode === 'overlay' ? 'dialog' : undefined}
       aria-label="Quick Note Mini Window"
       className={containerClass}
-      style={!hasElectronOpacityBridge ? { opacity: effectiveOpacity } : undefined}
-      onMouseEnter={() => setIsWindowHovered(true)}
-      onMouseLeave={() => {
-        setIsWindowHovered(false);
-        if (typeof document !== 'undefined' && document.hasFocus()) {
-          if (
-            mode === 'window' ||
-            (quickNoteRootRef.current &&
-              document.activeElement &&
-              quickNoteRootRef.current.contains(document.activeElement))
-          ) {
-            setIsWindowFocused(true);
-          }
-        }
-      }}
-      onKeyDownCapture={e => markTypingActivity(e.target)}
-      onInputCapture={e => markTypingActivity(e.target)}
-      onFocus={() => setIsWindowFocused(true)}
-      onBlur={e => {
-        if (mode === 'window') {
-          if (typeof document !== 'undefined' && !document.hasFocus()) {
-            setIsWindowFocused(false);
-          }
-          return;
-        }
-        if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
-          setIsWindowFocused(false);
-        }
-      }}
+      style={!hasElectronOpacityBridge ? { opacity: preferredOpacity } : undefined}
     >
       {/* Top Header */}
       <div className="min-h-10 py-1 px-2.5 bg-zinc-900 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-1.5 shrink-0">
@@ -1574,11 +1532,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
           <div
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-zinc-950/90 border border-zinc-800 text-[10px] text-zinc-300"
-            title={`Resting Opacity: ${opacityPercent}%${
-              opacityPercent < 100
-                ? ' (Stays 100% solid while focused or hovered)'
-                : ''
-            }`}
+            title={`Window Opacity: ${opacityPercent}%`}
           >
             <Droplet
               size={11}
@@ -1595,7 +1549,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               step={5}
               value={opacityPercent}
               onChange={e => handleOpacitySliderChange(Number(e.target.value))}
-              aria-label="Quick Note Resting Opacity"
+              aria-label="Quick Note Window Opacity"
               className="w-11 h-1 bg-zinc-700 rounded-full appearance-none cursor-pointer accent-cyan-400"
             />
             <span className="font-mono tabular-nums text-[10px] text-zinc-300 w-[29px] text-right shrink-0">
@@ -1860,7 +1814,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             type="text"
             value={titleInput}
             onChange={e => {
-              markTypingActivity(e.target);
               setTitleInput(e.target.value);
             }}
             onKeyDown={e => {
