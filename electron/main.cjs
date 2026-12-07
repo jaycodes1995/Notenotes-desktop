@@ -949,6 +949,15 @@ function createMainWindow(options = {}) {
   });
 }
 
+let quickNoteSliderPreviewTimer = null;
+
+function clearQuickNoteSliderPreviewTimer() {
+  if (quickNoteSliderPreviewTimer) {
+    clearTimeout(quickNoteSliderPreviewTimer);
+    quickNoteSliderPreviewTimer = null;
+  }
+}
+
 function safeSetQuickNoteOpacity(opacity) {
   if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
   if (typeof quickNoteWindow.setOpacity !== 'function') return;
@@ -961,6 +970,7 @@ function safeSetQuickNoteOpacity(opacity) {
 
 function openOrFocusQuickNoteWindow() {
   if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    clearQuickNoteSliderPreviewTimer();
     if (!quickNoteWindow.isVisible()) quickNoteWindow.show();
     if (quickNoteWindow.isMinimized()) quickNoteWindow.restore();
     quickNoteWindow.focus();
@@ -1001,7 +1011,13 @@ function openOrFocusQuickNoteWindow() {
   });
 
   quickNoteWindow.on('focus', () => {
+    clearQuickNoteSliderPreviewTimer();
     safeSetQuickNoteOpacity(1.0);
+  });
+
+  quickNoteWindow.on('blur', () => {
+    clearQuickNoteSliderPreviewTimer();
+    safeSetQuickNoteOpacity(clampQuickNoteOpacity(quickNoteOpacity));
   });
 
   attachSpellcheckContextMenu(quickNoteWindow);
@@ -1037,6 +1053,7 @@ function openOrFocusQuickNoteWindow() {
   }
 
   quickNoteWindow.on('closed', () => {
+    clearQuickNoteSliderPreviewTimer();
     quickNoteWindow = null;
   });
 }
@@ -2273,14 +2290,35 @@ ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
   }
 });
 
-ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true, applyWindow = true) => {
+ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true, preview = false) => {
   const clamped = clampQuickNoteOpacity(opacity);
   if (persist !== false) {
     quickNoteOpacity = clamped;
     saveQuickNotePrefsToDisk();
   }
-  if (applyWindow !== false) {
-    safeSetQuickNoteOpacity(clamped);
+  clearQuickNoteSliderPreviewTimer();
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    const isFocused =
+      typeof quickNoteWindow.isFocused === 'function' && quickNoteWindow.isFocused();
+    if (isFocused) {
+      if (preview === true && clamped < 1.0) {
+        safeSetQuickNoteOpacity(clamped);
+        quickNoteSliderPreviewTimer = setTimeout(() => {
+          quickNoteSliderPreviewTimer = null;
+          if (
+            quickNoteWindow &&
+            !quickNoteWindow.isDestroyed() &&
+            quickNoteWindow.isFocused()
+          ) {
+            safeSetQuickNoteOpacity(1.0);
+          }
+        }, 1200);
+      } else {
+        safeSetQuickNoteOpacity(1.0);
+      }
+    } else {
+      safeSetQuickNoteOpacity(clamped);
+    }
   }
   return clamped;
 });

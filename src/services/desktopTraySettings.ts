@@ -37,7 +37,7 @@ export interface ElectronDesktopBridge {
   setQuickNoteOpacity?: (
     opacity: number,
     persist?: boolean,
-    applyWindow?: boolean
+    preview?: boolean
   ) => Promise<number | void>;
   notifyQuickNoteSaved?: (payload: VaultExternalUpdatePayload) => Promise<void>;
   focusMainWindow?: () => Promise<void>;
