@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openQuickNoteWindow: () => ipcRenderer.invoke('quick-note:open'),
   closeQuickNoteWindow: () => ipcRenderer.invoke('quick-note:close'),
   setQuickNoteAlwaysOnTop: (pinned) => ipcRenderer.invoke('quick-note:set-always-on-top', pinned),
+  setQuickNoteOpacity: (opacity, persist = true) =>
+    ipcRenderer.invoke('quick-note:set-opacity', opacity, persist),
   notifyQuickNoteSaved: (payload) => ipcRenderer.invoke('quick-note:notify-saved', payload),
   focusMainWindow: () => ipcRenderer.invoke('window:open-main'),
   getIsHiddenToTray: () => ipcRenderer.invoke('window:is-hidden-to-tray'),

@@ -52,6 +52,7 @@ let isQuitting = false;
 let isMainWindowHiddenToTray = false;
 let traySettings = { ...DEFAULT_TRAY_SETTINGS };
 let registeredQuickNoteAccelerator = null;
+let quickNoteOpacity = 1.0;
 let appState = {
   activeProfileId: 'default',
   activeProfileUpdatedAt: 0,
@@ -65,6 +66,10 @@ if (!hasSingleInstanceLock) {
 
 function getTraySettingsFilePath() {
   return path.join(app.getPath('userData'), 'notenotes-tray-settings.json');
+}
+
+function getQuickNotePrefsFilePath() {
+  return path.join(app.getPath('userData'), 'notenotes-quicknote-prefs.json');
 }
 
 function getAppStateFilePath() {
@@ -650,6 +655,41 @@ function saveTraySettingsToDisk() {
   }
 }
 
+function clampQuickNoteOpacity(value) {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return 1.0;
+  const clamped = Math.min(1.0, Math.max(0.3, num));
+  return Math.round(clamped * 100) / 100;
+}
+
+function loadQuickNotePrefsFromDisk() {
+  try {
+    const filePath = getQuickNotePrefsFilePath();
+    if (!fsSync.existsSync(filePath)) return;
+    const raw = fsSync.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.opacity !== undefined) {
+      quickNoteOpacity = clampQuickNoteOpacity(parsed.opacity);
+    }
+  } catch {
+    quickNoteOpacity = 1.0;
+  }
+}
+
+function saveQuickNotePrefsToDisk() {
+  try {
+    const filePath = getQuickNotePrefsFilePath();
+    fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
+    fsSync.writeFileSync(
+      filePath,
+      JSON.stringify({ opacity: clampQuickNoteOpacity(quickNoteOpacity) }, null, 2),
+      'utf8'
+    );
+  } catch {
+    // Ignore quick-note prefs write failure
+  }
+}
+
 function isSafeExternalUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
@@ -922,6 +962,7 @@ function openOrFocusQuickNoteWindow() {
     return;
   }
 
+  const initialOpacity = clampQuickNoteOpacity(quickNoteOpacity);
   quickNoteWindow = new BrowserWindow({
     width: 420,
     height: 340,
@@ -930,6 +971,7 @@ function openOrFocusQuickNoteWindow() {
     alwaysOnTop: true,
     resizable: true,
     autoHideMenuBar: true,
+    opacity: initialOpacity,
     title: 'NoteNotes — Quick Note',
     icon: getWindowIconOption(),
     backgroundColor: '#09090b',
@@ -941,6 +983,12 @@ function openOrFocusQuickNoteWindow() {
       spellcheck: true,
     },
   });
+
+  try {
+    quickNoteWindow.setOpacity(initialOpacity);
+  } catch {
+    // Ignore platforms where setOpacity is unsupported
+  }
 
   attachSpellcheckContextMenu(quickNoteWindow);
 
@@ -2198,6 +2246,22 @@ ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
   }
 });
 
+ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true) => {
+  const clamped = clampQuickNoteOpacity(opacity);
+  if (persist !== false) {
+    quickNoteOpacity = clamped;
+    saveQuickNotePrefsToDisk();
+  }
+  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+    try {
+      quickNoteWindow.setOpacity(clamped);
+    } catch {
+      // Ignore platforms where setOpacity is unsupported
+    }
+  }
+  return clamped;
+});
+
 ipcMain.handle('quick-note:notify-saved', (_event, payload) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('vault:note-external-update', payload);
@@ -2308,6 +2372,7 @@ if (hasSingleInstanceLock) {
   app.whenReady().then(() => {
     loadAppStateFromDisk();
     loadTraySettingsFromDisk();
+    loadQuickNotePrefsFromDisk();
     const startHidden = wasLaunchedHiddenAtLogin() && traySettings.minimizeToTray;
     createSystemTray();
     createMainWindow({ startHidden });
