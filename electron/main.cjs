@@ -658,7 +658,7 @@ function saveTraySettingsToDisk() {
 function clampQuickNoteOpacity(value) {
   const num = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(num)) return 1.0;
-  const clamped = Math.min(1.0, Math.max(0.3, num));
+  const clamped = Math.min(1.0, Math.max(0.6, num));
   return Math.round(clamped * 100) / 100;
 }
 
@@ -955,6 +955,7 @@ function openOrFocusQuickNoteWindow() {
     if (quickNoteWindow.isMinimized()) quickNoteWindow.restore();
     quickNoteWindow.focus();
     try {
+      quickNoteWindow.setOpacity(1.0);
       quickNoteWindow.webContents.send('quick-note:focus');
     } catch {
       // Ignore if not ready
@@ -962,7 +963,7 @@ function openOrFocusQuickNoteWindow() {
     return;
   }
 
-  const initialOpacity = clampQuickNoteOpacity(quickNoteOpacity);
+  const savedRestingOpacity = clampQuickNoteOpacity(quickNoteOpacity);
   quickNoteWindow = new BrowserWindow({
     width: 420,
     height: 340,
@@ -971,7 +972,7 @@ function openOrFocusQuickNoteWindow() {
     alwaysOnTop: true,
     resizable: true,
     autoHideMenuBar: true,
-    opacity: initialOpacity,
+    opacity: 1.0,
     title: 'NoteNotes — Quick Note',
     icon: getWindowIconOption(),
     backgroundColor: '#09090b',
@@ -984,11 +985,23 @@ function openOrFocusQuickNoteWindow() {
     },
   });
 
-  try {
-    quickNoteWindow.setOpacity(initialOpacity);
-  } catch {
-    // Ignore platforms where setOpacity is unsupported
-  }
+  quickNoteWindow.once('ready-to-show', () => {
+    if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
+    try {
+      quickNoteWindow.setOpacity(quickNoteWindow.isFocused() ? 1.0 : savedRestingOpacity);
+    } catch {
+      // Ignore platforms where setOpacity is unsupported
+    }
+  });
+
+  quickNoteWindow.on('focus', () => {
+    if (!quickNoteWindow || quickNoteWindow.isDestroyed()) return;
+    try {
+      quickNoteWindow.setOpacity(1.0);
+    } catch {
+      // Ignore platforms where setOpacity is unsupported
+    }
+  });
 
   attachSpellcheckContextMenu(quickNoteWindow);
 
@@ -2246,13 +2259,13 @@ ipcMain.handle('quick-note:set-always-on-top', (_event, pinned) => {
   }
 });
 
-ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true) => {
+ipcMain.handle('quick-note:set-opacity', (_event, opacity, persist = true, applyWindow = true) => {
   const clamped = clampQuickNoteOpacity(opacity);
   if (persist !== false) {
     quickNoteOpacity = clamped;
     saveQuickNotePrefsToDisk();
   }
-  if (quickNoteWindow && !quickNoteWindow.isDestroyed()) {
+  if (applyWindow !== false && quickNoteWindow && !quickNoteWindow.isDestroyed()) {
     try {
       quickNoteWindow.setOpacity(clamped);
     } catch {
