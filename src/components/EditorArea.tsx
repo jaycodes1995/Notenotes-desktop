@@ -891,7 +891,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             <div
               role="region"
               aria-label="Bulk note actions"
-              className="absolute bottom-3 inset-x-2.5 z-20 flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700/90 shadow-2xl text-[11px]"
+              className="absolute bottom-3 inset-x-2.5 z-20 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700/90 shadow-2xl text-[11px]"
             >
               <span className="font-semibold text-white tabular-nums truncate">
                 {selectedNoteIds.length} note{selectedNoteIds.length === 1 ? '' : 's'} selected
@@ -921,7 +921,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                   title="Move selected notes to Trash"
                 >
                   <Trash2 size={12} />
-                  <span className="hidden sm:inline">Trash</span>
+                  <span>Move to Trash</span>
                 </button>
                 <button
                   type="button"
@@ -1577,6 +1577,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                 >
                   <MarkdownPreview
                     content={activeNote.content}
+                    noteId={activeNote.id}
+                    noteTitle={activeNote.title}
                     onSelectWikiLink={onSelectNoteByTitle}
                     onToggleCheckbox={(currentTaskIdx) => {
                       const lines = activeNote.content.split('\n');

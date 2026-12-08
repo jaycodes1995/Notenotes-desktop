@@ -53,6 +53,8 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
 
   const showToastRef = useRef(vault.showToast);
   showToastRef.current = vault.showToast;
+  const vaultRef = useRef(vault);
+  vaultRef.current = vault;
 
   useEffect(() => {
     handleWebOAuthPopupReturnIfPresent();
@@ -62,9 +64,30 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     pluginManager.setNoticeHandler((message, tone) => {
       showToastRef.current(message, tone);
     });
+    pluginManager.setVaultContextProvider({
+      getActiveProfileName: () => vaultRef.current.activeProfile?.name || 'Default',
+      getActiveNote: () => vaultRef.current.activeNote || null,
+      appendToActiveNote: async (text: string) => {
+        const active = vaultRef.current.activeNote;
+        if (!active || active.locked) return false;
+        const nextContent = active.content ? `${active.content}\n${text}` : text;
+        vaultRef.current.updateNote(active.id, { content: nextContent });
+        return true;
+      },
+      createNote: async opts => {
+        const created = await vaultRef.current.createNote(
+          opts.title || 'Untitled Note',
+          opts.notebook,
+          opts.content || '',
+          Boolean(opts.isTodo)
+        );
+        return created?.id || null;
+      },
+    });
     void pluginManager.initialize();
     return () => {
       pluginManager.setNoticeHandler(null);
+      pluginManager.setVaultContextProvider(null);
     };
   }, []);
 

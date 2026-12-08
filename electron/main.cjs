@@ -2643,6 +2643,90 @@ ipcMain.handle('plugins:list-local-dir', async () => {
   return results;
 });
 
+ipcMain.handle('plugins:install-local-dir', async (_event, payload) => {
+  if (!payload || typeof payload !== 'object' || !payload.manifest || typeof payload.manifest !== 'object') {
+    return { ok: false, error: 'Invalid plugin package payload.' };
+  }
+  const rawId = String(payload.manifest.id || payload.manifest.name || '').trim().toLowerCase();
+  const safeId = rawId
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^\.+/, '')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+
+  if (!safeId || safeId === '.' || safeId === '..') {
+    return { ok: false, error: 'Invalid plugin ID.' };
+  }
+
+  const pluginsDir = getUserPluginsDir();
+  await fs.mkdir(pluginsDir, { recursive: true });
+  const targetDir = resolveConfinedPath(pluginsDir, safeId);
+  if (!targetDir) {
+    return { ok: false, error: 'Invalid plugin installation path.' };
+  }
+
+  try {
+    const manifestJson = JSON.stringify(payload.manifest, null, 2);
+    if (Buffer.byteLength(manifestJson, 'utf8') > MAX_LOCAL_PLUGIN_FILE_BYTES) {
+      return { ok: false, error: 'Plugin manifest exceeds 1 MB limit.' };
+    }
+    if (typeof payload.code === 'string' && Buffer.byteLength(payload.code, 'utf8') > MAX_LOCAL_PLUGIN_FILE_BYTES) {
+      return { ok: false, error: 'Plugin script exceeds 1 MB limit.' };
+    }
+    if (typeof payload.css === 'string' && Buffer.byteLength(payload.css, 'utf8') > MAX_LOCAL_PLUGIN_FILE_BYTES) {
+      return { ok: false, error: 'Plugin stylesheet exceeds 1 MB limit.' };
+    }
+
+    await fs.mkdir(targetDir, { recursive: true });
+    const manifestPath = resolveConfinedPath(targetDir, 'manifest.json');
+    if (!manifestPath) {
+      return { ok: false, error: 'Invalid manifest file path.' };
+    }
+    await fs.writeFile(manifestPath, manifestJson, 'utf8');
+
+    const mainFileName =
+      typeof payload.manifest.main === 'string' &&
+      payload.manifest.main.trim() &&
+      !payload.manifest.main.includes('/') &&
+      !payload.manifest.main.includes('\\') &&
+      !payload.manifest.main.includes('..')
+        ? payload.manifest.main.trim()
+        : 'main.js';
+    const mainPath = resolveConfinedPath(targetDir, mainFileName);
+    if (mainPath) {
+      if (typeof payload.code === 'string') {
+        await fs.writeFile(mainPath, payload.code, 'utf8');
+      } else if (fsSync.existsSync(mainPath)) {
+        await fs.rm(mainPath, { force: true });
+      }
+    }
+
+    const cssFileName =
+      typeof payload.manifest.css === 'string' &&
+      payload.manifest.css.trim().endsWith('.css') &&
+      !payload.manifest.css.includes('/') &&
+      !payload.manifest.css.includes('\\') &&
+      !payload.manifest.css.includes('..')
+        ? payload.manifest.css.trim()
+        : 'styles.css';
+    const cssPath = resolveConfinedPath(targetDir, cssFileName);
+    if (cssPath) {
+      if (typeof payload.css === 'string' && payload.css.trim()) {
+        await fs.writeFile(cssPath, payload.css, 'utf8');
+      } else if (fsSync.existsSync(cssPath)) {
+        await fs.rm(cssPath, { force: true });
+      }
+    }
+
+    return { ok: true, folderName: safeId, path: targetDir };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to write plugin files to disk.',
+    };
+  }
+});
+
 ipcMain.handle('plugins:remove-local-dir', async (_event, folderName) => {
   const pluginsDir = getUserPluginsDir();
   const targetPath = resolveConfinedPath(pluginsDir, folderName);

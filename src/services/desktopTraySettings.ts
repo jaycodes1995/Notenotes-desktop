@@ -75,6 +75,11 @@ export interface ElectronDesktopBridge {
   getPluginsDirectory?: () => Promise<{ path: string }>;
   openPluginsDirectory?: () => Promise<{ ok: boolean; path?: string; error?: string }>;
   listLocalPlugins?: () => Promise<ElectronLocalPluginPackage[]>;
+  installLocalPluginDir?: (payload: {
+    manifest: Record<string, unknown>;
+    code?: string;
+    css?: string;
+  }) => Promise<{ ok: boolean; folderName?: string; path?: string; error?: string }>;
   removeLocalPluginDir?: (folderName: string) => Promise<{ ok: boolean; error?: string }>;
 }
 

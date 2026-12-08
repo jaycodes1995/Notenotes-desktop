@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ZoomIn } from 'lucide-react';
@@ -12,6 +12,7 @@ import {
   resolveImageUrl,
 } from '../services/storage/imageStore';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
+import { pluginManager, usePluginRuntime } from '../services/plugins/pluginManager';
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -152,6 +153,8 @@ const MarkdownImage: React.FC<MarkdownImageProps> = ({
 
 export interface MarkdownPreviewProps {
   content: string;
+  noteId?: string;
+  noteTitle?: string;
   compact?: boolean;
   className?: string;
   onToggleCheckbox?: (checkboxIndex: number) => void;
@@ -161,6 +164,8 @@ export interface MarkdownPreviewProps {
 
 export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   content,
+  noteId,
+  noteTitle,
   compact = false,
   className = '',
   onToggleCheckbox,
@@ -168,7 +173,28 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   onImageClick,
 }) => {
   const [lightboxImage, setLightboxImage] = useState<LightboxImageInfo | null>(null);
+  const pluginRuntime = usePluginRuntime();
   let checkboxRenderIdx = 0;
+
+  const processedContent = useMemo(() => {
+    if (
+      !pluginRuntime.communityPluginsEnabled ||
+      pluginRuntime.markdownPostProcessors.length === 0
+    ) {
+      return content;
+    }
+    return pluginManager.runMarkdownPostProcessors(content, {
+      noteId,
+      noteTitle,
+      mode: 'preview',
+    });
+  }, [
+    content,
+    noteId,
+    noteTitle,
+    pluginRuntime.communityPluginsEnabled,
+    pluginRuntime.markdownPostProcessors,
+  ]);
 
   const handleOpenLightbox = (info: LightboxImageInfo) => {
     if (onImageClick) {
@@ -234,7 +260,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
             },
           }}
         >
-          {content}
+          {processedContent}
         </ReactMarkdown>
       </div>
       {!onImageClick && (

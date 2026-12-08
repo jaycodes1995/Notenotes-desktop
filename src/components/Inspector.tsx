@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FileText, Link2, BookOpen, Clock, Hash, PanelRightClose } from 'lucide-react';
+import { FileText, Link2, BookOpen, Hash, PanelRightClose, Puzzle } from 'lucide-react';
 import { Note, BacklinkInfo } from '../types/note';
+import { usePluginRuntime } from '../services/plugins/pluginManager';
 
 interface InspectorProps {
   isOpen: boolean;
@@ -11,6 +12,7 @@ interface InspectorProps {
   onSelectNoteByTitle: (title: string) => void;
   onJumpToHeading: (headingText: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
+  onRunPluginEditorAction?: (actionKey: string) => void;
   width?: number;
 }
 
@@ -23,8 +25,10 @@ export const Inspector: React.FC<InspectorProps> = ({
   onSelectNoteByTitle,
   onJumpToHeading,
   onOpenStatsModal,
+  onRunPluginEditorAction,
   width = 280,
 }) => {
+  const pluginRuntime = usePluginRuntime();
   // Throttle note text parsing by 250ms to keep typing buttery smooth
   const [debouncedContent, setDebouncedContent] = useState<string>(() => activeNote?.content || '');
   const prevNoteIdRef = useRef<string | undefined>(activeNote?.id);
@@ -213,6 +217,31 @@ export const Inspector: React.FC<InspectorProps> = ({
             </div>
           )}
         </div>
+
+        {/* Community Plugin Actions (zero overhead when disabled) */}
+        {pluginRuntime.communityPluginsEnabled && pluginRuntime.editorActions.length > 0 && (
+          <div>
+            <div className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider mb-2 flex items-center gap-1">
+              <Puzzle size={13} className="text-cyan-400" /> Plugin Actions ({pluginRuntime.editorActions.length})
+            </div>
+            <div className="space-y-1">
+              {pluginRuntime.editorActions.map(action => (
+                <button
+                  key={action.key}
+                  type="button"
+                  onClick={() => onRunPluginEditorAction?.(action.key)}
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950/70 hover:bg-zinc-800 border border-zinc-800/80 text-zinc-200 hover:text-white transition text-left"
+                  title={action.shortcut ? `${action.label} (${action.shortcut})` : action.label}
+                >
+                  <span className="truncate font-medium">{action.label}</span>
+                  {action.shortcut && (
+                    <span className="text-[10px] font-mono text-zinc-500 shrink-0">{action.shortcut}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
       </div>
     </>

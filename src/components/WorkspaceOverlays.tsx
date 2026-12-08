@@ -220,12 +220,16 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         isOpen={Boolean(noteMoverTargetIds && noteMoverTargetIds.length > 0)}
         onClose={() => onCloseNoteMover?.()}
         profileId={vault.activeProfileId}
+        activeProfileColor={vault.activeProfile.color}
+        activeProfileName={vault.activeProfile.name}
+        activeTheme={vault.editorPrefs.theme || 'dark'}
         targetNotes={vault.notes.filter(
           n => !n.trash && Boolean(noteMoverTargetIds?.includes(n.id))
         )}
         notebooks={vault.notebooks}
         allNotes={vault.notes}
         currentNotebook={vault.selectedNotebook}
+        onCreateNotebook={vault.createNotebook}
         onMoveNotes={async (ids, target) => {
           const moved = await vault.moveNotesBatch(ids, target);
           if (moved > 0) {

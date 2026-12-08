@@ -119,7 +119,9 @@ export default function App() {
         activeNote={vault.activeNote} outgoingWikilinks={vault.outgoingWikilinks}
         incomingBacklinks={vault.incomingBacklinks} onSelectNoteByTitle={handleSelectNoteByTitle}
         onJumpToHeading={(text, lineIndex) => setJumpToHeadingRequest({ text, lineIndex, nonce: Date.now() })}
-        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)} width={widths.inspectorWidth}
+        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
+        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
+        width={widths.inspectorWidth}
       />
       <WorkspaceOverlays
         vault={vault} openNoteTab={openNoteTab} onOpenQuickNote={handleOpenQuickNote}

@@ -84,5 +84,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getPluginsDirectory: () => ipcRenderer.invoke('plugins:get-directory'),
   openPluginsDirectory: () => ipcRenderer.invoke('plugins:open-directory'),
   listLocalPlugins: () => ipcRenderer.invoke('plugins:list-local-dir'),
+  installLocalPluginDir: (payload) => ipcRenderer.invoke('plugins:install-local-dir', payload),
   removeLocalPluginDir: (folderName) => ipcRenderer.invoke('plugins:remove-local-dir', folderName),
 });
