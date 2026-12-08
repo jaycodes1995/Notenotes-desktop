@@ -1,34 +1,46 @@
-# NoteNotes
+NoteNotes
+Overview
+NoteNotes is a local-first Markdown desktop app designed for everyday writing, study notes, and large personal knowledge bases without subscription paywalls or heavy plugin stacks. Notes and media live locally first for fast response times across large vaults, while syncing or exporting cleanly as standard .md files into NoteNotes_Backup/<profile>/.
 
-A local-first Markdown knowledge base and note-taking desktop application built with Electron, React, and TypeScript—designed for fast everyday writing, isolated multi-vault profiles, native productivity tools without plugin bloat, and flexible cloud or local backups[cite: 1, 2, 3, 4].
+Features
+Local-First Speed at Scale: Uses per-profile IndexedDB databases (notenotes-db and notenotes-db-<profileId>) as the primary runtime store, keeping typing responsive across large vaults without waiting on network calls.
 
-## Features
+Isolated Multi-Vault Profiles: Create separate vaults/profiles (such as main, education, gaming, or test vaults) with their own databases, folder hierarchies, per-vault theme/color options, and scoped NoteNotes_Backup/<profile>/ sync folders.
 
-- **Local-First Performance at Scale:** Uses per-profile IndexedDB databases (`notenotes-db` and `notenotes-db-<profileId>`) as the primary runtime store so typing stays responsive (around 16–32 ms latency) across large vaults without waiting on network calls[cite: 1, 2, 3, 4].
-- **Isolated Multi-Profile Vaults:** Create and switch between separate vaults/profiles (such as `main`, `education`, or test vaults) with their own databases, folder trees, per-vault theme/color options, and scoped `NoteNotes_Backup/<profile>/` sync paths[cite: 1, 2, 4].
-- **Markdown Editor & Built-In Ergonomics:**
-  - Multi-note tabs, live Markdown editing / preview, and smart list continuation[cite: 1, 4].
-  - Interactive click-to-type Markdown tables (including a 10×10 hover-grid picker and row/column/table controls)[cite: 1].
-  - Custom text-expansion hotstrings (such as `;l;`, `;qn;`, and `;meet;`), find-and-replace, version history snapshots, vault statistics, and duplicate note merging[cite: 1, 4].
-  - Quick Note Mover (`Ctrl+Shift+M`) and multi-select bulk actions[cite: 1].
-- **Quick Note Mini Window & System Tray:** Always-on-top Quick Note window with profile switching, breadcrumb folder selection, formatting controls, and timestamps, paired with Windows system tray support and optional launch-on-startup (`--hidden` to tray)[cite: 1].
-- **Flexible Import & Export:** Import Markdown folders, `.jex`, `.enex`, and `.zip` archives, and export a single profile or an all-profiles `NoteNotes_Backup.zip` archive (`profiles.json` plus per-profile folders).
-- **Multi-Target Sync & Safety Guardrails:** Supports **Google Drive** and **Dropbox** (OAuth2 PKCE), **WebDAV**, **S3-compatible** storage, and **Local Folder** mirroring—with **Pause Sync**, **Pull-First** safe defaults, **Push (Local → Cloud)** / **Pull (Cloud → Local)** / **Two-Way Merge** modes, scheduled auto-push intervals, tray sync guards, and deletion/empty-vault safeguards[cite: 1, 2, 3, 4].
-- **Auto-Updates & Extensibility:** Supports GitHub Releases auto-updates (`electron-updater`) for public releases, with plans for a community plugin registry (`community-plugins.json` / `note-notes` plugin hooks)[cite: 1, 2, 4].
+Clean 3-Pane Workspace & Unified Options: Features a streamlined layout, collapsible/focused panels, multi-note tabs, Vault Statistics with duplicate merging, a Note Mover (Ctrl+Shift+M), and a unified Options hub covering Note & Editor Options, Hotkeys & Hotstrings, Custom Snippets, Sync & Backup, and Import & Export.
 
-## How Storage & Sync Work
+Rich Markdown & Interactive Tables: Supports live Markdown editing and preview, smart list/task continuation, in-note Find & Replace, Version History snapshots, HTML/table-to-Markdown paste, and interactive click-to-type Markdown tables (including a 10×10 grid picker).
 
-- **Local First:** Notes, folders, and local images (`imageStore` in IndexedDB) are written locally first so offline work stays fast and self-contained[cite: 1, 3].
-- **Portable Markdown Layout:** Synced and exported vaults mirror into `NoteNotes_Backup/<profile>/` using `.md` files and metadata so notes remain readable outside the app[cite: 1, 3, 4].
-- **Controlled Outward Sync:** Changes push to configured targets manually or on a scheduled interval when unpaused, keeping each profile's remote folder isolated[cite: 1, 2, 3, 4].
+Quick Note Mini Window & System Tray: Capture notes fast via Alt+Q or ;qn; in an always-on-top Quick Note popup with profile switching, breadcrumb folder targeting, formatting controls, timestamps, and Windows system tray / optional startup (--hidden) support.
 
-## Platforms & Releases
+Flexible Import, Export & Sync: Import Markdown folders, .jex, .enex, and .zip archives; export single vaults or an all-profiles NoteNotes_Backup.zip archive; and sync via Google Drive, Dropbox (OAuth2 PKCE), WebDAV, S3-compatible storage, or Local Folder mirroring with Push/Pull controls, scheduled intervals, and safety guardrails.
 
-- **Windows:** Packaged NSIS installer (`.exe`) with GitHub Releases auto-update support (`latest.yml` / `.blockmap`)[cite: 1, 2].
-- **Linux:** Packaged `.AppImage` (and optional `.deb`) builds via `electron-builder`[cite: 1, 3].
-- **License:** **MIT License**[cite: 1, 2].
+Auto-Updates: Built-in GitHub Releases auto-updater support via electron-updater for public releases.
 
-## Sync & Setup Notes
+Installation & Releases
+Download the latest release from the Releases page on GitHub:
 
-- **Google Drive & Dropbox:** Connect your account in **Sync & Backup** using OAuth2 PKCE to sync with `NoteNotes_Backup/<profile>/`[cite: 1, 2].
-- **WebDAV, S3 & Local Folder:** Enter your endpoint/credentials or target local folder path directly in **Sync & Backup** (pointing **Local Folder** sync at a OneDrive, Dropbox, or synced directory works without extra OAuth setup)[cite: 1, 2, 3, 4].
+Windows: NSIS installer (.exe) with automatic update support (latest.yml / .blockmap).
+
+Linux: .AppImage desktop build.
+
+Sync & Backups
+NoteNotes stores data locally first in IndexedDB (including persistent image storage via imageStore) and mirrors/exports to a portable NoteNotes_Backup/<profile>/ structure containing .md notes and metadata so your notes stay readable outside the app.
+
+Google Drive & Dropbox: Connect through Options → Sync & Backup to sync with NoteNotes_Backup/<profile>/.
+
+WebDAV, S3 & Local Folder: Configure endpoints, credentials, or a local directory (such as a OneDrive or other synced folder) directly in Options → Sync & Backup.
+
+Safety Controls: Supports pausing sync, choosing Push (Local → Cloud) vs. Pull (Cloud → Local) modes, configuring scheduled auto-push intervals, and protecting against accidental bulk wipes.
+
+Editor & Shortcuts
+Quick Note: Open with Alt+Q or expand ;qn; while writing.
+
+Hotstrings & Snippets: Use built-in and custom text-expansion hotstrings (such as ;l;, ;qn;, and ;meet;) and reusable snippets.
+
+Note Mover: Move notes cleanly across nested folders with Ctrl+Shift+M using breadcrumb navigation.
+
+Roadmap & Plugins
+Daily-Driver Stabilization: Ongoing real-world use, media/import polish, and reliable OAuth token refresh handling.
+
+Community Plugins: Planned extension API and GitHub registry discovery (topic:notenotes-plugin) so contributors and forks can add custom tools and integrations.
