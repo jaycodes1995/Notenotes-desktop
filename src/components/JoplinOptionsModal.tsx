@@ -23,6 +23,7 @@ import {
   ChevronDown,
   ChevronUp,
   Pencil,
+  Puzzle,
 } from 'lucide-react';
 import {
   AvailableAppUpdate,
@@ -80,6 +81,7 @@ import {
 } from '../services/import/multiAppImporter';
 import { SyncSettingsModal } from './SyncSettingsModal';
 import { ImportAppsModal } from './ImportAppsModal';
+import { PluginsTab } from './PluginsTab';
 
 interface JoplinOptionsModalProps {
   isOpen: boolean;
@@ -559,8 +561,19 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => handleSelectTab('plugins')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+                tab === 'plugins'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Puzzle size={13} /> Plugins
+            </button>
+            <button
+              type="button"
               onClick={() => handleSelectTab('sync')}
-              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
                 tab === 'sync'
                   ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
                   : 'font-medium text-zinc-400 hover:text-white'
@@ -577,7 +590,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
             <button
               type="button"
               onClick={() => handleSelectTab('import')}
-              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition ${
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
                 tab === 'import'
                   ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
                   : 'font-medium text-zinc-400 hover:text-white'
@@ -1837,6 +1850,8 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 nextAutoSyncAt={nextAutoSyncAt}
               />
             )}
+
+          {tab === 'plugins' && <PluginsTab />}
 
           {tab === 'import' && onImportFiles && (
             <ImportAppsModal

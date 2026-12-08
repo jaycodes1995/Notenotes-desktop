@@ -37,6 +37,8 @@ interface WorkspaceOverlaysProps {
   noteMoverTargetIds?: string[] | null;
   onOpenNoteMover?: (noteIds?: string[]) => void;
   onCloseNoteMover?: () => void;
+  onRunPluginEditorAction?: (actionKey: string) => void;
+  onRunPluginNoteTransformer?: (transformerKey: string, mode: 'apply' | 'export') => void;
 }
 
 export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
@@ -51,6 +53,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   noteMoverTargetIds = null,
   onOpenNoteMover,
   onCloseNoteMover,
+  onRunPluginEditorAction,
+  onRunPluginNoteTransformer,
 }) => {
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
@@ -112,6 +116,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
         onOpenOptionsModal={vault.openOptionsModal}
         onOpenNoteMover={onOpenNoteMover ? () => onOpenNoteMover() : undefined}
+        onRunPluginEditorAction={onRunPluginEditorAction}
+        onRunPluginNoteTransformer={onRunPluginNoteTransformer}
       />
       <TaskAggregatorModal
         isOpen={vault.isTaskModalOpen}

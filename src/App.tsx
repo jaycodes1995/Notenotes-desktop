@@ -17,7 +17,8 @@ export default function App() {
   const {
     pinUnlockProfile, setPinUnlockProfile, isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen,
     selectedNoteIds, setSelectedNoteIds, noteMoverTargetIds, openNoteMover, closeNoteMover,
-    handleOpenQuickNote, openNoteTab, runActionById, handleSelectNoteByTitle, handleSidebarSelectProfile,
+    handleOpenQuickNote, openNoteTab, runActionById, runPluginEditorAction, runPluginNoteTransformer,
+    handleSelectNoteByTitle, handleSidebarSelectProfile,
   } = useWorkspaceEffects(vault);
   const sidebarDragStartWidthRef = useRef<number>(widths.sidebarWidth);
   const inspectorDragStartWidthRef = useRef<number>(widths.inspectorWidth);
@@ -101,6 +102,8 @@ export default function App() {
         selectedNoteIds={selectedNoteIds}
         onChangeSelectedNoteIds={setSelectedNoteIds}
         onOpenNoteMover={openNoteMover}
+        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
+        onRunPluginNoteTransformer={(key, mode) => void runPluginNoteTransformer(key, mode)}
       />
       {vault.isInspectorOpen && vault.activeNote && (
         <ResizeHandle
@@ -126,6 +129,8 @@ export default function App() {
         noteMoverTargetIds={noteMoverTargetIds}
         onOpenNoteMover={openNoteMover}
         onCloseNoteMover={closeNoteMover}
+        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
+        onRunPluginNoteTransformer={(key, mode) => void runPluginNoteTransformer(key, mode)}
       />
     </div>
   );

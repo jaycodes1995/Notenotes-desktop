@@ -1,4 +1,5 @@
 import { Note } from '../types/note';
+import { ElectronLocalPluginPackage } from '../types/plugin';
 
 export interface TrayBehaviorSettings {
   minimizeToTray: boolean;
@@ -71,6 +72,10 @@ export interface ElectronDesktopBridge {
   onUpdaterEvent?: (
     callback: (payload: { type: string; version?: string; percent?: number; message?: string }) => void
   ) => () => void;
+  getPluginsDirectory?: () => Promise<{ path: string }>;
+  openPluginsDirectory?: () => Promise<{ ok: boolean; path?: string; error?: string }>;
+  listLocalPlugins?: () => Promise<ElectronLocalPluginPackage[]>;
+  removeLocalPluginDir?: (folderName: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export const TRAY_SETTINGS_STORAGE_KEY = 'notenotes_tray_settings_v1';

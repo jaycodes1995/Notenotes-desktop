@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNotesVault } from './useNotesVault';
 import { matchesShortcut } from '../services/shortcuts';
 import { ShortcutActionId, VaultProfile } from '../types/note';
@@ -9,6 +9,7 @@ import {
   matchesElectronAccelerator,
   syncTraySettingsToElectron,
 } from '../services/desktopTraySettings';
+import { pluginManager } from '../services/plugins/pluginManager';
 
 export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
@@ -50,8 +51,21 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     setNoteMoverTargetIds(null);
   }, []);
 
+  const showToastRef = useRef(vault.showToast);
+  showToastRef.current = vault.showToast;
+
   useEffect(() => {
     handleWebOAuthPopupReturnIfPresent();
+  }, []);
+
+  useEffect(() => {
+    pluginManager.setNoticeHandler((message, tone) => {
+      showToastRef.current(message, tone);
+    });
+    void pluginManager.initialize();
+    return () => {
+      pluginManager.setNoticeHandler(null);
+    };
   }, []);
 
   useEffect(() => {
@@ -136,6 +150,60 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     [vault, handleOpenQuickNote, openNoteMover]
   );
 
+  const runPluginEditorAction = useCallback(
+    async (actionKey: string) => {
+      const targetNote = vault.activeNote;
+      const res = await pluginManager.executeEditorAction(actionKey, targetNote);
+      if (res.ok && res.patch && targetNote) {
+        if (targetNote.locked) {
+          vault.showToast('Note is locked (read-only). Unlock it to apply plugin edits.', 'info');
+          return;
+        }
+        vault.updateNote(targetNote.id, res.patch);
+      }
+    },
+    [vault]
+  );
+
+  const runPluginNoteTransformer = useCallback(
+    async (transformerKey: string, mode: 'apply' | 'export') => {
+      const targetNote = vault.activeNote;
+      if (!targetNote) {
+        vault.showToast('Select a note first to run a plugin transformer.', 'info');
+        return;
+      }
+      const res = await pluginManager.executeNoteTransformer(transformerKey, targetNote.content);
+      if (!res.ok || typeof res.markdown !== 'string') return;
+
+      if (mode === 'apply') {
+        if (targetNote.locked) {
+          vault.showToast('Note is locked (read-only). Unlock it to apply transformer output.', 'info');
+          return;
+        }
+        vault.updateNote(targetNote.id, { content: res.markdown });
+        vault.showToast(`Applied transformer: ${res.label || 'Plugin'}`, 'success');
+        return;
+      }
+
+      const safeSlug =
+        (targetNote.title || 'note')
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, '-')
+          .replace(/^-+|-+$/g, '') || 'note';
+      const blob = new Blob([res.markdown], { type: 'text/markdown;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeSlug}-transformed.md`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      vault.showToast(`Exported transformed Markdown (${res.label || 'Plugin'})`, 'success');
+    },
+    [vault]
+  );
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (
@@ -176,12 +244,23 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
           return;
         }
       }
+      const pluginSnapshot = pluginManager.getSnapshot();
+      if (pluginSnapshot.communityPluginsEnabled) {
+        for (const action of pluginSnapshot.editorActions) {
+          if (action.shortcut && matchesShortcut(e, action.shortcut)) {
+            e.preventDefault();
+            void runPluginEditorAction(action.key);
+            return;
+          }
+        }
+      }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
     vault.shortcuts,
     runActionById,
+    runPluginEditorAction,
     handleOpenQuickNote,
     selectedNoteIds.length,
     noteMoverTargetIds,
@@ -233,6 +312,8 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     handleOpenQuickNote,
     openNoteTab,
     runActionById,
+    runPluginEditorAction,
+    runPluginNoteTransformer,
     handleSelectNoteByTitle,
     handleSidebarSelectProfile,
   };

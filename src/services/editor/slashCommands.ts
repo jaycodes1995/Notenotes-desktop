@@ -1,11 +1,13 @@
 import { RichMarkdownCommand } from '../markdownTools';
+import { PluginSlashCommand } from '../../types/plugin';
 
 export interface SlashCommandItem {
   id: string;
   label: string;
   description: string;
   keywords: string[];
-  command: RichMarkdownCommand;
+  command?: RichMarkdownCommand;
+  pluginSlashKey?: string;
   badge: string;
 }
 
@@ -132,10 +134,23 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   },
 ];
 
-export function filterSlashCommands(query: string): SlashCommandItem[] {
+export function filterSlashCommands(
+  query: string,
+  pluginCommands: PluginSlashCommand[] = []
+): SlashCommandItem[] {
+  const mappedPlugins: SlashCommandItem[] = pluginCommands.map(pc => ({
+    id: `plugin:${pc.key}`,
+    label: pc.label,
+    description: pc.description || `/${pc.trigger}`,
+    keywords: [pc.trigger.toLowerCase(), pc.label.toLowerCase(), 'plugin'],
+    pluginSlashKey: pc.key,
+    badge: (pc.icon || 'PLG').slice(0, 4),
+  }));
+
+  const combined = mappedPlugins.length > 0 ? [...SLASH_COMMANDS, ...mappedPlugins] : SLASH_COMMANDS;
   const q = query.trim().toLowerCase();
-  if (!q) return SLASH_COMMANDS;
-  return SLASH_COMMANDS.filter(
+  if (!q) return combined;
+  return combined.filter(
     item =>
       item.label.toLowerCase().includes(q) ||
       item.description.toLowerCase().includes(q) ||

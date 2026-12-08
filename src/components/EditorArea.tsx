@@ -32,6 +32,8 @@ import {
   Menu,
   Columns2,
   Check,
+  Puzzle,
+  Wand2,
 } from 'lucide-react';
 import { ResizeHandle } from './ResizeHandle';
 import {
@@ -54,6 +56,7 @@ import { MarkdownEditor } from './MarkdownEditor';
 import { MarkdownPreview } from './MarkdownPreview';
 import { DualSyncStatusBar } from './DualSyncStatusBar';
 import { applyRichMarkdownCommand } from '../services/markdownTools';
+import { usePluginRuntime } from '../services/plugins/pluginManager';
 
 function stripMarkdownPreview(raw: string): string {
   if (!raw) return '';
@@ -309,6 +312,8 @@ interface EditorAreaProps {
   splitRatio?: number;
   onResizeSplitRatio?: (nextPct: number) => void;
   onResetSplitRatio?: () => void;
+  onRunPluginEditorAction?: (actionKey: string) => void;
+  onRunPluginNoteTransformer?: (transformerKey: string, mode: 'apply' | 'export') => void;
 }
 
 export const EditorArea: React.FC<EditorAreaProps> = ({
@@ -387,7 +392,10 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   splitRatio = 50,
   onResizeSplitRatio,
   onResetSplitRatio,
+  onRunPluginEditorAction,
+  onRunPluginNoteTransformer,
 }) => {
+  const pluginRuntime = usePluginRuntime();
   const [newTagInput, setNewTagInput] = useState<string>('');
   const [isAddingTag, setIsAddingTag] = useState<boolean>(false);
   const [showNoteMenu, setShowNoteMenu] = useState<boolean>(false);
@@ -1305,6 +1313,65 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     >
                       <Printer size={13} /> Print / Save PDF
                     </button>
+                    {pluginRuntime.communityPluginsEnabled &&
+                      (pluginRuntime.editorActions.length > 0 || pluginRuntime.noteTransformers.length > 0) && (
+                        <>
+                          <div className="my-1 border-t border-zinc-800" />
+                          <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                            Plugin Hooks
+                          </div>
+                          {pluginRuntime.editorActions.map(action => (
+                            <button
+                              key={action.key}
+                              type="button"
+                              onClick={() => {
+                                setShowNoteMenu(false);
+                                onRunPluginEditorAction?.(action.key);
+                              }}
+                              className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center justify-between gap-2 text-zinc-200"
+                            >
+                              <span className="flex items-center gap-2 truncate">
+                                <Puzzle size={13} className="text-cyan-400 shrink-0" />
+                                <span className="truncate">{action.label}</span>
+                              </span>
+                              {action.shortcut && (
+                                <span className="text-[10px] text-zinc-500 font-mono shrink-0">{action.shortcut}</span>
+                              )}
+                            </button>
+                          ))}
+                          {pluginRuntime.noteTransformers.map(tr => (
+                            <div
+                              key={tr.key}
+                              className="w-full px-3 py-1.5 hover:bg-zinc-800 flex items-center justify-between gap-1 text-zinc-200"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowNoteMenu(false);
+                                  onRunPluginNoteTransformer?.(tr.key, 'apply');
+                                }}
+                                className="flex-1 text-left flex items-center gap-2 truncate"
+                                title={`Apply "${tr.label}" to note`}
+                              >
+                                <Wand2 size={13} className="text-cyan-400 shrink-0" />
+                                <span className="truncate">{tr.label}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setShowNoteMenu(false);
+                                  onRunPluginNoteTransformer?.(tr.key, 'export');
+                                }}
+                                className="p-1 rounded hover:bg-zinc-700 text-zinc-400 hover:text-white shrink-0"
+                                title={`Export transformed Markdown (${tr.label})`}
+                              >
+                                <Download size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </>
+                      )}
                     <div className="my-1 border-t border-zinc-800" />
                     <button
                       onClick={() => {
@@ -1442,6 +1509,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
             onOpenShortcutsModal={() => onOpenOptionsModal('hotkeys')}
             showFindReplace={isFindReplaceOpen}
             onToggleFindReplace={() => setIsFindReplaceOpen(prev => !prev)}
+            pluginActions={pluginRuntime.communityPluginsEnabled ? pluginRuntime.editorActions : []}
+            onRunPluginAction={onRunPluginEditorAction}
           />
         )}
 

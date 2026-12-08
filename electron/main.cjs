@@ -2517,6 +2517,149 @@ ipcMain.handle('updater:quit-and-install', () => {
   return quitAndInstallDesktopUpdate();
 });
 
+const MAX_LOCAL_PLUGIN_FILE_BYTES = 1024 * 1024; // 1 MB per plugin file
+
+function getUserPluginsDir() {
+  return path.join(app.getPath('userData'), 'plugins');
+}
+
+function resolveConfinedPath(baseDir, targetRelative) {
+  if (typeof targetRelative !== 'string' || !targetRelative.trim()) return null;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(resolvedBase, targetRelative.trim());
+  if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return resolvedTarget;
+}
+
+async function readTextFileBounded(filePath) {
+  const stat = await fs.stat(filePath);
+  if (!stat.isFile() || stat.size > MAX_LOCAL_PLUGIN_FILE_BYTES) {
+    throw new Error('Plugin file exceeds size limit or is not a regular file.');
+  }
+  return fs.readFile(filePath, 'utf8');
+}
+
+ipcMain.handle('plugins:get-directory', async () => {
+  const pluginsDir = getUserPluginsDir();
+  await fs.mkdir(pluginsDir, { recursive: true });
+  return { path: pluginsDir };
+});
+
+ipcMain.handle('plugins:open-directory', async () => {
+  const pluginsDir = getUserPluginsDir();
+  try {
+    await fs.mkdir(pluginsDir, { recursive: true });
+    const errStr = await shell.openPath(pluginsDir);
+    if (errStr) {
+      return { ok: false, path: pluginsDir, error: errStr };
+    }
+    return { ok: true, path: pluginsDir };
+  } catch (err) {
+    return {
+      ok: false,
+      path: pluginsDir,
+      error: err instanceof Error ? err.message : 'Unable to open plugins folder.',
+    };
+  }
+});
+
+ipcMain.handle('plugins:list-local-dir', async () => {
+  const pluginsDir = getUserPluginsDir();
+  await fs.mkdir(pluginsDir, { recursive: true });
+  const entries = await fs.readdir(pluginsDir, { withFileTypes: true });
+  const results = [];
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const entryPath = resolveConfinedPath(pluginsDir, entry.name);
+    if (!entryPath) continue;
+
+    if (entry.isDirectory()) {
+      try {
+        const manifestPath = resolveConfinedPath(entryPath, 'manifest.json');
+        if (!manifestPath || !fsSync.existsSync(manifestPath)) continue;
+        const manifestRaw = await readTextFileBounded(manifestPath);
+        const manifest = JSON.parse(manifestRaw);
+        if (!manifest || typeof manifest !== 'object') continue;
+
+        let code = undefined;
+        const mainRel =
+          typeof manifest.main === 'string' && manifest.main.trim() ? manifest.main.trim() : 'main.js';
+        const mainPath = resolveConfinedPath(entryPath, mainRel);
+        if (mainPath && fsSync.existsSync(mainPath)) {
+          code = await readTextFileBounded(mainPath);
+        }
+
+        let css = typeof manifest.css === 'string' && !manifest.css.endsWith('.css') ? manifest.css : undefined;
+        const cssRel =
+          typeof manifest.css === 'string' && manifest.css.trim().endsWith('.css')
+            ? manifest.css.trim()
+            : 'styles.css';
+        const cssPath = resolveConfinedPath(entryPath, cssRel);
+        if (cssPath && fsSync.existsSync(cssPath)) {
+          css = await readTextFileBounded(cssPath);
+        }
+
+        results.push({
+          folderName: entry.name,
+          manifest,
+          code,
+          css,
+        });
+      } catch {
+        // Skip unreadable or malformed plugin folder
+      }
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext !== '.js' && ext !== '.json') continue;
+      try {
+        const content = await readTextFileBounded(entryPath);
+        if (ext === '.json') {
+          const parsed = JSON.parse(content);
+          if (parsed && typeof parsed === 'object') {
+            results.push({
+              folderName: entry.name,
+              manifest: parsed.manifest && typeof parsed.manifest === 'object' ? parsed.manifest : parsed,
+              code: typeof parsed.code === 'string' ? parsed.code : undefined,
+              css: typeof parsed.css === 'string' ? parsed.css : undefined,
+            });
+          }
+        } else {
+          const baseName = path.basename(entry.name, '.js');
+          results.push({
+            folderName: entry.name,
+            manifest: { id: baseName, name: baseName },
+            code: content,
+          });
+        }
+      } catch {
+        // Skip unreadable plugin file
+      }
+    }
+  }
+
+  return results;
+});
+
+ipcMain.handle('plugins:remove-local-dir', async (_event, folderName) => {
+  const pluginsDir = getUserPluginsDir();
+  const targetPath = resolveConfinedPath(pluginsDir, folderName);
+  if (!targetPath) {
+    return { ok: false, error: 'Invalid plugin folder path.' };
+  }
+  try {
+    await fs.rm(targetPath, { recursive: true, force: true });
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to remove plugin folder.',
+    };
+  }
+});
+
 if (hasSingleInstanceLock) {
   app.on('second-instance', () => {
     showAndFocusMainWindow();

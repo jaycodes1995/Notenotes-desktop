@@ -29,6 +29,7 @@ import {
 } from '../services/storage/imageStore';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
+import { pluginManager, usePluginRuntime } from '../services/plugins/pluginManager';
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -87,6 +88,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   onChange,
   onTriggerActionById,
 }) => {
+  const pluginRuntime = usePluginRuntime();
   const [isDraggingImage, setIsDraggingImage] = useState<boolean>(false);
   const [lightboxImage, setLightboxImage] = useState<LightboxImageInfo | null>(null);
   const editorContainerRef = useRef<HTMLDivElement | null>(null);
@@ -243,8 +245,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   lockedRef.current = locked;
 
   const slashItems = useMemo(
-    () => (slashMenu ? filterSlashCommands(slashMenu.query) : []),
-    [slashMenu]
+    () => (slashMenu ? filterSlashCommands(slashMenu.query, pluginRuntime.slashCommands) : []),
+    [slashMenu, pluginRuntime.slashCommands]
   );
   const slashItemsRef = useRef<SlashCommandItem[]>(slashItems);
   slashItemsRef.current = slashItems;
@@ -261,6 +263,22 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       changes: { from: safeFrom, to: safeTo, insert: '' },
       selection: { anchor: safeFrom },
     });
+
+    if (item.pluginSlashKey) {
+      if (!lockedRef.current) {
+        const res = pluginManager.executeSlashCommand(item.pluginSlashKey);
+        if (res.ok && typeof res.text === 'string') {
+          view.dispatch({
+            changes: { from: safeFrom, to: safeFrom, insert: res.text },
+            selection: { anchor: safeFrom + res.text.length },
+          });
+          view.focus();
+        }
+      }
+      return;
+    }
+
+    if (!item.command) return;
 
     if (item.command === 'image') {
       slashImageInputRef.current?.click();

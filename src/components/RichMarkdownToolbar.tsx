@@ -31,9 +31,11 @@ import {
   Brackets,
   Asterisk,
   MoreHorizontal,
+  Puzzle,
   X,
 } from 'lucide-react';
 import { HotstringMap, ShortcutActionId, ShortcutMap } from '../types/note';
+import { PluginEditorAction } from '../types/plugin';
 import { RichMarkdownCommand } from '../services/markdownTools';
 import {
   buildNoteImageUri,
@@ -53,6 +55,8 @@ interface RichMarkdownToolbarProps {
   onOpenShortcutsModal: () => void;
   showFindReplace: boolean;
   onToggleFindReplace: () => void;
+  pluginActions?: PluginEditorAction[];
+  onRunPluginAction?: (actionKey: string) => void;
 }
 
 export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
@@ -63,8 +67,10 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
   onOpenShortcutsModal,
   showFindReplace,
   onToggleFindReplace,
+  pluginActions = [],
+  onRunPluginAction,
 }) => {
-  const [popover, setPopover] = useState<'link' | 'image' | 'table' | 'more' | null>(null);
+  const [popover, setPopover] = useState<'link' | 'image' | 'table' | 'more' | 'plugins' | null>(null);
   const [linkLabel, setLinkLabel] = useState('');
   const [linkUrl, setLinkUrl] = useState('https://');
   const [tableHover, setTableHover] = useState<{ rows: number; cols: number }>({ rows: 3, cols: 3 });
@@ -210,6 +216,18 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           <MoreHorizontal size={14} />
         </button>
 
+        {pluginActions.length > 0 && (
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => setPopover(popover === 'plugins' ? null : 'plugins')}
+            className={`${btnCls} flex items-center gap-1 px-1.5 ${popover === 'plugins' ? 'bg-zinc-800 text-cyan-400' : ''}`}
+            title="Community Plugin Editor Actions"
+          >
+            <Puzzle size={14} />
+          </button>
+        )}
+
         <div className="flex-1 min-w-[8px]" />
 
         {/* Find & Shortcuts */}
@@ -271,6 +289,33 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
           <button type="button" onClick={() => runMoreCommand('outdent')} className="px-2 py-1 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white flex items-center gap-1.5">
             <Outdent size={13} /> Outdent
           </button>
+          <button type="button" onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white ml-auto">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      {/* Community Plugin Actions Popover */}
+      {popover === 'plugins' && pluginActions.length > 0 && (
+        <div className="mt-1.5 p-2 bg-zinc-950 border border-zinc-800 rounded-lg flex flex-wrap items-center gap-1 text-xs shadow-xl">
+          {pluginActions.map(action => (
+            <button
+              key={action.key}
+              type="button"
+              onClick={() => {
+                onRunPluginAction?.(action.key);
+                setPopover(null);
+              }}
+              className="px-2.5 py-1 rounded hover:bg-zinc-800 text-zinc-200 hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title={action.shortcut ? `${action.label} (${action.shortcut})` : action.label}
+            >
+              <Puzzle size={12} className="text-cyan-400 shrink-0" />
+              <span>{action.label}</span>
+              {action.shortcut && (
+                <span className="text-[10px] font-mono text-zinc-500">{action.shortcut}</span>
+              )}
+            </button>
+          ))}
           <button type="button" onClick={() => setPopover(null)} className="p-1 text-zinc-400 hover:text-white ml-auto">
             <X size={14} />
           </button>
