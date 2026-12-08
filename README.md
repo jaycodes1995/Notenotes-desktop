@@ -1,91 +1,34 @@
-NoteNotes (Windows Desktop & Android Companion)
-NoteNotes is an ultra-fast, local-first Markdown knowledge ecosystem built for Windows Desktop and Android that combines plain .md file ownership with Joplin’s structured notebook hierarchy, rich inline editing, tasks, and encrypted cross-device backup.
-Both editions stay seamlessly in sync through a shared NoteNotes_Backup folder format—so notes, nested notebooks, #tags, checklists, interactive tables, and inline images created on your PC appear automatically on your phone (and vice versa) with optional End-to-End Encryption.
+# NoteNotes
 
-🖥️ Windows Desktop vs. 📱 Android Companion
-Feature
-Windows Desktop (NoteNotes Desktop)
-Android Companion (NoteNotes Android)
-Tech Stack
-React 18, TypeScript, Tailwind CSS, CodeMirror 6, Electron
-Kotlin, Jetpack Compose, Material 3, Room SQLite (FTS4)
-Local Storage
-IndexedDB (idb) with $O(1)$ single-note updates
-Room SQLite + FTS4 full-text search with $O(1)$ projections
-Workspace UX
-3-Pane workspace, multi-note tabs, hover toolbar, Inspector & TOC
-4-tab bottom bar (Notes, Notebooks, Tasks, Sync), swipe cards, sticky keyboard bar
-Table Editing
-Click-to-type interactive Markdown grids with Tab navigation
-Touch-editable Markdown table cards with + Row / + Col controls
-Media & Snippets
-Clipboard/drag-and-drop images (notenotes-img://) & text hotstrings
-Gallery/camera inline images & custom text-expansion hotstrings
-Vault Tools
-Global Tasks, Command Palette (Ctrl+K), Vault Stats & SHA-256 deduplication
-Global Tasks, Vault Stats & SHA-256 deduplication, Android Share Sheet target
-Universal Import
-Joplin (.jex), Evernote (.enex), Obsidian/Notion .zip, .md folders
-Joplin (.jex), Evernote (.enex), Obsidian/Notion .zip, .md folders (SAF)
-Security & Privacy
-Web Crypto PBKDF2 + AES-GCM-256 E2EE, safe additive backup
-Android Keystore (EncryptedSharedPreferences), Biometric/PIN lock, FLAG_SECURE, E2EE
+A local-first Markdown knowledge base and note-taking desktop application built with Electron, React, and TypeScript—designed for fast everyday writing, isolated multi-vault profiles, native productivity tools without plugin bloat, and flexible cloud or local backups[cite: 1, 2, 3, 4].
 
+## Features
 
-✨ Shared Core Capabilities
-📝 Rich Live Markdown & Interactive Tables
-Live Inline Markdown Editing: Styled headings, bold/italic typography, blockquotes, code blocks, horizontal rules, and one-tap interactive - [ ] / - [x] task checkboxes.
-Interactive Touch & Click Tables: GFM Markdown tables (| col | col |) render as interactive grids right inside Edit mode so you never have to wrestle with raw pipe characters.
-Custom Text-Expansion Hotstrings: Define personal snippets (e.g., ;meet;, ;tbl;, ;new;) that expand automatically into full templates as you type.
-Version History Snapshots: Automatic revision snapshots before major edits, duplicate merges, or cloud sync overwrites so you can inspect and restore prior versions anytime.
-🗂️ Notebook Organization & Vault Tools
-Hierarchical Notebooks & #tags: Organize thousands of notes across nested folders, pinned favorites, and global tags with sub-50ms responsiveness even past 2,000+ notes (600,000+ words).
-Global Task Aggregator: Automatically scans - [ ] and - [x] checkboxes across your entire vault so you can track and complete tasks from one unified view.
-Universal Importer: Migrate existing vaults from Joplin (.jex), Obsidian, Notion, Evernote (.enex), or plain .md / .zip archives.
-☁️ Cross-Device NoteNotes_Backup Sync & Security
-Pluggable Multi-Cloud & Local Sync: Syncs plain .md files (with YAML frontmatter) or encrypted .enc files, manifest.json, and images/ inside a shared NoteNotes_Backup folder across Google Drive, OneDrive, Dropbox, WebDAV / Nextcloud, S3-Compatible storage, or Local / Syncthing folders.
-Non-Destructive Additive Sync: Built-in guardrails prevent fresh installs or offline devices from wiping remote or local vaults, with automatic conflict copies (<Title> (Conflict - Windows/Android)) on simultaneous offline edits.
-Cross-Platform End-to-End Encryption: Standard PBKDF2-HMAC-SHA256 (100,000 iterations) + AES-GCM-256 encryption is byte-for-byte compatible between Web Crypto (Windows) and Android Keystore/JCA (Android).
+- **Local-First Performance at Scale:** Uses per-profile IndexedDB databases (`notenotes-db` and `notenotes-db-<profileId>`) as the primary runtime store so typing stays responsive (around 16–32 ms latency) across large vaults without waiting on network calls[cite: 1, 2, 3, 4].
+- **Isolated Multi-Profile Vaults:** Create and switch between separate vaults/profiles (such as `main`, `education`, or test vaults) with their own databases, folder trees, per-vault theme/color options, and scoped `NoteNotes_Backup/<profile>/` sync paths[cite: 1, 2, 4].
+- **Markdown Editor & Built-In Ergonomics:**
+  - Multi-note tabs, live Markdown editing / preview, and smart list continuation[cite: 1, 4].
+  - Interactive click-to-type Markdown tables (including a 10×10 hover-grid picker and row/column/table controls)[cite: 1].
+  - Custom text-expansion hotstrings (such as `;l;`, `;qn;`, and `;meet;`), find-and-replace, version history snapshots, vault statistics, and duplicate note merging[cite: 1, 4].
+  - Quick Note Mover (`Ctrl+Shift+M`) and multi-select bulk actions[cite: 1].
+- **Quick Note Mini Window & System Tray:** Always-on-top Quick Note window with profile switching, breadcrumb folder selection, formatting controls, and timestamps, paired with Windows system tray support and optional launch-on-startup (`--hidden` to tray)[cite: 1].
+- **Flexible Import & Export:** Import Markdown folders, `.jex`, `.enex`, and `.zip` archives, and export a single profile or an all-profiles `NoteNotes_Backup.zip` archive (`profiles.json` plus per-profile folders).
+- **Multi-Target Sync & Safety Guardrails:** Supports **Google Drive** and **Dropbox** (OAuth2 PKCE), **WebDAV**, **S3-compatible** storage, and **Local Folder** mirroring—with **Pause Sync**, **Pull-First** safe defaults, **Push (Local → Cloud)** / **Pull (Cloud → Local)** / **Two-Way Merge** modes, scheduled auto-push intervals, tray sync guards, and deletion/empty-vault safeguards[cite: 1, 2, 3, 4].
+- **Auto-Updates & Extensibility:** Supports GitHub Releases auto-updates (`electron-updater`) for public releases, with plans for a community plugin registry (`community-plugins.json` / `note-notes` plugin hooks)[cite: 1, 2, 4].
 
-⌨️ Windows Desktop Shortcuts
-Shortcut
-Action
-Ctrl + K
-Open Command Palette
-Ctrl + N
-Create New Note
-Ctrl + B / Ctrl + I
-Bold / Italic
-Ctrl + Shift + L
-Toggle Bullet List (- )
-Ctrl + Shift + O
-Toggle Numbered List (1. )
-Ctrl + Shift + X
-Toggle Checklist (- [ ])
-Ctrl + 1 / 2 / 3
-Toggle H1 / H2 / H3 Heading
-Middle-Click Tab
-Close Open Note Tab
+## How Storage & Sync Work
 
+- **Local First:** Notes, folders, and local images (`imageStore` in IndexedDB) are written locally first so offline work stays fast and self-contained[cite: 1, 3].
+- **Portable Markdown Layout:** Synced and exported vaults mirror into `NoteNotes_Backup/<profile>/` using `.md` files and metadata so notes remain readable outside the app[cite: 1, 3, 4].
+- **Controlled Outward Sync:** Changes push to configured targets manually or on a scheduled interval when unpaused, keeping each profile's remote folder isolated[cite: 1, 2, 3, 4].
 
-🚀 Getting Started & Building
-1. Windows Desktop (Electron + Vite)
-# Install dependencies
-npm install
+## Platforms & Releases
 
-# Run locally in development
-npm run dev
+- **Windows:** Packaged NSIS installer (`.exe`) with GitHub Releases auto-update support (`latest.yml` / `.blockmap`)[cite: 1, 2].
+- **Linux:** Packaged `.AppImage` (and optional `.deb`) builds via `electron-builder`[cite: 1, 3].
+- **License:** **MIT License**[cite: 1, 2].
 
-# Build web bundle and package Windows .exe installer
-npm run build
-npm run dist
-2. Android Companion (Kotlin + Jetpack Compose)
-Open the Android project in Android Studio (or build via Gradle CLI).
-Configure your OAuth Client ID (if using Google Drive / OneDrive) and build the APK/AAB:
-# Build debug APK or signed release bundle
-./gradlew assembleDebug
-./gradlew bundleRelease
-Sign in to the same cloud provider (e.g., Google Drive) in Sync Settings to connect automatically to your existing NoteNotes_Backup folder.
+## Sync & Setup Notes
 
-📄 License
-This project is open-source and available under the MIT License.
+- **Google Drive & Dropbox:** Connect your account in **Sync & Backup** using OAuth2 PKCE to sync with `NoteNotes_Backup/<profile>/`[cite: 1, 2].
+- **WebDAV, S3 & Local Folder:** Enter your endpoint/credentials or target local folder path directly in **Sync & Backup** (pointing **Local Folder** sync at a OneDrive, Dropbox, or synced directory works without extra OAuth setup)[cite: 1, 2, 3, 4].
