@@ -1,6 +1,7 @@
 import { SyncConfig } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { resolveProfileRemoteBasePath } from '../../profileManager';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 function buildS3ObjectKey(config: SyncConfig, relPath: string): string {
   const basePath = resolveProfileRemoteBasePath(config).replace(/^\/+|\/+$/g, '');
@@ -40,7 +41,7 @@ export const s3Adapter: SyncTargetAdapter = {
         const key = m[1];
         if (!key.startsWith(prefix)) continue;
         const rel = key.slice(prefix.length);
-        if (rel) {
+        if (rel && !isTrashedRemotePath(rel)) {
           files.push({ path: rel, content: '', updatedAt: Date.now() });
         }
       }
@@ -50,7 +51,7 @@ export const s3Adapter: SyncTargetAdapter = {
     }
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
-    if (!config.s3Endpoint || !config.s3Bucket) return;
+    if (!config.s3Endpoint || !config.s3Bucket || isTrashedRemotePayload(file)) return;
     const key = buildS3ObjectKey(config, file.path);
     const url = buildS3ObjectUrl(config, key);
     const contentType = file.path.toLowerCase().endsWith('.json')

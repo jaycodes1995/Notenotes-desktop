@@ -23,6 +23,7 @@ import { NotePropertiesModal } from './NotePropertiesModal';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 import { ProfileSwitcherModal } from './ProfileSwitcherModal';
 import { QuickNoteMiniWindow } from './QuickNoteMiniWindow';
+import { NoteMoverModal } from './NoteMoverModal';
 
 interface WorkspaceOverlaysProps {
   vault: ReturnType<typeof useNotesVault>;
@@ -32,6 +33,10 @@ interface WorkspaceOverlaysProps {
   onCloseQuickNoteOverlay: () => void;
   pinUnlockProfile: VaultProfile | null;
   onClosePinUnlock: () => void;
+  onClearSelectedNotes?: () => void;
+  noteMoverTargetIds?: string[] | null;
+  onOpenNoteMover?: (noteIds?: string[]) => void;
+  onCloseNoteMover?: () => void;
 }
 
 export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
@@ -42,6 +47,10 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   onCloseQuickNoteOverlay,
   pinUnlockProfile,
   onClosePinUnlock,
+  onClearSelectedNotes,
+  noteMoverTargetIds = null,
+  onOpenNoteMover,
+  onCloseNoteMover,
 }) => {
   const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
   const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
@@ -102,6 +111,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
         onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
         onOpenOptionsModal={vault.openOptionsModal}
+        onOpenNoteMover={onOpenNoteMover ? () => onOpenNoteMover() : undefined}
       />
       <TaskAggregatorModal
         isOpen={vault.isTaskModalOpen}
@@ -199,6 +209,24 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onSaveSnapshot={vault.saveRevisionSnapshot}
         onRestoreVersion={vault.restoreNoteVersion}
         onTogglePinVersion={vault.togglePinVersion}
+      />
+      <NoteMoverModal
+        isOpen={Boolean(noteMoverTargetIds && noteMoverTargetIds.length > 0)}
+        onClose={() => onCloseNoteMover?.()}
+        profileId={vault.activeProfileId}
+        targetNotes={vault.notes.filter(
+          n => !n.trash && Boolean(noteMoverTargetIds?.includes(n.id))
+        )}
+        notebooks={vault.notebooks}
+        allNotes={vault.notes}
+        currentNotebook={vault.selectedNotebook}
+        onMoveNotes={async (ids, target) => {
+          const moved = await vault.moveNotesBatch(ids, target);
+          if (moved > 0) {
+            onClearSelectedNotes?.();
+          }
+          return moved;
+        }}
       />
 
       {startupUpdate && showUpdatePrompt && (

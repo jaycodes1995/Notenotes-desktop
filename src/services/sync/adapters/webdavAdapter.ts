@@ -1,6 +1,7 @@
 import { SyncConfig } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { resolveProfileRemoteBasePath } from '../../profileManager';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 function encodeWebDavSegments(relPath: string): string {
   return relPath
@@ -88,7 +89,10 @@ export const webdavAdapter: SyncTargetAdapter = {
           const altIdx = href.indexOf(altMarker);
           if (idx >= 0) rel = href.slice(idx + marker.length);
           else if (altIdx >= 0) rel = href.slice(altIdx + altMarker.length);
-          files.push({ path: rel.replace(/^\/+/, ''), content: '', updatedAt: Date.now() });
+          const cleanRel = rel.replace(/^\/+/, '');
+          if (!isTrashedRemotePath(cleanRel)) {
+            files.push({ path: cleanRel, content: '', updatedAt: Date.now() });
+          }
         }
       }
       return files;
@@ -97,7 +101,7 @@ export const webdavAdapter: SyncTargetAdapter = {
     }
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
-    if (!config.webdavUrl) return;
+    if (!config.webdavUrl || isTrashedRemotePayload(file)) return;
     const auth = `Basic ${btoa(`${config.webdavUser || ''}:${config.webdavPass || ''}`)}`;
     const basePath = resolveProfileRemoteBasePath(config);
     const cleanRel = file.path.replace(/\\/g, '/').replace(/^\/+/, '');

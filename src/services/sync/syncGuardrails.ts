@@ -145,8 +145,13 @@ export function formatManifestBackupFilename(date = new Date()): string {
   return `manifest.backup-${yyyymmdd}-${hhmm}.json`;
 }
 
+export function isNoteTrashed(note?: Partial<Note> | null): boolean {
+  if (!note) return false;
+  return Boolean(note.trash || note.isTrashed || note.deletedAt != null);
+}
+
 export function isActiveLocalVaultEmpty(notes: Note[]): boolean {
-  return !notes.some(n => !n.trash);
+  return !notes.some(n => !isNoteTrashed(n));
 }
 
 export function exceedsBulkDeleteThreshold(deleteCount: number): boolean {

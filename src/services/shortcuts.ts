@@ -45,6 +45,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: 'note.togglePin', label: 'Pin / Unpin Note', category: 'note', defaultKeys: 'Alt+P', defaultHotstring: '', description: 'Toggle favorite/pinned status on active note' },
   { id: 'note.toggleLock', label: 'Lock / Unlock Note', category: 'note', defaultKeys: 'Alt+Shift+L', defaultHotstring: '', description: 'Toggle read-only lock protection on active note' },
   { id: 'note.properties', label: 'Note Properties & History', category: 'note', defaultKeys: 'Alt+Enter', defaultHotstring: '', description: 'Inspect metadata, due date, author, and revision snapshots' },
+  { id: 'note.moveToFolder', label: 'Move Note(s) to Folder', category: 'note', defaultKeys: 'Ctrl+Shift+M', defaultHotstring: '', description: 'Open fast fuzzy folder picker to move active or selected notes' },
   { id: 'note.findInNote', label: 'Find & Replace in Note', category: 'note', defaultKeys: 'Ctrl+F', defaultHotstring: '', description: 'Open in-note search and replace bar' },
   { id: 'note.exportMarkdown', label: 'Export Note as Markdown', category: 'note', defaultKeys: 'Ctrl+Shift+E', defaultHotstring: '', description: 'Download the active note as a .md file' },
 
@@ -64,7 +65,7 @@ export const SHORTCUT_DEFINITIONS: ShortcutDefinition[] = [
   { id: 'md.blockquote', label: 'Blockquote', category: 'markdown', defaultKeys: 'Ctrl+Shift+Q', defaultHotstring: ';q;', description: 'Toggle > blockquote prefix' },
   { id: 'md.link', label: 'Insert Hyperlink', category: 'markdown', defaultKeys: 'Ctrl+K', defaultHotstring: ';lnk;', description: 'Insert [label](url) link' },
   { id: 'md.wikilink', label: 'Insert WikiLink', category: 'markdown', defaultKeys: 'Alt+[', defaultHotstring: ';wl;', description: 'Insert [[Internal Note Link]]' },
-  { id: 'md.image', label: 'Insert Image', category: 'markdown', defaultKeys: 'Ctrl+Shift+M', defaultHotstring: ';img;', description: 'Insert ![alt](url) or upload local image' },
+  { id: 'md.image', label: 'Insert Image', category: 'markdown', defaultKeys: 'Alt+Shift+I', defaultHotstring: ';img;', description: 'Insert ![alt](url) or upload local image' },
   { id: 'md.table', label: 'Insert Table', category: 'markdown', defaultKeys: 'Ctrl+Alt+T', defaultHotstring: ';tbl;', description: 'Insert Markdown table grid' },
   { id: 'md.hr', label: 'Horizontal Divider', category: 'markdown', defaultKeys: 'Ctrl+Shift+-', defaultHotstring: ';l;', description: 'Insert --- horizontal rule' },
   { id: 'md.mathInline', label: 'Inline Math ($...$)', category: 'markdown', defaultKeys: 'Alt+Shift+M', defaultHotstring: ';mi;', description: 'Wrap selection with inline KaTeX math' },

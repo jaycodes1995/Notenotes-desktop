@@ -38,15 +38,22 @@ import {
   Type,
   X,
 } from 'lucide-react';
-import { CustomHotstring, HotstringMap, Note, ShortcutActionId, VaultProfile } from '../types/note';
+import {
+  AppThemePreset,
+  CustomHotstring,
+  HotstringMap,
+  Note,
+  ShortcutActionId,
+  VaultProfile,
+} from '../types/note';
 import {
   ACTIVE_PROFILE_ID_KEY,
   getActiveProfile,
   getActiveProfileId,
-  getProfileColorPreset,
   listProfiles,
   PROFILES_REGISTRY_KEY,
   reconcileActiveProfileFromStorageAndElectron,
+  resolveProfileColorStyles,
   setActiveProfileId,
 } from '../services/profileManager';
 import {
@@ -236,7 +243,6 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const activeProfile = useMemo(() => {
     return profilesList.find(p => p.id === effectiveProfileId) || getActiveProfile();
   }, [profilesList, effectiveProfileId]);
-  const profileColor = getProfileColorPreset(activeProfile.color);
 
   const usingMainLiveProps =
     mode === 'overlay' && Boolean(propProfileId) && targetProfileId === propProfileId;
@@ -297,18 +303,20 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     return Array.from(byTrigger.values());
   }, [effectiveCustomHotstrings, resolvedHotstrings]);
 
-  const [quickTheme, setQuickTheme] = useState<'dark' | 'light'>(() =>
-    typeof document !== 'undefined' &&
-    document.documentElement.getAttribute('data-theme') === 'light'
-      ? 'light'
+  const [appTheme, setAppTheme] = useState<AppThemePreset>(() =>
+    typeof document !== 'undefined'
+      ? ((document.documentElement.getAttribute('data-theme') as AppThemePreset | null) || 'dark')
       : 'dark'
   );
+  const quickTheme: 'dark' | 'light' = appTheme === 'light' ? 'light' : 'dark';
+  const profileColorStyles = resolveProfileColorStyles(activeProfile.color, appTheme);
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const syncTheme = () => {
-      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
-      setQuickTheme(prev => (prev === next ? prev : next));
+      const next =
+        (document.documentElement.getAttribute('data-theme') as AppThemePreset | null) || 'dark';
+      setAppTheme(prev => (prev === next ? prev : next));
     };
     syncTheme();
     const observer = new MutationObserver(syncTheme);
@@ -317,6 +325,12 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       attributeFilter: ['data-theme'],
     });
     return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const refreshProfiles = () => setProfilesList(listProfiles());
+    window.addEventListener('notenotes:profiles-changed', refreshProfiles);
+    return () => window.removeEventListener('notenotes:profiles-changed', refreshProfiles);
   }, []);
 
   const [captureMode, setCaptureMode] = useState<CaptureMode>('new');
@@ -428,10 +442,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         }
 
         if (mode === 'window') {
-          if (data.editorPrefs?.theme) {
-            document.documentElement.setAttribute('data-theme', data.editorPrefs.theme);
-            setQuickTheme(data.editorPrefs.theme === 'light' ? 'light' : 'dark');
-          }
+          const nextTheme: AppThemePreset = data.editorPrefs?.theme || 'dark';
+          document.documentElement.setAttribute('data-theme', nextTheme);
+          setAppTheme(nextTheme);
           setStandaloneHotstrings(
             data.hotstrings
               ? { ...getDefaultHotstringMap(), ...data.hotstrings }
@@ -1437,14 +1450,18 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               }}
               aria-haspopup="listbox"
               aria-expanded={isProfileMenuOpen}
-              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 border border-zinc-700/80 text-[11px] text-zinc-200 transition shrink-0"
+              style={profileColorStyles.badgeStyle}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium transition hover:brightness-110 shrink-0"
               title={`Destination vault: ${activeProfile.name} (${activeProfile.slug}) — Click to switch`}
             >
-              <span className={`w-2 h-2 rounded-full shrink-0 ${profileColor.dotClass}`} />
+              <span
+                className="w-2 h-2 rounded-full shrink-0"
+                style={profileColorStyles.dotStyle}
+              />
               <span className="max-w-[100px] truncate font-medium">{activeProfile.name}</span>
               <ChevronDown
                 size={11}
-                className={`text-zinc-400 transition-transform ${isProfileMenuOpen ? 'rotate-180' : ''}`}
+                className={`opacity-75 transition-transform ${isProfileMenuOpen ? 'rotate-180' : ''}`}
               />
             </button>
 
@@ -1459,7 +1476,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 </div>
                 <div className="max-h-56 overflow-y-auto py-1">
                   {profilesList.map(p => {
-                    const pColor = getProfileColorPreset(p.color);
+                    const pColorStyles = resolveProfileColorStyles(p.color, appTheme);
                     const isSelected = p.id === activeProfile.id;
                     const isMainActive = p.id === mainActiveProfileId;
                     return (
@@ -1476,7 +1493,10 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
-                          <span className={`w-2 h-2 rounded-full shrink-0 ${pColor.dotClass}`} />
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={pColorStyles.dotStyle}
+                          />
                           <div className="min-w-0">
                             <div className="font-medium truncate flex items-center gap-1.5">
                               <span className="truncate">{p.name}</span>

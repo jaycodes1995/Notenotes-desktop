@@ -1,6 +1,7 @@
 import { Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 import { CloudImportResult } from './googleDriveAdapter';
 import {
   getActiveProfileId,
@@ -459,8 +460,11 @@ export const dropboxAdapter: SyncTargetAdapter = {
         };
       });
 
-    // Download manifest.json and note payloads in bounded concurrent batches
-    const toDownload = mapped.filter(item => shouldDownloadDropboxPayload(item.remoteFile.path));
+    // Filter out hidden .trash folders and download manifest.json / active note payloads
+    const activeMapped = mapped.filter(item => !isTrashedRemotePath(item.remoteFile.path));
+    const toDownload = activeMapped.filter(item =>
+      shouldDownloadDropboxPayload(item.remoteFile.path)
+    );
     const BATCH_SIZE = 5;
     for (let i = 0; i < toDownload.length; i += BATCH_SIZE) {
       const batch = toDownload.slice(i, i + BATCH_SIZE);
@@ -474,9 +478,10 @@ export const dropboxAdapter: SyncTargetAdapter = {
       );
     }
 
-    return mapped.map(item => item.remoteFile);
+    return activeMapped.map(item => item.remoteFile);
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
+    if (isTrashedRemotePayload(file)) return;
     const profileRoot = buildDropboxProfileRoot(config);
     const safeRel = sanitizeRelativeUploadPath(file.path);
     const targetPath = normalizeDropboxPath(profileRoot, safeRel);

@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import { Note, ProfileColorId, SyncProgress, VaultProfile } from '../../types/note';
+import { Note, ProfileColorValue, SyncProgress, VaultProfile } from '../../types/note';
 import { parseMarkdownToNote } from './markdownParser';
 import {
   buildNoteImageUri,
@@ -427,7 +427,7 @@ interface BackupProfileEntry {
   id?: string;
   slug: string;
   name?: string;
-  color?: ProfileColorId;
+  color?: ProfileColorValue;
   pinHash?: string;
   noteCount?: number;
 }
@@ -508,11 +508,11 @@ export async function importAllProfilesZip(
       )?.[1];
 
       let name = slug;
-      let color: ProfileColorId = 'cyan';
+      let color: ProfileColorValue = 'cyan';
       if (manifestEntry) {
         try {
           const mText = await manifestEntry.async('text');
-          const mJson = JSON.parse(mText) as { profileName?: string; color?: ProfileColorId };
+          const mJson = JSON.parse(mText) as { profileName?: string; color?: ProfileColorValue };
           if (mJson.profileName) name = mJson.profileName;
           if (mJson.color) color = mJson.color;
         } catch {

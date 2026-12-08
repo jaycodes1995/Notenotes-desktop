@@ -2,6 +2,7 @@ import { collection, doc, getDocs, setDoc, deleteDoc, query, where } from 'fireb
 import { SyncConfig } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { getFirestoreDb, auth, testConnection, handleFirestoreError, OperationType } from '../../auth/firebaseAuth';
+import { isNoteTrashed, isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 export const firebaseAdapter: SyncTargetAdapter = {
   name: 'Firebase Cloud Sync',
@@ -20,7 +21,9 @@ export const firebaseAdapter: SyncTargetAdapter = {
       const files: RemoteFile[] = [];
       querySnapshot.forEach(d => {
         const data = d.data();
+        if (isNoteTrashed(data)) return;
         const path = `${data.notebook ? data.notebook + '/' : ''}${data.title}.md`;
+        if (isTrashedRemotePath(path)) return;
         const content = data.content || '';
         files.push({
           path,
@@ -36,7 +39,7 @@ export const firebaseAdapter: SyncTargetAdapter = {
   },
 
   async uploadFile(_config: SyncConfig, file: RemoteFile): Promise<void> {
-    if (!auth.currentUser) return;
+    if (!auth.currentUser || isTrashedRemotePayload(file)) return;
     const parts = file.path.split('/');
     const titleWithExt = parts.pop() || file.path;
     const title = titleWithExt.replace('.md', '').replace('.enc', '');

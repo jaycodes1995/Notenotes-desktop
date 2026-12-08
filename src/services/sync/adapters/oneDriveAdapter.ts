@@ -3,6 +3,7 @@ import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
 import { CloudImportResult } from './googleDriveAdapter';
 import { resolveProfileRemoteBasePath } from '../../profileManager';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 interface GraphDriveItem {
   id: string;
@@ -233,6 +234,7 @@ export const oneDriveAdapter: SyncTargetAdapter = {
           const data: { value?: GraphDriveItem[]; '@odata.nextLink'?: string } = await res.json();
           for (const item of data.value || []) {
             const rel = current.relPath ? `${current.relPath}/${item.name}` : item.name;
+            if (isTrashedRemotePath(rel)) continue;
             if (item.folder) {
               queue.push({ itemId: item.id, relPath: rel });
             } else {
@@ -253,7 +255,7 @@ export const oneDriveAdapter: SyncTargetAdapter = {
     }
   },
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
-    if (!config.oneDriveAccessToken) return;
+    if (!config.oneDriveAccessToken || isTrashedRemotePayload(file)) return;
     const basePath = resolveProfileRemoteBasePath(config);
     const cleanRel = file.path.replace(/\\/g, '/').replace(/^\/+/, '');
     const parts = cleanRel.split('/').filter(Boolean);

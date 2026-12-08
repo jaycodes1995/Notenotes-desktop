@@ -26,6 +26,8 @@ export interface Note {
   tags: string[]; // e.g. ["ideas", "todo"]
   pinned: boolean;
   trash: boolean;
+  isTrashed?: boolean;
+  deletedAt?: number | null;
   updatedAt: number;
   createdAt?: number;
   rev: number;
@@ -45,7 +47,7 @@ export interface Note {
 
 export type NoteSortBy = 'updatedAt' | 'createdAt' | 'title' | 'words';
 export type NoteSortOrder = 'desc' | 'asc';
-export type AppThemePreset = 'dark' | 'oled' | 'light';
+export type AppThemePreset = 'dark' | 'oled' | 'midnight' | 'light';
 export type EditorFontFamily = 'sans' | 'mono';
 export type EditorWidthMode = 'centered' | 'full';
 
@@ -86,6 +88,7 @@ export type ShortcutActionId =
   | 'note.togglePin'
   | 'note.toggleLock'
   | 'note.properties'
+  | 'note.moveToFolder'
   | 'note.findInNote'
   | 'note.exportMarkdown'
   | 'md.bold'
@@ -135,13 +138,23 @@ export interface CustomHotstring {
   description?: string;
 }
 
-export type ProfileColorId = 'cyan' | 'emerald' | 'amber' | 'violet' | 'rose' | 'blue';
+export type ProfileColorId =
+  | 'cyan'
+  | 'emerald'
+  | 'blue'
+  | 'indigo'
+  | 'violet'
+  | 'rose'
+  | 'amber'
+  | 'coral';
+
+export type ProfileColorValue = ProfileColorId | (string & {});
 
 export interface VaultProfile {
   id: string;
   slug: string;
   name: string;
-  color: ProfileColorId;
+  color: ProfileColorValue;
   createdAt: number;
   updatedAt: number;
   noteCount?: number;

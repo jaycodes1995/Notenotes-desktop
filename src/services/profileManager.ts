@@ -1,4 +1,11 @@
-import { ProfileColorId, SyncConfig, VaultProfile } from '../types/note';
+import type { CSSProperties } from 'react';
+import {
+  AppThemePreset,
+  ProfileColorId,
+  ProfileColorValue,
+  SyncConfig,
+  VaultProfile,
+} from '../types/note';
 import {
   getElectronDesktopBridge,
   PersistedElectronAppState,
@@ -20,6 +27,7 @@ export interface ProfileRegistryState {
 export interface ProfileColorPreset {
   id: ProfileColorId;
   label: string;
+  hex: string;
   dotClass: string;
   badgeClass: string;
   ringClass: string;
@@ -29,6 +37,7 @@ export const PROFILE_COLOR_PRESETS: ProfileColorPreset[] = [
   {
     id: 'cyan',
     label: 'Cyan',
+    hex: '#22d3ee',
     dotClass: 'bg-cyan-400',
     badgeClass: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
     ringClass: 'ring-cyan-400',
@@ -36,20 +45,31 @@ export const PROFILE_COLOR_PRESETS: ProfileColorPreset[] = [
   {
     id: 'emerald',
     label: 'Emerald',
+    hex: '#34d399',
     dotClass: 'bg-emerald-400',
     badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
     ringClass: 'ring-emerald-400',
   },
   {
-    id: 'amber',
-    label: 'Amber',
-    dotClass: 'bg-amber-400',
-    badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-    ringClass: 'ring-amber-400',
+    id: 'blue',
+    label: 'Blue',
+    hex: '#60a5fa',
+    dotClass: 'bg-blue-400',
+    badgeClass: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
+    ringClass: 'ring-blue-400',
+  },
+  {
+    id: 'indigo',
+    label: 'Indigo',
+    hex: '#818cf8',
+    dotClass: 'bg-indigo-400',
+    badgeClass: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+    ringClass: 'ring-indigo-400',
   },
   {
     id: 'violet',
     label: 'Violet',
+    hex: '#a78bfa',
     dotClass: 'bg-violet-400',
     badgeClass: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
     ringClass: 'ring-violet-400',
@@ -57,23 +77,176 @@ export const PROFILE_COLOR_PRESETS: ProfileColorPreset[] = [
   {
     id: 'rose',
     label: 'Rose',
+    hex: '#fb7185',
     dotClass: 'bg-rose-400',
     badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
     ringClass: 'ring-rose-400',
   },
   {
-    id: 'blue',
-    label: 'Blue',
-    dotClass: 'bg-blue-400',
-    badgeClass: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
-    ringClass: 'ring-blue-400',
+    id: 'amber',
+    label: 'Amber',
+    hex: '#fbbf24',
+    dotClass: 'bg-amber-400',
+    badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+    ringClass: 'ring-amber-400',
+  },
+  {
+    id: 'coral',
+    label: 'Coral',
+    hex: '#fb923c',
+    dotClass: 'bg-orange-400',
+    badgeClass: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+    ringClass: 'ring-orange-400',
   },
 ];
 
+export function normalizeHexColor(raw?: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(trimmed)) return trimmed;
+  if (/^#[0-9a-f]{3}$/.test(trimmed)) {
+    return `#${trimmed[1]}${trimmed[1]}${trimmed[2]}${trimmed[2]}${trimmed[3]}${trimmed[3]}`;
+  }
+  return null;
+}
+
+export function normalizeProfileColor(raw?: string): ProfileColorValue {
+  if (typeof raw === 'string') {
+    const preset = PROFILE_COLOR_PRESETS.find(c => c.id === raw.trim());
+    if (preset) return preset.id;
+    const hex = normalizeHexColor(raw);
+    if (hex) return hex;
+  }
+  return 'cyan';
+}
+
+export function isCustomHexProfileColor(color?: string): boolean {
+  return Boolean(normalizeHexColor(color));
+}
+
+export function getProfileColorHex(color?: string): string {
+  const preset = PROFILE_COLOR_PRESETS.find(c => c.id === color);
+  if (preset) return preset.hex;
+  return normalizeHexColor(color) || PROFILE_COLOR_PRESETS[0].hex;
+}
+
+function hexToRgb(hex: string): { r: number; g: number; b: number } {
+  const clean = normalizeHexColor(hex) || '#22d3ee';
+  return {
+    r: parseInt(clean.slice(1, 3), 16),
+    g: parseInt(clean.slice(3, 5), 16),
+    b: parseInt(clean.slice(5, 7), 16),
+  };
+}
+
+function relativeLuminance({ r, g, b }: { r: number; g: number; b: number }): number {
+  const toLinear = (v: number) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function mixRgb(
+  a: { r: number; g: number; b: number },
+  b: { r: number; g: number; b: number },
+  amount: number
+): { r: number; g: number; b: number } {
+  const t = Math.max(0, Math.min(1, amount));
+  return {
+    r: Math.round(a.r + (b.r - a.r) * t),
+    g: Math.round(a.g + (b.g - a.g) * t),
+    b: Math.round(a.b + (b.b - a.b) * t),
+  };
+}
+
+function rgbToHex({ r, g, b }: { r: number; g: number; b: number }): string {
+  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+export interface ResolvedProfileColorStyles {
+  hex: string;
+  label: string;
+  isCustomHex: boolean;
+  textColor: string;
+  dotStyle: CSSProperties;
+  badgeStyle: CSSProperties;
+  surfaceTintStyle: CSSProperties;
+}
+
+export function resolveProfileColorStyles(
+  color?: string,
+  theme?: AppThemePreset
+): ResolvedProfileColorStyles {
+  const preset = PROFILE_COLOR_PRESETS.find(c => c.id === color);
+  const hex = preset ? preset.hex : normalizeHexColor(color) || PROFILE_COLOR_PRESETS[0].hex;
+  const isCustomHex = !preset && Boolean(normalizeHexColor(color));
+  const label = preset ? preset.label : hex.toUpperCase();
+  const rgb = hexToRgb(hex);
+  const lum = relativeLuminance(rgb);
+
+  const resolvedTheme =
+    theme ||
+    (typeof document !== 'undefined'
+      ? ((document.documentElement.getAttribute('data-theme') as AppThemePreset | null) || 'dark')
+      : 'dark');
+  const isLight = resolvedTheme === 'light';
+
+  let textRgb = rgb;
+  if (isLight) {
+    // Ensure WCAG AA readability on warm Soft Paper Light surfaces (#faf8f5 / #f2efe9)
+    if (lum > 0.22) {
+      const darkInk = { r: 28, g: 25, b: 23 };
+      const factor = Math.min(0.68, 0.36 + (lum - 0.22) * 0.45);
+      textRgb = mixRgb(rgb, darkInk, factor);
+    }
+  } else {
+    // Ensure legibility on Dark / OLED / Midnight Slate surfaces
+    if (lum < 0.24) {
+      const brightInk = { r: 244, g: 244, b: 245 };
+      const factor = Math.min(0.72, 0.28 + (0.24 - lum) * 1.9);
+      textRgb = mixRgb(rgb, brightInk, factor);
+    }
+  }
+
+  const textColor = rgbToHex(textRgb);
+
+  return {
+    hex,
+    label,
+    isCustomHex,
+    textColor,
+    dotStyle: {
+      backgroundColor: hex,
+    },
+    badgeStyle: {
+      backgroundColor: `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.14 : 0.12})`,
+      borderColor: `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.38 : 0.32})`,
+      color: textColor,
+    },
+    surfaceTintStyle: {
+      backgroundColor: `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.08 : 0.09})`,
+      borderColor: `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${isLight ? 0.32 : 0.28})`,
+    },
+  };
+}
+
 export function getProfileColorPreset(color?: string): ProfileColorPreset {
-  return (
-    PROFILE_COLOR_PRESETS.find(c => c.id === color) || PROFILE_COLOR_PRESETS[0]
-  );
+  const preset = PROFILE_COLOR_PRESETS.find(c => c.id === color);
+  if (preset) return preset;
+  const hex = normalizeHexColor(color);
+  if (hex) {
+    return {
+      id: 'cyan',
+      label: hex.toUpperCase(),
+      hex,
+      dotClass: 'bg-cyan-400',
+      badgeClass: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+      ringClass: 'ring-cyan-400',
+    };
+  }
+  return PROFILE_COLOR_PRESETS[0];
 }
 
 export function sanitizeProfileSlug(raw: string): string {
@@ -106,9 +279,7 @@ function normalizeProfile(raw: Partial<VaultProfile>, index: number): VaultProfi
   const slug = isDefault
     ? sanitizeProfileSlug(raw.slug || DEFAULT_PROFILE_SLUG)
     : sanitizeProfileSlug(raw.slug || raw.name || id);
-  const color = PROFILE_COLOR_PRESETS.some(c => c.id === raw.color)
-    ? (raw.color as ProfileColorId)
-    : 'cyan';
+  const color = normalizeProfileColor(raw.color);
   return {
     id,
     slug,
@@ -441,7 +612,7 @@ export function ensureUniqueProfileId(desiredId: string, profiles: VaultProfile[
 export function createProfileRecord(input: {
   name: string;
   slug?: string;
-  color?: ProfileColorId;
+  color?: ProfileColorValue;
   pinHash?: string;
   noteCount?: number;
 }): VaultProfile {
@@ -454,7 +625,7 @@ export function createProfileRecord(input: {
     id: uniqueId,
     slug: uniqueSlug,
     name: cleanName,
-    color: input.color || 'emerald',
+    color: input.color ? normalizeProfileColor(input.color) : 'emerald',
     createdAt: now,
     updatedAt: now,
     ...(typeof input.noteCount === 'number' ? { noteCount: input.noteCount } : {}),
@@ -483,9 +654,13 @@ export function updateProfileRecord(
       patch.slug !== undefined
         ? ensureUniqueProfileSlug(patch.slug, reg.profiles, profileId)
         : p.slug;
+    const normalizedPatch = {
+      ...patch,
+      ...(patch.color !== undefined ? { color: normalizeProfileColor(patch.color) } : {}),
+    };
     updated = {
       ...p,
-      ...patch,
+      ...normalizedPatch,
       slug: nextSlug,
       updatedAt: Date.now(),
     };

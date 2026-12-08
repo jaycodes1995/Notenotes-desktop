@@ -7,6 +7,7 @@ import {
   resolveProfileRemoteBasePath,
   writeProfileLocalStorage,
 } from '../../profileManager';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 const LEGACY_LOCAL_FOLDER_CACHE_KEY = 'notenotes_local_folder_cache';
 
@@ -51,13 +52,16 @@ export const localFolderAdapter: SyncTargetAdapter = {
     const profileId = resolveProfileStorageId(config);
     const basePrefix = `${resolveProfileRemoteBasePath(config)}/`;
     const all = readScopedFolderFiles(profileId);
-    return all.map(f => ({
-      ...f,
-      path: f.path.startsWith(basePrefix) ? f.path.slice(basePrefix.length) : f.path,
-    }));
+    return all
+      .map(f => ({
+        ...f,
+        path: f.path.startsWith(basePrefix) ? f.path.slice(basePrefix.length) : f.path,
+      }))
+      .filter(f => !isTrashedRemotePath(f.path));
   },
 
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
+    if (isTrashedRemotePayload(file)) return;
     const profileId = resolveProfileStorageId(config);
     const basePrefix = `${resolveProfileRemoteBasePath(config)}/`;
     const cleanRel = file.path.replace(/\\/g, '/').replace(/^\/+/, '');

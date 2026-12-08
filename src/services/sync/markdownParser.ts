@@ -74,8 +74,15 @@ export function parseMarkdownToNote(
       const idMatch = fm.match(/^id:\s*"?([^"\n]+)"?/m);
       if (idMatch && !options?.explicitId) explicitFmId = idMatch[1].trim();
 
-      const trashMatch = fm.match(/^trash:\s*(true|false)/m);
+      const trashMatch = fm.match(/^(?:trash|isTrashed):\s*(true|false)/m);
       if (trashMatch) isTrash = trashMatch[1] === 'true';
+
+      let deletedAt: number | undefined;
+      const deletedMatch = fm.match(/^deletedAt:\s*(\d+)/m);
+      if (deletedMatch) {
+        deletedAt = parseInt(deletedMatch[1], 10);
+        if (deletedAt > 0) isTrash = true;
+      }
 
       const pinnedMatch = fm.match(/^pinned:\s*(true|false)/m);
       if (pinnedMatch) pinned = pinnedMatch[1] === 'true';
@@ -114,6 +121,7 @@ export function parseMarkdownToNote(
     tags,
     pinned,
     trash: isTrash,
+    ...(isTrash ? { isTrashed: true, deletedAt: updatedAt } : {}),
     updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
     ...(createdAt && Number.isFinite(createdAt) ? { createdAt } : {}),
     ...(isTodo ? { isTodo, todoCompleted } : {}),

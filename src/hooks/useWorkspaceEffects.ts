@@ -13,6 +13,42 @@ import {
 export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
   const [isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen] = useState(false);
+  const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
+  const [noteMoverTargetIds, setNoteMoverTargetIds] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    setSelectedNoteIds([]);
+  }, [vault.activeProfileId, vault.selectedNotebook, vault.selectedTag, vault.viewFilter]);
+
+  useEffect(() => {
+    if (selectedNoteIds.length === 0) return;
+    const validIds = new Set(vault.filteredNotes.map(n => n.id));
+    setSelectedNoteIds(prev => {
+      const next = prev.filter(id => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [vault.filteredNotes, selectedNoteIds.length]);
+
+  const openNoteMover = useCallback(
+    (explicitIds?: string[]) => {
+      if (explicitIds && explicitIds.length > 0) {
+        setNoteMoverTargetIds(explicitIds);
+        return;
+      }
+      if (selectedNoteIds.length > 0) {
+        setNoteMoverTargetIds(selectedNoteIds);
+        return;
+      }
+      if (vault.activeNote) {
+        setNoteMoverTargetIds([vault.activeNote.id]);
+      }
+    },
+    [selectedNoteIds, vault.activeNote]
+  );
+
+  const closeNoteMover = useCallback(() => {
+    setNoteMoverTargetIds(null);
+  }, []);
 
   useEffect(() => {
     handleWebOAuthPopupReturnIfPresent();
@@ -88,6 +124,7 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
         'note.newTodo': () => vault.createNote('Untitled To-do', undefined, '', true),
         'note.findInNote': () => vault.setIsFindReplaceOpen(p => !p),
         'note.properties': () => vault.setIsNotePropertiesOpen(p => !p),
+        'note.moveToFolder': () => openNoteMover(),
         'note.toggleTodoDone': () => active && vault.toggleTodoCompleted(active.id),
         'note.duplicate': () => active && vault.duplicateNote(active.id),
         'note.togglePin': () => active && vault.togglePin(active.id),
@@ -96,11 +133,31 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
       };
       map[id]?.();
     },
-    [vault, handleOpenQuickNote]
+    [vault, handleOpenQuickNote, openNoteMover]
   );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        selectedNoteIds.length > 0 &&
+        !noteMoverTargetIds &&
+        !vault.isCommandPaletteOpen &&
+        !vault.isOptionsModalOpen &&
+        !vault.isTaskModalOpen &&
+        !vault.isStatsModalOpen &&
+        !vault.isProfileModalOpen &&
+        !vault.isNotePropertiesOpen &&
+        !vault.isHistoryDrawerOpen &&
+        !vault.isFindReplaceOpen &&
+        !vault.bulkDeletePrompt &&
+        !vault.emptyVaultPrompt &&
+        !pinUnlockProfile &&
+        !isQuickNoteOverlayOpen
+      ) {
+        setSelectedNoteIds([]);
+        return;
+      }
       const settings = getTrayBehaviorSettings();
       if (
         settings.quickNoteGlobalShortcut &&
@@ -122,7 +179,25 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [vault.shortcuts, runActionById, handleOpenQuickNote]);
+  }, [
+    vault.shortcuts,
+    runActionById,
+    handleOpenQuickNote,
+    selectedNoteIds.length,
+    noteMoverTargetIds,
+    vault.isCommandPaletteOpen,
+    vault.isOptionsModalOpen,
+    vault.isTaskModalOpen,
+    vault.isStatsModalOpen,
+    vault.isProfileModalOpen,
+    vault.isNotePropertiesOpen,
+    vault.isHistoryDrawerOpen,
+    vault.isFindReplaceOpen,
+    vault.bulkDeletePrompt,
+    vault.emptyVaultPrompt,
+    pinUnlockProfile,
+    isQuickNoteOverlayOpen,
+  ]);
 
   const handleSelectNoteByTitle = useCallback(
     (title: string) => {
@@ -150,6 +225,11 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     setPinUnlockProfile,
     isQuickNoteOverlayOpen,
     setIsQuickNoteOverlayOpen,
+    selectedNoteIds,
+    setSelectedNoteIds,
+    noteMoverTargetIds,
+    openNoteMover,
+    closeNoteMover,
     handleOpenQuickNote,
     openNoteTab,
     runActionById,

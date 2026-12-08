@@ -16,6 +16,7 @@ export default function App() {
   } = usePaneWidths();
   const {
     pinUnlockProfile, setPinUnlockProfile, isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen,
+    selectedNoteIds, setSelectedNoteIds, noteMoverTargetIds, openNoteMover, closeNoteMover,
     handleOpenQuickNote, openNoteTab, runActionById, handleSelectNoteByTitle, handleSidebarSelectProfile,
   } = useWorkspaceEffects(vault);
   const sidebarDragStartWidthRef = useRef<number>(widths.sidebarWidth);
@@ -43,8 +44,14 @@ export default function App() {
         onDismissSyncProgress={vault.dismissSyncProgress} driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
         syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused} shortcuts={vault.shortcuts} notes={vault.notes}
         profiles={vault.profiles} activeProfile={vault.activeProfile} onSelectProfile={handleSidebarSelectProfile}
+        activeTheme={vault.editorPrefs.theme || 'dark'}
         onOpenProfileModal={() => vault.setIsProfileModalOpen(true)} onOpenQuickNote={handleOpenQuickNote}
         nextAutoSyncAt={vault.nextAutoSyncAt} lastNotebookPath={vault.lastNotebookForProfile} width={widths.sidebarWidth}
+        onMoveNotesToFolder={async (ids, target) => {
+          const moved = await vault.moveNotesBatch(ids, target);
+          if (moved > 0) setSelectedNoteIds([]);
+          return moved;
+        }}
       />
       {vault.isSidebarOpen && (
         <ResizeHandle
@@ -77,6 +84,8 @@ export default function App() {
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty} driveBackupStatus={vault.driveBackupStatus}
         syncConfig={vault.syncConfig} syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused}
         activeProfileName={vault.activeProfile.slug || vault.activeProfile.name}
+        activeProfileColor={vault.activeProfile.color}
+        activeTheme={vault.editorPrefs.theme || 'dark'}
         primarySync={vault.primarySync} secondarySync={vault.secondarySync}
         nextAutoSyncAt={vault.nextAutoSyncAt} isSyncing={vault.isSyncing}
         onPushPrimarySync={() => void vault.pushPrimarySync()}
@@ -88,6 +97,10 @@ export default function App() {
         hotstrings={vault.hotstrings} customHotstrings={vault.customHotstrings} onTriggerActionById={runActionById}
         noteListWidth={widths.noteListWidth} onResizeNoteList={setNoteListWidth} onResetNoteListWidth={resetNoteListWidth}
         splitRatio={widths.splitRatio} onResizeSplitRatio={setSplitRatio} onResetSplitRatio={resetSplitRatio}
+        onTrashNotesBatch={vault.trashNotesBatch}
+        selectedNoteIds={selectedNoteIds}
+        onChangeSelectedNoteIds={setSelectedNoteIds}
+        onOpenNoteMover={openNoteMover}
       />
       {vault.isInspectorOpen && vault.activeNote && (
         <ResizeHandle
@@ -109,6 +122,10 @@ export default function App() {
         vault={vault} openNoteTab={openNoteTab} onOpenQuickNote={handleOpenQuickNote}
         isQuickNoteOverlayOpen={isQuickNoteOverlayOpen} onCloseQuickNoteOverlay={() => setIsQuickNoteOverlayOpen(false)}
         pinUnlockProfile={pinUnlockProfile} onClosePinUnlock={() => setPinUnlockProfile(null)}
+        onClearSelectedNotes={() => setSelectedNoteIds([])}
+        noteMoverTargetIds={noteMoverTargetIds}
+        onOpenNoteMover={openNoteMover}
+        onCloseNoteMover={closeNoteMover}
       />
     </div>
   );

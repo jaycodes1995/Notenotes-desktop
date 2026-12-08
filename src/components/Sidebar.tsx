@@ -30,8 +30,17 @@ import {
   Cloud,
   Settings,
 } from 'lucide-react';
-import { DriveBackupStatus, Note, OptionsModalTab, ShortcutMap, SyncConfig, SyncProgress, VaultProfile } from '../types/note';
-import { getProfileColorPreset } from '../services/profileManager';
+import {
+  AppThemePreset,
+  DriveBackupStatus,
+  Note,
+  OptionsModalTab,
+  ShortcutMap,
+  SyncConfig,
+  SyncProgress,
+  VaultProfile,
+} from '../types/note';
+import { resolveProfileColorStyles } from '../services/profileManager';
 import { getEffectiveSyncMode, isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
 
@@ -68,12 +77,14 @@ interface SidebarProps {
   notes: Note[];
   profiles?: VaultProfile[];
   activeProfile?: VaultProfile;
+  activeTheme?: AppThemePreset;
   onSelectProfile?: (profile: VaultProfile) => void;
   onOpenProfileModal?: () => void;
   onOpenQuickNote?: () => void;
   nextAutoSyncAt?: number | null;
   lastNotebookPath?: string | null;
   width?: number;
+  onMoveNotesToFolder?: (noteIds: string[], targetNotebook: string) => Promise<number> | void;
 }
 
 interface NotebookTreeNode {
@@ -202,12 +213,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
   notes,
   profiles = [],
   activeProfile,
+  activeTheme = 'dark',
   onSelectProfile,
   onOpenProfileModal,
   onOpenQuickNote,
   nextAutoSyncAt = null,
   lastNotebookPath = null,
   width = 240,
+  onMoveNotesToFolder,
 }) => {
   const [expandedNotebooks, setExpandedNotebooks] = useState<Set<string>>(() =>
     getNotebookAncestorChain(selectedNotebook || lastNotebookPath)
@@ -218,6 +231,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [renameValue, setRenameValue] = useState<string>('');
   const [confirmingEmpty, setConfirmingEmpty] = useState<'trash' | null>(null);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
+  const [dragOverNotebook, setDragOverNotebook] = useState<string | null>(null);
+
+  const parseDraggedNoteIds = (dt: DataTransfer): string[] => {
+    try {
+      const raw = dt.getData('application/x-notenotes-note-ids');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((id): id is string => typeof id === 'string')
+        : [];
+    } catch {
+      return [];
+    }
+  };
 
   useEffect(() => {
     setExpandedNotebooks(getNotebookAncestorChain(lastNotebookPath));
@@ -225,7 +252,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
   const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
   const activeNotesCount = useMemo(() => notes.filter(n => !n.trash).length, [notes]);
-  const activeColorPreset = getProfileColorPreset(activeProfile?.color);
+  const activeColorStyles = resolveProfileColorStyles(activeProfile?.color, activeTheme);
 
   // Live sync status indicator dot derived from active sync / backup state
   const hasActiveCloudTarget =
@@ -324,11 +351,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {onOpenProfileModal && activeProfile && (
           <button
             onClick={onOpenProfileModal}
-            className="p-2 hover:bg-zinc-800 rounded-lg relative"
+            style={activeColorStyles.surfaceTintStyle}
+            className="p-2 border rounded-lg relative hover:brightness-110 transition"
             title={`Vault Profile: ${activeProfile.name} (${activeNotesCount} notes) — Switch or Manage Vaults`}
           >
             <Layers size={19} className="text-zinc-200" />
-            <span className={`w-2 h-2 rounded-full ${activeColorPreset.dotClass} absolute top-1.5 right-1.5`} />
+            <span
+              className="w-2 h-2 rounded-full absolute top-1.5 right-1.5"
+              style={activeColorStyles.dotStyle}
+            />
           </button>
         )}
         <button onClick={() => onCreateNote(false)} className="p-2 hover:bg-zinc-800 rounded-lg text-cyan-400" title={`New Note (${shortcuts['note.newNote']})`}>
@@ -430,6 +461,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
     const isSelected = selectedNotebook === node.fullPath;
     const isRenaming = renamingPath === node.fullPath;
 
+    const isDragTarget = dragOverNotebook === node.fullPath;
+
     return (
       <div key={node.fullPath}>
         <div
@@ -442,9 +475,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
               if (window.innerWidth < 768) onToggleOpen();
             }
           }}
+          onDragOver={e => {
+            if (!onMoveNotesToFolder) return;
+            if (e.dataTransfer.types.includes('application/x-notenotes-note-ids')) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'move';
+              if (dragOverNotebook !== node.fullPath) {
+                setDragOverNotebook(node.fullPath);
+              }
+            }
+          }}
+          onDragLeave={e => {
+            if (
+              dragOverNotebook === node.fullPath &&
+              !e.currentTarget.contains(e.relatedTarget as Node)
+            ) {
+              setDragOverNotebook(null);
+            }
+          }}
+          onDrop={e => {
+            if (!onMoveNotesToFolder) return;
+            const ids = parseDraggedNoteIds(e.dataTransfer);
+            setDragOverNotebook(null);
+            if (ids.length > 0) {
+              e.preventDefault();
+              void onMoveNotesToFolder(ids, node.fullPath);
+            }
+          }}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           className={`group flex items-center justify-between pr-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
-            isSelected ? 'bg-cyan-600/20 text-cyan-400' : 'hover:bg-zinc-800/60 text-zinc-400'
+            isDragTarget
+              ? 'bg-cyan-600/30 text-cyan-200 ring-1 ring-cyan-400'
+              : isSelected
+              ? 'bg-cyan-600/20 text-cyan-400'
+              : 'hover:bg-zinc-800/60 text-zinc-400'
           }`}
         >
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -608,16 +672,23 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             type="button"
             onClick={() => setIsProfileMenuOpen(prev => !prev)}
-            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950/80 hover:bg-zinc-800/80 border border-zinc-800 text-xs transition"
+            style={activeColorStyles.surfaceTintStyle}
+            className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition hover:brightness-110"
             title={`Active Vault: ${activeProfile.name} (${activeProfile.slug})`}
           >
             <div className="flex items-center gap-2 min-w-0">
-              <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${activeColorPreset.dotClass}`} />
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={activeColorStyles.dotStyle}
+              />
               <span className="font-semibold text-zinc-100 truncate">{activeProfile.name}</span>
               {activeProfile.pinHash && <Lock size={10} className="text-amber-400 shrink-0" />}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-400 tabular-nums">
+              <span
+                style={activeColorStyles.badgeStyle}
+                className="text-[10px] px-1.5 py-0.5 rounded-md border font-medium tabular-nums"
+              >
                 {activeNotesCount}
               </span>
               <ChevronsUpDown size={13} className="text-zinc-500" />
@@ -634,7 +705,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
               <div className="max-h-56 overflow-y-auto divide-y divide-zinc-800/40">
                 {profiles.map(p => {
-                  const preset = getProfileColorPreset(p.color);
+                  const pColorStyles = resolveProfileColorStyles(p.color, activeTheme);
                   const isCurrent = p.id === activeProfile.id;
                   const count = isCurrent ? activeNotesCount : p.noteCount;
                   return (
@@ -651,7 +722,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       }`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${preset.dotClass}`} />
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={pColorStyles.dotStyle}
+                        />
                         <span className="truncate font-medium">{p.name}</span>
                         {p.pinHash && <Lock size={10} className="text-amber-400 shrink-0" />}
                       </div>
@@ -726,7 +800,40 @@ export const Sidebar: React.FC<SidebarProps> = ({
         <div className="space-y-0.5">
           <button
             onClick={() => { setViewFilter('all'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
-            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${viewFilter === 'all' && !selectedNotebook && !selectedTagValue ? 'bg-cyan-600/20 text-cyan-400' : 'hover:bg-zinc-800/60 text-zinc-400'}`}
+            onDragOver={e => {
+              if (!onMoveNotesToFolder) return;
+              if (e.dataTransfer.types.includes('application/x-notenotes-note-ids')) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverNotebook !== '__ROOT__') {
+                  setDragOverNotebook('__ROOT__');
+                }
+              }
+            }}
+            onDragLeave={e => {
+              if (
+                dragOverNotebook === '__ROOT__' &&
+                !e.currentTarget.contains(e.relatedTarget as Node)
+              ) {
+                setDragOverNotebook(null);
+              }
+            }}
+            onDrop={e => {
+              if (!onMoveNotesToFolder) return;
+              const ids = parseDraggedNoteIds(e.dataTransfer);
+              setDragOverNotebook(null);
+              if (ids.length > 0) {
+                e.preventDefault();
+                void onMoveNotesToFolder(ids, '');
+              }
+            }}
+            className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
+              dragOverNotebook === '__ROOT__'
+                ? 'bg-cyan-600/30 text-cyan-200 ring-1 ring-cyan-400'
+                : viewFilter === 'all' && !selectedNotebook && !selectedTagValue
+                ? 'bg-cyan-600/20 text-cyan-400'
+                : 'hover:bg-zinc-800/60 text-zinc-400'
+            }`}
           >
             <div className="flex items-center gap-2">
               <FileText size={15} /> All Notes

@@ -33,7 +33,8 @@ import {
   resolveProfileRemoteBasePath,
   resolveProfileSlugFromConfig,
 } from '../../profileManager';
-import { formatManifestBackupFilename } from '../syncGuardrails';
+import { formatManifestBackupFilename, isNoteTrashed } from '../syncGuardrails';
+import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
 interface DriveFileEntry {
   id: string;
@@ -1540,7 +1541,7 @@ export async function backupNotesToGoogleDrive(
   }
 
   const dirtyNotes = notes.filter(n => {
-    if (n.trash || isHiddenNotebookPath(n.notebook)) return false;
+    if (isNoteTrashed(n) || isHiddenNotebookPath(n.notebook)) return false;
     if (!n.driveBackupFileId || !n.lastBackedUpAt) return true;
     const manifestEntry =
       (n.driveBackupFileId ? manifestByDriveId.get(n.driveBackupFileId) : undefined) ||
@@ -1655,7 +1656,10 @@ export async function backupNotesToGoogleDrive(
         token,
         () => ({
           method: 'PATCH',
-          body: buildMultipartForm({ name: fileName, mimeType: 'text/markdown' }, markdownContent),
+          body: buildMultipartForm(
+            { name: fileName, mimeType: 'text/markdown', trashed: false },
+            markdownContent
+          ),
         })
       );
 
@@ -1781,7 +1785,7 @@ export async function backupDatedSnapshotToGoogleDrive(
   rootFolderId: string,
   onProgress?: (progress: SyncProgress) => void
 ): Promise<{ snapshotFolderName: string; backedUpCount: number; failedCount: number }> {
-  const activeNotes = notes.filter(n => !n.trash && !isHiddenNotebookPath(n.notebook));
+  const activeNotes = notes.filter(n => !isNoteTrashed(n) && !isHiddenNotebookPath(n.notebook));
   if (activeNotes.length === 0) {
     throw new Error('No active notes to snapshot.');
   }
@@ -2419,6 +2423,7 @@ export const googleDriveAdapter: SyncTargetAdapter = {
         if (!isMarkdownOrEncryptedOrManifest) continue;
 
         const fullPath = relativeFolder ? `${relativeFolder}/${entry.name}` : entry.name;
+        if (isTrashedRemotePath(fullPath)) continue;
         const dedupeKey = `${effectiveId}:::${fullPath}`;
         if (seenKeys.has(dedupeKey)) continue;
         seenKeys.add(dedupeKey);
@@ -2457,6 +2462,7 @@ export const googleDriveAdapter: SyncTargetAdapter = {
   },
 
   async uploadFile(config: SyncConfig, file: RemoteFile): Promise<void> {
+    if (isTrashedRemotePayload(file)) return;
     const token = await resolveDriveTokenAsync(config, false);
     if (!token) {
       if (isGoogleDriveTokenExpired(resolveSyncProfileId(config))) {

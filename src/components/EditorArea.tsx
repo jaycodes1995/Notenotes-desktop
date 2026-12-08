@@ -27,12 +27,15 @@ import {
   ArrowUpDown,
   PanelLeft,
   FolderTree,
+  FolderInput,
   Sliders,
   Menu,
   Columns2,
+  Check,
 } from 'lucide-react';
 import { ResizeHandle } from './ResizeHandle';
 import {
+  AppThemePreset,
   CustomHotstring,
   DriveBackupStatus,
   EditorPreferences,
@@ -40,6 +43,7 @@ import {
   Note,
   NoteSortBy,
   OptionsModalTab,
+  ProfileColorValue,
   ShortcutActionId,
   ShortcutMap,
   SyncChannelStatus,
@@ -78,8 +82,11 @@ function stripMarkdownPreview(raw: string): string {
 interface NoteListItemProps {
   note: Note;
   isActive: boolean;
+  isMultiSelected: boolean;
+  dragNoteIds: string[];
   wordCount: number;
-  onOpen: (id: string) => void;
+  onCardClick: (id: string, e: React.MouseEvent) => void;
+  onCardContextMenu: (id: string, e: React.MouseEvent) => void;
   onToggleTodoCompleted: (id: string) => void;
   onRestoreNote: (id: string) => void;
   onDeleteNote: (id: string, permanent?: boolean) => void;
@@ -89,8 +96,11 @@ interface NoteListItemProps {
 const NoteListItem = React.memo<NoteListItemProps>(({
   note,
   isActive,
+  isMultiSelected,
+  dragNoteIds,
   wordCount,
-  onOpen,
+  onCardClick,
+  onCardContextMenu,
   onToggleTodoCompleted,
   onRestoreNote,
   onDeleteNote,
@@ -104,13 +114,32 @@ const NoteListItem = React.memo<NoteListItemProps>(({
 
   return (
     <div
-      onClick={() => onOpen(note.id)}
-      className={`p-3 cursor-pointer transition group hover:bg-zinc-800/50 ${
-        isActive ? 'bg-cyan-600/10 border-l-2 border-cyan-500' : ''
+      draggable={!note.trash}
+      onDragStart={e => {
+        if (note.trash) return;
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('application/x-notenotes-note-ids', JSON.stringify(dragNoteIds));
+      }}
+      onClick={e => onCardClick(note.id, e)}
+      onContextMenu={e => onCardContextMenu(note.id, e)}
+      className={`p-3 cursor-pointer transition group select-none ${
+        isMultiSelected
+          ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-500/45'
+          : isActive
+          ? 'bg-cyan-600/10 border-l-2 border-cyan-500 hover:bg-zinc-800/50'
+          : 'hover:bg-zinc-800/50'
       }`}
     >
       <div className="flex items-center justify-between mb-1 gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
+          {isMultiSelected && (
+            <span
+              className="w-3.5 h-3.5 rounded bg-cyan-500 text-white flex items-center justify-center shrink-0"
+              aria-hidden="true"
+            >
+              <Check size={10} />
+            </span>
+          )}
           {note.isTodo && (
             <button
               onClick={e => {
@@ -128,7 +157,7 @@ const NoteListItem = React.memo<NoteListItemProps>(({
             className={`text-xs font-semibold truncate ${
               note.isTodo && note.todoCompleted
                 ? 'line-through text-zinc-500'
-                : isActive
+                : isActive || isMultiSelected
                 ? 'text-cyan-400'
                 : 'text-zinc-200'
             }`}
@@ -223,6 +252,7 @@ interface EditorAreaProps {
   onUpdateNote: (id: string, updates: Partial<Note>) => void;
   onDeleteNote: (id: string, permanent?: boolean) => void;
   onRestoreNote: (id: string) => void;
+  onTrashNotesBatch?: (ids: string[]) => Promise<void>;
   onEmptyTrash: () => Promise<number> | void;
   onTogglePin: (id: string) => void;
   onToggleTodoType: (id: string) => void;
@@ -232,6 +262,9 @@ interface EditorAreaProps {
   onExportMarkdown: (note: Note) => void;
   onExportHtml: (note: Note) => void;
   onSelectNoteByTitle: (title: string) => void;
+  selectedNoteIds?: string[];
+  onChangeSelectedNoteIds?: React.Dispatch<React.SetStateAction<string[]>>;
+  onOpenNoteMover?: (noteIds?: string[]) => void;
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   isNoteListOpen: boolean;
@@ -250,6 +283,8 @@ interface EditorAreaProps {
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
   activeProfileName?: string;
+  activeProfileColor?: ProfileColorValue;
+  activeTheme?: AppThemePreset;
   primarySync?: SyncChannelStatus;
   secondarySync?: SyncChannelStatus | null;
   nextAutoSyncAt?: number | null;
@@ -295,6 +330,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onUpdateNote,
   onDeleteNote,
   onRestoreNote,
+  onTrashNotesBatch,
   onEmptyTrash,
   onTogglePin,
   onToggleTodoType,
@@ -304,6 +340,9 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onExportMarkdown,
   onExportHtml,
   onSelectNoteByTitle,
+  selectedNoteIds = [],
+  onChangeSelectedNoteIds,
+  onOpenNoteMover,
   searchQuery,
   setSearchQuery,
   isNoteListOpen,
@@ -322,6 +361,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   syncPaused: _syncPaused = false,
   onToggleSyncPaused,
   activeProfileName = 'main',
+  activeProfileColor = 'cyan',
+  activeTheme = 'dark',
   primarySync,
   secondarySync = null,
   nextAutoSyncAt = null,
@@ -353,12 +394,95 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   const [findQuery, setFindQuery] = useState<string>('');
   const [replaceQuery, setReplaceQuery] = useState<string>('');
   const [confirmEmptyTarget, setConfirmEmptyTarget] = useState<'trash' | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ noteId: string; x: number; y: number } | null>(null);
+  const selectionAnchorIdRef = useRef<string | null>(null);
   const editorViewRef = useRef<EditorView | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const noteListDragStartWidthRef = useRef<number>(noteListWidth);
   const splitDragStartRatioRef = useRef<number>(splitRatio);
   const splitDragContainerWidthRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const handleClose = () => setContextMenu(null);
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('mousedown', handleClose);
+    window.addEventListener('scroll', handleClose, true);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      window.removeEventListener('mousedown', handleClose);
+      window.removeEventListener('scroll', handleClose, true);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [contextMenu]);
+
+  const selectedNoteIdSet = useMemo(() => new Set(selectedNoteIds), [selectedNoteIds]);
+
+  const handleNoteCardClick = React.useCallback(
+    (noteId: string, e: React.MouseEvent) => {
+      if ((e.ctrlKey || e.metaKey) && onChangeSelectedNoteIds) {
+        e.preventDefault();
+        onChangeSelectedNoteIds(prev => {
+          if (prev.length === 0) {
+            const activeInFiltered =
+              activeNote &&
+              activeNote.id !== noteId &&
+              filteredNotes.some(n => n.id === activeNote.id);
+            return activeInFiltered ? [activeNote.id, noteId] : [noteId];
+          }
+          return prev.includes(noteId) ? prev.filter(id => id !== noteId) : [...prev, noteId];
+        });
+        selectionAnchorIdRef.current = noteId;
+        return;
+      }
+
+      if (e.shiftKey && onChangeSelectedNoteIds) {
+        e.preventDefault();
+        const anchorId = selectionAnchorIdRef.current || activeNote?.id || noteId;
+        const anchorIdx = filteredNotes.findIndex(n => n.id === anchorId);
+        const targetIdx = filteredNotes.findIndex(n => n.id === noteId);
+        if (anchorIdx !== -1 && targetIdx !== -1) {
+          const [start, end] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+          onChangeSelectedNoteIds(filteredNotes.slice(start, end + 1).map(n => n.id));
+          return;
+        }
+      }
+
+      if (selectedNoteIds.length > 0 && onChangeSelectedNoteIds) {
+        onChangeSelectedNoteIds([]);
+      }
+      selectionAnchorIdRef.current = noteId;
+      setActiveNoteId(noteId);
+      if (!openTabs.includes(noteId)) {
+        setOpenTabs(prev => [...prev, noteId]);
+      }
+    },
+    [
+      activeNote,
+      filteredNotes,
+      onChangeSelectedNoteIds,
+      openTabs,
+      selectedNoteIds.length,
+      setActiveNoteId,
+      setOpenTabs,
+    ]
+  );
+
+  const handleNoteCardContextMenu = React.useCallback(
+    (noteId: string, e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const x =
+        typeof window !== 'undefined' ? Math.min(e.clientX, Math.max(8, window.innerWidth - 220)) : e.clientX;
+      const y =
+        typeof window !== 'undefined' ? Math.min(e.clientY, Math.max(8, window.innerHeight - 230)) : e.clientY;
+      setContextMenu({ noteId, x, y });
+    },
+    []
+  );
 
   useEffect(() => {
     if (!jumpToHeadingRequest || (editorMode !== 'preview' && editorMode !== 'split') || !previewContainerRef.current) return;
@@ -550,7 +674,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           />
           <div
             style={{ '--notelist-width': `${noteListWidth}px` } as React.CSSProperties}
-            className="fixed inset-y-0 left-0 z-30 md:static md:z-auto w-80 md:w-[var(--notelist-width)] max-w-[85vw] md:max-w-none overflow-hidden border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none"
+            className="fixed inset-y-0 left-0 z-30 md:relative md:inset-auto md:z-auto w-80 md:w-[var(--notelist-width)] max-w-[85vw] md:max-w-none overflow-hidden border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none"
           >
             <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -690,7 +814,9 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           </div>
 
           <div
-            className="flex-1 overflow-y-auto divide-y divide-zinc-800/40"
+            className={`flex-1 overflow-y-auto divide-y divide-zinc-800/40 ${
+              selectedNoteIds.length > 0 && viewFilter !== 'trash' ? 'pb-16' : ''
+            }`}
             onScroll={e => {
               const el = e.currentTarget;
               if (
@@ -715,19 +841,27 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               </div>
             ) : (
               <>
-                {filteredNotes.slice(0, visibleNotesLimit).map(note => (
-                  <NoteListItem
-                    key={note.id}
-                    note={note}
-                    isActive={activeNote?.id === note.id}
-                    wordCount={getWordCountCached(note)}
-                    onOpen={openNoteTab}
-                    onToggleTodoCompleted={onToggleTodoCompleted}
-                    onRestoreNote={onRestoreNote}
-                    onDeleteNote={onDeleteNote}
-                    onTogglePin={onTogglePin}
-                  />
-                ))}
+                {filteredNotes.slice(0, visibleNotesLimit).map(note => {
+                  const isMultiSelected = selectedNoteIdSet.has(note.id);
+                  const dragNoteIds =
+                    isMultiSelected && selectedNoteIds.length > 1 ? selectedNoteIds : [note.id];
+                  return (
+                    <NoteListItem
+                      key={note.id}
+                      note={note}
+                      isActive={activeNote?.id === note.id}
+                      isMultiSelected={isMultiSelected}
+                      dragNoteIds={dragNoteIds}
+                      wordCount={getWordCountCached(note)}
+                      onCardClick={handleNoteCardClick}
+                      onCardContextMenu={handleNoteCardContextMenu}
+                      onToggleTodoCompleted={onToggleTodoCompleted}
+                      onRestoreNote={onRestoreNote}
+                      onDeleteNote={onDeleteNote}
+                      onTogglePin={onTogglePin}
+                    />
+                  );
+                })}
                 {visibleNotesLimit < filteredNotes.length && (
                   <div className="p-3 text-center">
                     <button
@@ -743,6 +877,162 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               </>
             )}
           </div>
+
+          {/* Multi-Select Floating Bulk Action Bar */}
+          {selectedNoteIds.length > 0 && viewFilter !== 'trash' && (
+            <div
+              role="region"
+              aria-label="Bulk note actions"
+              className="absolute bottom-3 inset-x-2.5 z-20 flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-zinc-900 border border-zinc-700/90 shadow-2xl text-[11px]"
+            >
+              <span className="font-semibold text-white tabular-nums truncate">
+                {selectedNoteIds.length} note{selectedNoteIds.length === 1 ? '' : 's'} selected
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenNoteMover?.(selectedNoteIds)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium transition whitespace-nowrap shrink-0"
+                  title={`Move selected notes to folder (${shortcuts['note.moveToFolder'] || 'Ctrl+Shift+M'})`}
+                >
+                  <FolderInput size={12} />
+                  <span>Move to Folder</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targets = [...selectedNoteIds];
+                    onChangeSelectedNoteIds?.([]);
+                    if (onTrashNotesBatch) {
+                      void onTrashNotesBatch(targets);
+                    } else {
+                      targets.forEach(id => onDeleteNote(id));
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-zinc-800 hover:bg-red-600/20 border border-zinc-700 hover:border-red-500/40 text-red-400 font-medium transition whitespace-nowrap shrink-0"
+                  title="Move selected notes to Trash"
+                >
+                  <Trash2 size={12} />
+                  <span className="hidden sm:inline">Trash</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeSelectedNoteIds?.([])}
+                  className="px-2 py-1 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 transition whitespace-nowrap shrink-0"
+                  title="Clear selection (Esc)"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Note Card Context Menu */}
+          {contextMenu && (() => {
+            const targetNote = filteredNotes.find(n => n.id === contextMenu.noteId);
+            if (!targetNote) return null;
+            const targetIds =
+              selectedNoteIdSet.has(targetNote.id) && selectedNoteIds.length > 1
+                ? selectedNoteIds
+                : [targetNote.id];
+            const isMultiTarget = targetIds.length > 1;
+            return (
+              <div
+                onMouseDown={e => e.stopPropagation()}
+                style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+                className="fixed z-[80] w-52 bg-zinc-900 border border-zinc-700/90 rounded-xl shadow-2xl py-1 text-xs"
+              >
+                {!targetNote.trash && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        onOpenNoteMover?.(targetIds);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center justify-between text-zinc-200"
+                    >
+                      <span className="flex items-center gap-2">
+                        <FolderInput size={13} className="text-cyan-400" />
+                        {isMultiTarget ? `Move ${targetIds.length} to Folder…` : 'Move to Folder…'}
+                      </span>
+                      <span className="text-[10px] text-zinc-500 font-mono">
+                        {shortcuts['note.moveToFolder'] || 'Ctrl+Shift+M'}
+                      </span>
+                    </button>
+                    {!isMultiTarget && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContextMenu(null);
+                            onTogglePin(targetNote.id);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-zinc-200"
+                        >
+                          <Pin size={13} />
+                          {targetNote.pinned ? 'Unpin Note' : 'Pin Note'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setContextMenu(null);
+                            onDuplicateNote(targetNote.id);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-zinc-200"
+                        >
+                          <Copy size={13} />
+                          Duplicate Note
+                        </button>
+                      </>
+                    )}
+                    <div className="my-1 border-t border-zinc-800" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        if (isMultiTarget) {
+                          onChangeSelectedNoteIds?.([]);
+                          if (onTrashNotesBatch) void onTrashNotesBatch(targetIds);
+                          else targetIds.forEach(id => onDeleteNote(id));
+                        } else {
+                          onDeleteNote(targetNote.id);
+                        }
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-red-500/10 flex items-center gap-2 text-red-400"
+                    >
+                      <Trash2 size={13} />
+                      {isMultiTarget ? `Move ${targetIds.length} to Trash` : 'Move to Trash'}
+                    </button>
+                  </>
+                )}
+                {targetNote.trash && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        onRestoreNote(targetNote.id);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-emerald-400"
+                    >
+                      <RotateCcw size={13} /> Restore Note
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContextMenu(null);
+                        onDeleteNote(targetNote.id, true);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-red-500/10 flex items-center gap-2 text-red-400"
+                    >
+                      <Trash2 size={13} /> Delete Permanently
+                    </button>
+                  </>
+                )}
+              </div>
+            );
+          })()}
           </div>
           {onResizeNoteList && (
             <ResizeHandle
@@ -949,6 +1239,16 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     </button>
                     <button
                       onClick={() => {
+                        setShowNoteMenu(false);
+                        onOpenNoteMover?.([activeNote.id]);
+                      }}
+                      className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center justify-between text-zinc-200"
+                    >
+                      <span className="flex items-center gap-2"><FolderInput size={13} className="text-cyan-400" /> Move to Folder…</span>
+                      <span className="text-[10px] text-zinc-500 font-mono">{shortcuts['note.moveToFolder'] || 'Ctrl+Shift+M'}</span>
+                    </button>
+                    <button
+                      onClick={() => {
                         onDuplicateNote(activeNote.id);
                         setShowNoteMenu(false);
                       }}
@@ -1042,7 +1342,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               </div>
             </div>
 
-            {/* Notebook Assignment, Tags & Due Date Row */}
+            {/* Notebook Assignment, Quick Mover, Tags & Due Date Row */}
             <div className="flex items-center flex-wrap gap-2 text-[11px]">
               <div className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1">
                 <Folder size={12} className="text-cyan-400" />
@@ -1061,6 +1361,15 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => onOpenNoteMover?.([activeNote.id])}
+                  className="ml-1 pl-1.5 border-l border-zinc-700/80 text-zinc-400 hover:text-cyan-400 flex items-center gap-1 transition whitespace-nowrap shrink-0"
+                  title={`Fast Note Mover (${shortcuts['note.moveToFolder'] || 'Ctrl+Shift+M'})`}
+                >
+                  <FolderInput size={11} />
+                  <span>Move…</span>
+                </button>
               </div>
 
               {activeNote.isTodo && activeNote.todoDue && (
@@ -1319,6 +1628,8 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <DualSyncStatusBar
                 profileId={profileId}
                 activeProfileName={activeProfileName}
+                activeProfileColor={activeProfileColor}
+                activeTheme={activeTheme}
                 primarySync={primarySync}
                 secondarySync={secondarySync}
                 syncConfig={syncConfig}

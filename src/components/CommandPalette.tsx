@@ -12,6 +12,7 @@ import {
   Sliders,
   Copy,
   Info,
+  FolderInput,
 } from 'lucide-react';
 import { Note, OptionsModalTab, ShortcutMap } from '../types/note';
 
@@ -27,6 +28,7 @@ interface CommandPaletteProps {
   onOpenTaskModal: () => void;
   onOpenStatsModal: () => void;
   onOpenOptionsModal: (tab?: OptionsModalTab) => void;
+  onOpenNoteMover?: () => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -41,6 +43,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenTaskModal,
   onOpenStatsModal,
   onOpenOptionsModal,
+  onOpenNoteMover,
 }) => {
   const [query, setQuery] = useState('');
 
@@ -61,6 +64,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const actions = [
     { icon: Plus, label: 'Create New Note', shortcut: shortcuts['note.newNote'], onClick: () => onCreateNote(false) },
     { icon: ListTodo, label: 'Create New To-do Note', shortcut: shortcuts['note.newTodo'], onClick: () => onCreateNote(true) },
+    ...(onOpenNoteMover
+      ? [
+          {
+            icon: FolderInput,
+            label: 'Move Note(s) to Folder…',
+            shortcut: shortcuts['note.moveToFolder'],
+            onClick: onOpenNoteMover,
+          },
+        ]
+      : []),
     { icon: Copy, label: 'Duplicate Active Note', shortcut: shortcuts['note.duplicate'], onClick: onDuplicateActiveNote },
     { icon: Info, label: 'Note Properties & Revision History', shortcut: shortcuts['note.properties'], onClick: onOpenNoteProperties },
     { icon: CheckSquare, label: 'Open Global Tasks Aggregator', shortcut: shortcuts['app.globalTasks'], onClick: onOpenTaskModal },

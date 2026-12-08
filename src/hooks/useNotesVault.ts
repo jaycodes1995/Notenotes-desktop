@@ -3,7 +3,7 @@ import { IDBPDatabase } from 'idb';
 import {
   Note,
   NoteVersion,
-  ProfileColorId,
+  ProfileColorValue,
   SyncConfig,
   SyncMode,
   SyncProgress,
@@ -109,7 +109,10 @@ import {
   setSecondarySyncPaused,
 } from '../services/sync/syncGuardrails';
 import {
+  classifyStaleRemoteFilesForPush,
+  filterActiveSyncNotes,
   INITIAL_SYNC_CHANNEL_RUNTIME,
+  isNoteTrashed,
   isSecondaryMirrorEnabled,
   resolvePrimarySyncStatus,
   resolveSecondarySyncStatus,
@@ -404,6 +407,8 @@ export function useNotesVault() {
       initialCache?.customNotebooks ||
       (activeProfileId === DEFAULT_PROFILE_ID ? ['Getting Started', 'Guides', 'Work/Projects', 'Personal/Journal'] : [])
   );
+  const customNotebooksRef = useRef<string[]>(customNotebooks);
+  customNotebooksRef.current = customNotebooks;
   const [editorPrefs, setEditorPrefs] = useState<EditorPreferences>(() =>
     initialCache?.editorPrefs ? { ...DEFAULT_EDITOR_PREFS, ...initialCache.editorPrefs } : DEFAULT_EDITOR_PREFS
   );
@@ -770,6 +775,14 @@ export function useNotesVault() {
         merged['md.checkbox'] = 'Ctrl+Shift+X';
         migrated = true;
       }
+      if (
+        merged['md.image'] === 'Ctrl+Shift+M' &&
+        !(savedShortcuts as Partial<ShortcutMap>)['note.moveToFolder']
+      ) {
+        merged['md.image'] = 'Alt+Shift+I';
+        merged['note.moveToFolder'] = 'Ctrl+Shift+M';
+        migrated = true;
+      }
       if (migrated) {
         await database.put('config', merged, 'shortcuts');
       }
@@ -946,6 +959,8 @@ export function useNotesVault() {
             ...olderNote,
             contentHash: olderHash,
             trash: true,
+            isTrashed: true,
+            deletedAt: now,
             updatedAt: now,
             rev: olderNote.rev + 1,
           });
@@ -955,7 +970,7 @@ export function useNotesVault() {
 
       // Also persist any newly computed contentHash onto remaining active notes
       for (const n of sourceNotes) {
-        if (removalMap.has(n.id) || n.trash) continue;
+        if (removalMap.has(n.id) || isNoteTrashed(n)) continue;
         const computed = plan.hashesById[n.id];
         if (typeof computed === 'string' && typeof n.contentHash !== 'string') {
           toPersist.push({ ...n, contentHash: computed });
@@ -1353,7 +1368,7 @@ export function useNotesVault() {
       if (deletedIds.size > 0 || removedDuplicatesCount > 0) {
         const trashedOrDeletedIds = new Set<string>(deletedIds);
         for (const n of finalNotes) {
-          if (n.trash && changedNoteIds.has(n.id)) trashedOrDeletedIds.add(n.id);
+          if (isNoteTrashed(n) && changedNoteIds.has(n.id)) trashedOrDeletedIds.add(n.id);
         }
         if (trashedOrDeletedIds.size > 0) {
           setOpenTabs(prev => prev.filter(t => !trashedOrDeletedIds.has(t)));
@@ -1491,7 +1506,7 @@ export function useNotesVault() {
 
       const dirtyNotes = notesRef.current.filter(
         n =>
-          !n.trash &&
+          !isNoteTrashed(n) &&
           !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim()) &&
           (!n.driveBackupFileId || !n.lastBackedUpAt || n.updatedAt > n.lastBackedUpAt)
       );
@@ -1605,7 +1620,7 @@ export function useNotesVault() {
 
         if (res.backedUpNotes.length > 0) {
           await applyDriveBackupUpdates(res.backedUpNotes);
-          const activeAfter = notesRef.current.filter(n => !n.trash);
+          const activeAfter = filterActiveSyncNotes(notesRef.current);
           await writeDriveProfileManifest(token, backupRootId, {
             profileId,
             profileSlug,
@@ -2157,9 +2172,26 @@ export function useNotesVault() {
 
     const now = Date.now();
     const contentChanged = typeof updates.content === 'string' && updates.content !== note.content;
+    const wasTrashed = isNoteTrashed(note);
+    const isMovingToTrash =
+      !wasTrashed && (updates.trash === true || updates.isTrashed === true || updates.deletedAt != null);
+    const isRestoringFromTrash =
+      wasTrashed && (updates.trash === false || updates.isTrashed === false);
     const updated: Note = {
       ...note,
       ...updates,
+      ...(isMovingToTrash
+        ? { trash: true, isTrashed: true, deletedAt: updates.deletedAt ?? now }
+        : {}),
+      ...(isRestoringFromTrash
+        ? {
+            trash: false,
+            isTrashed: false,
+            deletedAt: null,
+            driveBackupFileId: undefined,
+            lastBackedUpAt: undefined,
+          }
+        : {}),
       contentHash: contentChanged ? undefined : note.contentHash,
       createdAt: note.createdAt || note.updatedAt,
       updatedAt: now,
@@ -2197,8 +2229,9 @@ export function useNotesVault() {
 
     if (
       syncConfigRef.current.autoBackupDriveEdits &&
-      !updated.trash &&
-      (typeof updates.content === 'string' ||
+      !isNoteTrashed(updated) &&
+      (isRestoringFromTrash ||
+        typeof updates.content === 'string' ||
         typeof updates.title === 'string' ||
         typeof updates.notebook === 'string' ||
         Array.isArray(updates.tags) ||
@@ -2215,7 +2248,7 @@ export function useNotesVault() {
     const note = notesRef.current.find(n => n.id === id);
     if (!note) return;
 
-    if (permanent || note.trash) {
+    if (permanent || isNoteTrashed(note)) {
       if (activeDb) {
         await activeDb.delete('notes', id);
       }
@@ -2226,12 +2259,12 @@ export function useNotesVault() {
         if (remaining.length > 0) setActiveNoteIdRaw(remaining[0].id);
       }
     } else {
-      await updateNote(id, { trash: true });
+      await updateNote(id, { trash: true, isTrashed: true, deletedAt: Date.now() });
     }
   }, [db, activeNoteId, updateNote]);
 
   const restoreNote = useCallback(async (id: string) => {
-    await updateNote(id, { trash: false });
+    await updateNote(id, { trash: false, isTrashed: false, deletedAt: null });
   }, [updateNote]);
 
   const trashNotesBatch = useCallback(async (ids: string[]) => {
@@ -2241,8 +2274,15 @@ export function useNotesVault() {
     const now = Date.now();
     const updatedNotes: Note[] = [];
     const nextNotes = notesRef.current.map(n => {
-      if (!idSet.has(n.id) || n.trash) return n;
-      const next: Note = { ...n, trash: true, updatedAt: now, rev: n.rev + 1 };
+      if (!idSet.has(n.id) || isNoteTrashed(n)) return n;
+      const next: Note = {
+        ...n,
+        trash: true,
+        isTrashed: true,
+        deletedAt: now,
+        updatedAt: now,
+        rev: n.rev + 1,
+      };
       updatedNotes.push(next);
       return next;
     });
@@ -2261,13 +2301,99 @@ export function useNotesVault() {
 
     setOpenTabs(prev => prev.filter(t => !idSet.has(t)));
     if (idSet.has(activeNoteIdRef.current)) {
-      const nextActive = nextNotes.find(n => !n.trash) || nextNotes[0];
+      const nextActive = nextNotes.find(n => !isNoteTrashed(n)) || nextNotes[0];
       setActiveNoteIdRaw(nextActive ? nextActive.id : '');
     }
   }, [db]);
 
+  const moveNotesBatch = useCallback(async (ids: string[], rawTargetNotebook: string): Promise<number> => {
+    const idSet = new Set(ids.filter(Boolean));
+    if (idSet.size === 0) return 0;
+
+    const cleanTarget = rawTargetNotebook
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean)
+      .join('/');
+
+    const now = Date.now();
+    const updatedNotes: Note[] = [];
+    const nextNotes = notesRef.current.map(n => {
+      if (!idSet.has(n.id)) return n;
+      const currentNb = (n.notebook || '').trim();
+      if (currentNb === cleanTarget) return n;
+      const next: Note = {
+        ...n,
+        notebook: cleanTarget,
+        updatedAt: now,
+        rev: n.rev + 1,
+      };
+      updatedNotes.push(next);
+      return next;
+    });
+
+    const activeDb = dbRef.current || db;
+
+    // Ensure target folder path and its ancestors exist in customNotebooks if non-empty
+    if (cleanTarget) {
+      const parts = cleanTarget.split('/').filter(Boolean);
+      const nextNotebooksSet = new Set<string>(customNotebooksRef.current);
+      let acc = '';
+      let addedFolder = false;
+      for (const part of parts) {
+        acc = acc ? `${acc}/${part}` : part;
+        if (!nextNotebooksSet.has(acc)) {
+          nextNotebooksSet.add(acc);
+          addedFolder = true;
+        }
+      }
+      if (addedFolder) {
+        const nextList: string[] = Array.from(nextNotebooksSet).sort();
+        customNotebooksRef.current = nextList;
+        setCustomNotebooks(nextList);
+        if (activeDb) {
+          await activeDb.put('config', nextList, 'customNotebooks');
+        }
+      }
+    }
+
+    if (updatedNotes.length === 0) {
+      showToast(
+        cleanTarget
+          ? `Already in "${cleanTarget}"`
+          : 'Already in All Notes (Root)',
+        'info'
+      );
+      return 0;
+    }
+
+    notesRef.current = nextNotes;
+    setNotes(nextNotes);
+
+    if (activeDb) {
+      const tx = activeDb.transaction('notes', 'readwrite');
+      for (const n of updatedNotes) {
+        await tx.store.put(n);
+      }
+      await tx.done;
+    }
+
+    if (syncConfigRef.current.autoBackupDriveEdits && updatedNotes.some(n => !isNoteTrashed(n))) {
+      scheduleAutoDriveBackup();
+    }
+
+    const destLabel = cleanTarget || 'All Notes (Root)';
+    if (updatedNotes.length === 1) {
+      showToast(`Moved "${updatedNotes[0].title || 'Untitled'}" to ${destLabel}`);
+    } else {
+      showToast(`Moved ${updatedNotes.length} notes to ${destLabel}`);
+    }
+
+    return updatedNotes.length;
+  }, [db, scheduleAutoDriveBackup, showToast]);
+
   const emptyTrash = useCallback(async (): Promise<number> => {
-    const trashedNotes = notesRef.current.filter(n => n.trash);
+    const trashedNotes = notesRef.current.filter(n => isNoteTrashed(n));
     if (trashedNotes.length === 0) {
       showToast('Trash is already empty', 'info');
       return 0;
@@ -2310,7 +2436,7 @@ export function useNotesVault() {
     setNotes(remaining);
     setOpenTabs(prev => prev.filter(t => !trashedIdSet.has(t)));
     if (trashedIdSet.has(activeNoteIdRef.current)) {
-      const nextActive = remaining.find(n => !n.trash) || remaining[0];
+      const nextActive = remaining.find(n => !isNoteTrashed(n)) || remaining[0];
       setActiveNoteIdRaw(nextActive ? nextActive.id : '');
     }
 
@@ -2339,6 +2465,8 @@ export function useNotesVault() {
             ...n,
             ...mergedUpdates,
             trash: false,
+            isTrashed: false,
+            deletedAt: null,
             updatedAt: now,
             rev: n.rev + 1,
           };
@@ -2346,8 +2474,15 @@ export function useNotesVault() {
           versionBaselineRef.current.set(next.id, { title: next.title, content: next.content });
           return next;
         }
-        if (trashSet.has(n.id) && !n.trash) {
-          const next: Note = { ...n, trash: true, updatedAt: now, rev: n.rev + 1 };
+        if (trashSet.has(n.id) && !isNoteTrashed(n)) {
+          const next: Note = {
+            ...n,
+            trash: true,
+            isTrashed: true,
+            deletedAt: now,
+            updatedAt: now,
+            rev: n.rev + 1,
+          };
           toPersist.push(next);
           return next;
         }
@@ -2862,9 +2997,8 @@ export function useNotesVault() {
         }
       }
 
-      const activeLocalNotes = notesRef.current.filter(
-        n => !n.trash && !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim())
-      );
+      const activeLocalNotes = filterActiveSyncNotes(notesRef.current);
+      const trashedLocalNotes = notesRef.current.filter(n => isNoteTrashed(n));
 
       // Empty-Vault Protection: NEVER propagate deletions or overwrite Drive when local vault has 0 active notes
       if (mode === 'push' && isActiveLocalVaultEmpty(notesRef.current)) {
@@ -2929,18 +3063,25 @@ export function useNotesVault() {
         localByPathKey.set(makePathKey(n.notebook, n.title), n);
       }
 
-      const findMatchingLocal = (rf: RemoteDriveBackupEntry): Note | undefined => {
-        const byDrive = localByDriveId.get(rf.id);
-        if (byDrive) return byDrive;
-        const baseName = rf.name.replace(/\.(md|markdown|mdown|mkd)$/i, '');
-        return localByPathKey.get(makePathKey(rf.notebook, baseName));
-      };
-
       if (mode === 'push') {
-        const staleRemoteFiles = remoteEntries.filter(rf => !findMatchingLocal(rf));
+        const {
+          allStaleRemote: staleRemoteFiles,
+          unaccountedRemoteDeletes,
+          matchedTrashedNoteIds,
+          requiresBulkDeleteConfirmation,
+        } = classifyStaleRemoteFilesForPush({
+          remoteEntries,
+          activeLocalNotes,
+          trashedLocalNotes,
+          getRemoteDriveId: rf => rf.id,
+          getRemoteNotebook: rf => rf.notebook,
+          getRemoteTitle: rf => rf.name.replace(/\.(md|markdown|mdown|mkd)$/i, ''),
+          stripPrefixes: { rootBackupFolder, profileSlug },
+        });
 
-        // Confirmation required before Push deletes stale remote notes (always prompt when stale files exist, and always enforce Bulk-Delete guardrail)
-        if (staleRemoteFiles.length > 0 && !options?.bypassBulkConfirm) {
+        // Bulk-delete guardrail: soft-trashed local notes remove their remote files cleanly without tripping >5 guardrail;
+        // only pause & confirm when >5 unaccounted remote notes would be removed.
+        if (requiresBulkDeleteConfirmation && !options?.bypassBulkConfirm) {
           setSyncPaused(true, { silent: true });
           pendingBulkDeleteActionRef.current = async () => {
             setIsSyncing(true);
@@ -2969,10 +3110,10 @@ export function useNotesVault() {
           setBulkDeletePrompt({
             id: `bulk_${Date.now()}`,
             target: 'Google Drive',
-            deleteCount: staleRemoteFiles.length,
+            deleteCount: unaccountedRemoteDeletes.length,
             mode: 'push',
-            summary: `Push Local → Drive will upload local changes and move ${staleRemoteFiles.length} stale note${
-              staleRemoteFiles.length === 1 ? '' : 's'
+            summary: `Push Local → Drive will upload local changes and move ${unaccountedRemoteDeletes.length} unaccounted stale note${
+              unaccountedRemoteDeletes.length === 1 ? '' : 's'
             } in ${profileRemotePath} to Google Drive Trash.`,
           });
           return { summary: 'Awaiting confirmation before deleting stale Drive notes.', aborted: true };
@@ -2985,10 +3126,10 @@ export function useNotesVault() {
           rootBackupFolder,
         });
 
-        // Delta-only upload of locally modified/unbacked notes (using rev & updatedAt)
+        // Delta-only upload of locally modified/unbacked active notes (trashed notes excluded)
         const backupRes = await backupNotesToGoogleDrive(
           token,
-          notesRef.current,
+          activeLocalNotes,
           backupRootId,
           profileRemotePath,
           p => {
@@ -3030,9 +3171,36 @@ export function useNotesVault() {
             }
           );
           trashedRemote = trashRes.trashedCount;
+
+          // Clear stale Drive file IDs on local trashed notes so restoring later re-uploads cleanly to active folders
+          if (matchedTrashedNoteIds.length > 0) {
+            const clearedSet = new Set(matchedTrashedNoteIds);
+            const clearedNotes: Note[] = [];
+            const updatedList = notesRef.current.map(n => {
+              if (!clearedSet.has(n.id) || (!n.driveBackupFileId && !n.lastBackedUpAt)) return n;
+              const next: Note = {
+                ...n,
+                driveBackupFileId: undefined,
+                lastBackedUpAt: undefined,
+              };
+              clearedNotes.push(next);
+              return next;
+            });
+            if (clearedNotes.length > 0) {
+              notesRef.current = updatedList;
+              setNotes(updatedList);
+              if (activeDb) {
+                const tx = activeDb.transaction('notes', 'readwrite');
+                for (const cn of clearedNotes) {
+                  await tx.store.put(cn);
+                }
+                await tx.done;
+              }
+            }
+          }
         }
 
-        const activeAfterPush = notesRef.current.filter(n => !n.trash);
+        const activeAfterPush = filterActiveSyncNotes(notesRef.current);
         await writeDriveProfileManifest(token, backupRootId, {
           profileId,
           profileSlug,
@@ -3187,7 +3355,7 @@ export function useNotesVault() {
         if (deleteIds.size > 0) {
           setOpenTabs(prev => prev.filter(id => !deleteIds.has(id)));
           if (deleteIds.has(activeNoteIdRef.current)) {
-            const fallback = nextNotes.find(n => !n.trash) || nextNotes[0];
+            const fallback = nextNotes.find(n => !isNoteTrashed(n)) || nextNotes[0];
             setActiveNoteIdRaw(fallback ? fallback.id : '');
           }
         }
@@ -3323,7 +3491,8 @@ export function useNotesVault() {
         return;
       }
 
-      const activeNotes = notesRef.current.filter(n => !n.trash);
+      const activeNotes = filterActiveSyncNotes(notesRef.current);
+      const trashedNotes = notesRef.current.filter(n => isNoteTrashed(n));
       const total = activeNotes.length;
 
       const updateChannelRuntime = (
@@ -3633,10 +3802,6 @@ export function useNotesVault() {
             }
 
             // Push mode: check remote deletions & delta uploads
-            const localById = new Map<string, Note>(activeNotes.map(n => [n.id, n]));
-            const localByKey = new Map<string, Note>(
-              activeNotes.map(n => [makeNotePathKey(n.notebook, n.title), n])
-            );
             const remoteMetaByKey = new Map<string, { rev: number; updatedAt: number }>();
             const remoteMetaById = new Map<string, { rev: number; updatedAt: number }>();
             for (const r of parsedRemoteNotes) {
@@ -3658,16 +3823,28 @@ export function useNotesVault() {
               }
             }
 
-            const staleRemoteFiles = remoteNoteFiles.filter(rf => {
-              const parsedEntry = parsedRemoteNotes.find(p => p.path === rf.path);
-              if (!parsedEntry) return false;
-              return (
-                !localById.has(parsedEntry.note.id) &&
-                !localByKey.has(makeNotePathKey(parsedEntry.note.notebook, parsedEntry.note.title))
+            const parsedByPath = new Map(parsedRemoteNotes.map(p => [p.path, p.note]));
+            const parsedRemoteEntries = remoteNoteFiles
+              .map(rf => ({ rf, parsed: parsedByPath.get(rf.path) }))
+              .filter((item): item is { rf: (typeof remoteNoteFiles)[number]; parsed: Note } =>
+                Boolean(item.parsed)
               );
-            });
 
-            if (staleRemoteFiles.length > 0 && !options?.bypassBulkConfirm) {
+            const {
+              allStaleRemote,
+              unaccountedRemoteDeletes,
+              requiresBulkDeleteConfirmation,
+            } = classifyStaleRemoteFilesForPush({
+              remoteEntries: parsedRemoteEntries,
+              activeLocalNotes: activeNotes,
+              trashedLocalNotes: trashedNotes,
+              getRemoteNoteId: item => item.parsed.id,
+              getRemoteNotebook: item => item.parsed.notebook,
+              getRemoteTitle: item => item.parsed.title,
+            });
+            const staleRemoteFiles = allStaleRemote.map(item => item.rf);
+
+            if (requiresBulkDeleteConfirmation && !options?.bypassBulkConfirm) {
               if (channel === 'primary') {
                 setSyncPaused(true, { silent: true });
               } else {
@@ -3683,10 +3860,10 @@ export function useNotesVault() {
               setBulkDeletePrompt({
                 id: `bulk_${Date.now()}`,
                 target: adapter.name,
-                deleteCount: staleRemoteFiles.length,
+                deleteCount: unaccountedRemoteDeletes.length,
                 mode: 'push',
-                summary: `Push Local → ${adapter.name} will remove ${staleRemoteFiles.length} stale remote note${
-                  staleRemoteFiles.length === 1 ? '' : 's'
+                summary: `Push Local → ${adapter.name} will remove ${unaccountedRemoteDeletes.length} unaccounted stale remote note${
+                  unaccountedRemoteDeletes.length === 1 ? '' : 's'
                 }.`,
               });
               updateChannelRuntime(channel, {
@@ -4615,15 +4792,22 @@ export function useNotesVault() {
         );
         setActiveNoteIdRaw(cachedTarget.activeNoteId || migratedCached[0].id);
         setCustomNotebooks(cachedTarget.customNotebooks || []);
-        if (cachedTarget.editorPrefs) {
-          setEditorPrefs({ ...DEFAULT_EDITOR_PREFS, ...cachedTarget.editorPrefs });
-        }
+        setEditorPrefs(
+          cachedTarget.editorPrefs
+            ? { ...DEFAULT_EDITOR_PREFS, ...cachedTarget.editorPrefs }
+            : DEFAULT_EDITOR_PREFS
+        );
       } else {
         notesRef.current = [];
         setNotes([]);
         setOpenTabs([]);
         setActiveNoteIdRaw('');
         setCustomNotebooks([]);
+        setEditorPrefs(
+          cachedTarget?.editorPrefs
+            ? { ...DEFAULT_EDITOR_PREFS, ...cachedTarget.editorPrefs }
+            : DEFAULT_EDITOR_PREFS
+        );
       }
 
       try {
@@ -4651,7 +4835,7 @@ export function useNotesVault() {
     async (opts: {
       name: string;
       slug?: string;
-      color?: ProfileColorId;
+      color?: ProfileColorValue;
       pin?: string;
       switchImmediately?: boolean;
     }): Promise<VaultProfile> => {
@@ -4685,7 +4869,7 @@ export function useNotesVault() {
     async (opts: {
       name: string;
       slug?: string;
-      color?: ProfileColorId;
+      color?: ProfileColorValue;
       pin?: string;
       switchImmediately?: boolean;
     }): Promise<VaultProfile> => {
@@ -4726,7 +4910,7 @@ export function useNotesVault() {
   const updateProfileDetails = useCallback(
     async (
       profileId: string,
-      updates: { name?: string; color?: ProfileColorId; newPin?: string; clearPin?: boolean }
+      updates: { name?: string; color?: ProfileColorValue; newPin?: string; clearPin?: boolean }
     ) => {
       let pinHashUpdate: string | undefined;
       if (updates.clearPin) {
@@ -4931,7 +5115,7 @@ export function useNotesVault() {
         });
       }
 
-      if (syncConfigRef.current.autoBackupDriveEdits && !incomingNote.trash) {
+      if (syncConfigRef.current.autoBackupDriveEdits && !isNoteTrashed(incomingNote)) {
         scheduleAutoDriveBackupRef.current();
       }
     },
@@ -5187,6 +5371,7 @@ export function useNotesVault() {
     renameNotebook,
     deleteNotebook,
     updateNote,
+    moveNotesBatch,
     deleteNote,
     restoreNote,
     trashNotesBatch,

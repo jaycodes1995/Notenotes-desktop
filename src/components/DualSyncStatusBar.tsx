@@ -12,18 +12,27 @@ import {
   PlayCircle,
   RefreshCw,
 } from 'lucide-react';
-import { SyncChannelStatus, SyncConfig, SyncTargetType } from '../types/note';
+import {
+  AppThemePreset,
+  ProfileColorValue,
+  SyncChannelStatus,
+  SyncConfig,
+  SyncTargetType,
+} from '../types/note';
 import {
   formatSyncStatusBadgeLabel,
   getEffectiveSyncMode,
   isSpecificSyncTargetConfigured,
   normalizeSyncIntervalMinutes,
 } from '../services/sync/syncGuardrails';
+import { resolveProfileColorStyles } from '../services/profileManager';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
 
 interface DualSyncStatusBarProps {
   profileId?: string;
   activeProfileName: string;
+  activeProfileColor?: ProfileColorValue;
+  activeTheme?: AppThemePreset;
   primarySync: SyncChannelStatus;
   secondarySync: SyncChannelStatus | null;
   syncConfig?: SyncConfig;
@@ -104,6 +113,8 @@ const StatusBadgeIcon: React.FC<{ status: SyncChannelStatus['status'] }> = ({ st
 export const DualSyncStatusBar: React.FC<DualSyncStatusBarProps> = ({
   profileId = 'default',
   activeProfileName,
+  activeProfileColor = 'cyan',
+  activeTheme = 'dark',
   primarySync,
   secondarySync,
   syncConfig,
@@ -115,6 +126,7 @@ export const DualSyncStatusBar: React.FC<DualSyncStatusBarProps> = ({
   onToggleSecondaryPaused,
   onOpenSyncSettings,
 }) => {
+  const profileColorStyles = resolveProfileColorStyles(activeProfileColor, activeTheme);
   const effectiveMode = syncConfig ? getEffectiveSyncMode(syncConfig) : 'pull';
   const intervalMinutes = syncConfig
     ? normalizeSyncIntervalMinutes(syncConfig.syncIntervalMinutes, syncConfig.autoSync)
@@ -164,6 +176,7 @@ export const DualSyncStatusBar: React.FC<DualSyncStatusBarProps> = ({
         <button
           type="button"
           onClick={onOpenSyncSettings}
+          style={{ borderColor: profileColorStyles.badgeStyle.borderColor }}
           className="flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-zinc-800/70 hover:bg-zinc-800 border border-zinc-700/70 text-[10px] transition"
           title={
             primarySync.error
@@ -174,10 +187,12 @@ export const DualSyncStatusBar: React.FC<DualSyncStatusBarProps> = ({
           <SyncProviderIcon target={primarySync.target} status={primarySync.status} />
           <span className="font-medium text-zinc-200 hidden md:inline">{primarySync.label}</span>
           <span
-            className="px-1 py-px rounded bg-zinc-900/90 border border-zinc-700/80 text-zinc-300 font-mono text-[9px] max-w-[72px] truncate"
+            style={profileColorStyles.badgeStyle}
+            className="inline-flex items-center gap-1 px-1.5 py-px rounded border font-mono text-[9px] max-w-[82px] truncate"
             title={`Active profile: ${activeProfileName}`}
           >
-            {activeProfileName}
+            <span className="w-1.5 h-1.5 rounded-full shrink-0" style={profileColorStyles.dotStyle} />
+            <span className="truncate">{activeProfileName}</span>
           </span>
           <StatusBadgeIcon status={primarySync.status} />
           <span className={`font-medium ${getToneClass(primarySync.status)}`}>

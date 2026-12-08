@@ -8,6 +8,7 @@ import {
   KeyRound,
   Layers,
   Lock,
+  Pipette,
   Plus,
   ShieldCheck,
   Trash2,
@@ -15,11 +16,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { ProfileColorId, SyncConfig, VaultProfile } from '../types/note';
+import { ProfileColorValue, SyncConfig, VaultProfile } from '../types/note';
 import {
-  getProfileColorPreset,
+  getProfileColorHex,
+  isCustomHexProfileColor,
   PROFILE_COLOR_PRESETS,
   resolveBackupRootFolderName,
+  resolveProfileColorStyles,
   sanitizeProfileSlug,
   verifyProfilePin,
 } from '../services/profileManager';
@@ -28,6 +31,92 @@ import {
   exportProfileVaultZip,
   smartImportZip,
 } from '../services/sync/zipBackup';
+
+interface VaultColorPickerProps {
+  value: ProfileColorValue;
+  onChange: (next: ProfileColorValue) => void;
+  previewName?: string;
+}
+
+const VaultColorPicker: React.FC<VaultColorPickerProps> = ({
+  value,
+  onChange,
+  previewName,
+}) => {
+  const resolved = resolveProfileColorStyles(value);
+  const customSelected = isCustomHexProfileColor(value);
+  const nativeHex = getProfileColorHex(value);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        {PROFILE_COLOR_PRESETS.map(c => {
+          const isSelected = value === c.id;
+          return (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => onChange(c.id)}
+              aria-label={`Select ${c.label} vault color`}
+              aria-pressed={isSelected}
+              style={{ backgroundColor: c.hex }}
+              className={`w-6 h-6 rounded-full transition shrink-0 ${
+                isSelected
+                  ? 'ring-2 ring-white ring-offset-2 ring-offset-zinc-950 scale-105'
+                  : 'opacity-70 hover:opacity-100 hover:scale-105'
+              }`}
+              title={`${c.label} (${c.hex})`}
+            />
+          );
+        })}
+
+        {/* Custom HTML Color Picker */}
+        <label
+          title={customSelected ? `Custom color ${resolved.hex}` : 'Pick custom color'}
+          className={`relative w-6 h-6 rounded-full cursor-pointer flex items-center justify-center border transition shrink-0 ${
+            customSelected
+              ? 'ring-2 ring-white ring-offset-2 ring-offset-zinc-950 border-white/40 scale-105'
+              : 'border-zinc-700 bg-zinc-900 hover:border-zinc-500 text-zinc-300 hover:text-white'
+          }`}
+          style={
+            customSelected
+              ? { backgroundColor: resolved.hex }
+              : {
+                  background:
+                    'conic-gradient(from 0deg, #22d3ee, #34d399, #818cf8, #fb7185, #fbbf24, #22d3ee)',
+                }
+          }
+        >
+          <span className="w-3.5 h-3.5 rounded-full bg-zinc-950/75 flex items-center justify-center text-white">
+            <Pipette size={9} />
+          </span>
+          <input
+            type="color"
+            value={nativeHex}
+            onChange={e => onChange(e.target.value.toLowerCase())}
+            aria-label="Custom vault color picker"
+            className="sr-only"
+          />
+        </label>
+      </div>
+
+      {/* Live Subtle Tinted Badge Preview + Hex Readout */}
+      <div className="flex items-center justify-between gap-2 pt-0.5">
+        <span
+          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium max-w-[180px] truncate"
+          style={resolved.badgeStyle}
+        >
+          <span className="w-2 h-2 rounded-full shrink-0" style={resolved.dotStyle} />
+          <span className="truncate">{(previewName || '').trim() || 'Vault Badge'}</span>
+        </span>
+        <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+          {resolved.label}
+          {!resolved.isCustomHex ? ` · ${resolved.hex.toUpperCase()}` : ''}
+        </span>
+      </div>
+    </div>
+  );
+};
 
 interface ProfileSwitcherModalProps {
   isOpen: boolean;
@@ -40,20 +129,20 @@ interface ProfileSwitcherModalProps {
   onCreateProfile: (opts: {
     name: string;
     slug?: string;
-    color?: ProfileColorId;
+    color?: ProfileColorValue;
     pin?: string;
     switchImmediately?: boolean;
   }) => Promise<VaultProfile>;
   onCloneActiveProfile: (opts: {
     name: string;
     slug?: string;
-    color?: ProfileColorId;
+    color?: ProfileColorValue;
     pin?: string;
     switchImmediately?: boolean;
   }) => Promise<VaultProfile>;
   onUpdateProfileDetails: (
     profileId: string,
-    updates: { name?: string; color?: ProfileColorId; newPin?: string; clearPin?: boolean }
+    updates: { name?: string; color?: ProfileColorValue; newPin?: string; clearPin?: boolean }
   ) => Promise<void>;
   onDeleteProfile: (profileId: string) => Promise<boolean>;
 }
@@ -77,7 +166,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   const [nameInput, setNameInput] = useState<string>('');
   const [slugInput, setSlugInput] = useState<string>('');
   const [slugTouched, setSlugTouched] = useState<boolean>(false);
-  const [colorInput, setColorInput] = useState<ProfileColorId>('emerald');
+  const [colorInput, setColorInput] = useState<ProfileColorValue>('emerald');
   const [pinInput, setPinInput] = useState<string>('');
   const [switchImmediately, setSwitchImmediately] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
@@ -91,7 +180,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   // Edit profile (name/color/PIN) state
   const [editingProfile, setEditingProfile] = useState<VaultProfile | null>(null);
   const [editName, setEditName] = useState<string>('');
-  const [editColor, setEditColor] = useState<ProfileColorId>('cyan');
+  const [editColor, setEditColor] = useState<ProfileColorValue>('cyan');
   const [editNewPin, setEditNewPin] = useState<string>('');
   const [editClearPin, setEditClearPin] = useState<boolean>(false);
 
@@ -484,20 +573,12 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">Badge Color</label>
-                  <div className="flex items-center gap-2 pt-1">
-                    {PROFILE_COLOR_PRESETS.map(c => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => setEditColor(c.id)}
-                        className={`w-6 h-6 rounded-full ${c.dotClass} transition ${
-                          editColor === c.id ? `ring-2 ring-offset-2 ring-offset-zinc-950 ${c.ringClass}` : 'opacity-65 hover:opacity-100'
-                        }`}
-                        title={c.label}
-                      />
-                    ))}
-                  </div>
+                  <label className="text-[11px] font-medium text-zinc-300">Vault Color</label>
+                  <VaultColorPicker
+                    value={editColor}
+                    onChange={setEditColor}
+                    previewName={editName || editingProfile.name}
+                  />
                 </div>
               </div>
               <div className="space-y-1.5 pt-1">
@@ -672,20 +753,12 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-[11px] font-medium text-zinc-300">Color Accent</label>
-                  <div className="flex items-center gap-2 pt-1">
-                    {PROFILE_COLOR_PRESETS.map(c => (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => setColorInput(c.id)}
-                        className={`w-6 h-6 rounded-full ${c.dotClass} transition ${
-                          colorInput === c.id ? `ring-2 ring-offset-2 ring-offset-zinc-950 ${c.ringClass}` : 'opacity-65 hover:opacity-100'
-                        }`}
-                        title={c.label}
-                      />
-                    ))}
-                  </div>
+                  <label className="text-[11px] font-medium text-zinc-300">Vault Color</label>
+                  <VaultColorPicker
+                    value={colorInput}
+                    onChange={setColorInput}
+                    previewName={nameInput || 'New Vault'}
+                  />
                 </div>
                 <div className="space-y-1">
                   <label className="text-[11px] font-medium text-zinc-300">
@@ -737,7 +810,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
             <div className="space-y-2.5">
               {profiles.map(profile => {
                 const isCurrent = profile.id === activeProfile.id;
-                const preset = getProfileColorPreset(profile.color);
+                const resolvedColor = resolveProfileColorStyles(profile.color);
                 const count = isCurrent ? activeNotesCount : profile.noteCount;
                 const canDelete = profiles.length > 1;
 
@@ -746,13 +819,15 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                     key={profile.id}
                     className={`p-3.5 rounded-xl border transition flex flex-wrap items-center justify-between gap-3 ${
                       isCurrent
-                        ? 'bg-cyan-600/10 border-cyan-500/50'
+                        ? ''
                         : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700'
                     }`}
+                    style={isCurrent ? resolvedColor.surfaceTintStyle : undefined}
                   >
                     <div className="flex items-start gap-3 min-w-0 flex-1">
                       <span
-                        className={`w-3 h-3 rounded-full mt-1 shrink-0 ${preset.dotClass}`}
+                        className="w-3 h-3 rounded-full mt-1 shrink-0"
+                        style={resolvedColor.dotStyle}
                         aria-hidden="true"
                       />
                       <div className="min-w-0 space-y-1">
