@@ -60,7 +60,20 @@ export type AppThemePreset =
   | 'solarized-light'
   | 'catppuccin-latte'
   | 'everforest-light';
-export type EditorFontFamily = 'sans' | 'mono';
+export type EditorFontFamily =
+  | 'sans'
+  | 'mono'
+  | 'system-sans'
+  | 'inter'
+  | 'plex-sans'
+  | 'atkinson'
+  | 'jetbrains-mono'
+  | 'fira-code'
+  | 'plex-mono'
+  | 'system-mono'
+  | 'merriweather'
+  | 'lora'
+  | 'georgia-serif';
 export type EditorWidthMode = 'centered' | 'full';
 
 export interface EditorPreferences {

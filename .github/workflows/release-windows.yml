@@ -2,14 +2,12 @@ name: Build and Release Desktop Installers
 
 on:
   push:
-    branches:
-      - '**'
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional SemVer version (e.g. 1.0.5). Leave blank to auto-increment on main.'
+        description: 'Optional SemVer version (e.g. 2.1.1). Leave blank to use package.json version.'
         required: false
         default: ''
 
@@ -35,22 +33,21 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Resolve version for main/tag release
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+      - name: Sync package.json version with release tag
         shell: pwsh
         run: |
-          $inputVer = "${{ github.event.inputs.version }}"
-          if ($inputVer -and $inputVer.Trim() -ne "") {
-            $ver = $inputVer.Trim().TrimStart('v')
+          $inputVer = "${{ github.event.inputs.version }}".Trim() -replace '^v', ''
+          if ($inputVer) {
+            $ver = $inputVer
           } elseif ($env:GITHUB_REF.StartsWith("refs/tags/v")) {
             $ver = $env:GITHUB_REF.Substring(11)
           } else {
-            $ver = "1.0.${{ github.run_number }}"
+            $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+            $ver = $pkg.version
           }
 
-          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
-          $pkg.version = $ver
-          $pkg | ConvertTo-Json -Depth 15 | Set-Content package.json -Encoding UTF8
+          npm version "$ver" --no-git-tag-version --allow-same-version
+          Write-Host "Synced package.json version to $ver"
 
       - name: Build Vite frontend
         env:
@@ -59,23 +56,7 @@ jobs:
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
         run: npm run build
 
-      - name: Build Windows NSIS installer (PR / non-main branch)
-        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
-        env:
-          VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
-          VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
-        run: npx electron-builder --win nsis --publish never
-
-      - name: Upload Windows NSIS installer artifact
-        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v') && github.event_name != 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: NoteNotes-Windows-NSIS-${{ github.sha }}
-          path: release/*.exe
-          if-no-files-found: error
-
       - name: Build and publish Windows NSIS installer to GitHub Releases
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
@@ -96,9 +77,8 @@ jobs:
       - name: Install dependencies
         run: npm install --legacy-peer-deps
 
-      - name: Resolve version for main/tag release
+      - name: Sync package.json version with release tag
         id: version
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           INPUT_VER="${{ github.event.inputs.version }}"
@@ -108,10 +88,11 @@ jobs:
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           else
-            VER="1.0.${GITHUB_RUN_NUMBER}"
+            VER="$(node -p "require('./package.json').version")"
           fi
 
-          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version=process.argv[1];fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n');" "$VER"
+          npm version "$VER" --no-git-tag-version --allow-same-version
+          echo "Synced package.json version to $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Build Vite frontend
@@ -129,7 +110,7 @@ jobs:
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
         run: npx electron-builder --linux AppImage --publish always
 
-      - name: Build Linux AppImage (workflow dispatch / branch)
+      - name: Build Linux AppImage (workflow dispatch)
         if: "!startsWith(github.ref, 'refs/tags/v')"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -145,7 +126,7 @@ jobs:
           if-no-files-found: error
 
       - name: Attach Linux AppImage to GitHub Release
-        if: "!startsWith(github.ref, 'refs/tags/v') && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')"
+        if: "!startsWith(github.ref, 'refs/tags/v') && github.event_name == 'workflow_dispatch'"
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}

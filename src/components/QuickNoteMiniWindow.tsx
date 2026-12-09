@@ -76,6 +76,7 @@ import {
   resolveDynamicHotstringReplacement,
 } from '../services/shortcuts';
 import { applyWorkspaceTheme, isLightTheme } from '../services/themes';
+import { applyEditorTypography } from '../services/fonts';
 import {
   applyRichMarkdownCommand,
   RichMarkdownCommand,
@@ -354,6 +355,83 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
   const [errorFeedback, setErrorFeedback] = useState<string | null>(null);
+  const [hasRestoredDraft, setHasRestoredDraft] = useState<boolean>(false);
+  const draftSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    try {
+      const draftKey = `notenotes_qn_draft_${targetProfileId}`;
+      const raw = window.localStorage.getItem(draftKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && (parsed.title || parsed.content)) {
+          setTitleInput(parsed.title || '');
+          setBodyInput(parsed.content || '');
+          setCmSeedBody(parsed.content || '');
+          if (parsed.selectedFolder !== undefined) {
+            setSelectedFolder(parsed.selectedFolder);
+          }
+          if (parsed.captureMode) {
+            setCaptureMode(parsed.captureMode);
+          }
+          setHasRestoredDraft(true);
+          return;
+        }
+      }
+    } catch {}
+    setHasRestoredDraft(false);
+  }, [targetProfileId]);
+
+  useEffect(() => {
+    if (draftSaveTimerRef.current) {
+      clearTimeout(draftSaveTimerRef.current);
+    }
+    draftSaveTimerRef.current = setTimeout(() => {
+      draftSaveTimerRef.current = null;
+      try {
+        const currentBody =
+          viewMode === 'edit' && cmViewRef.current
+            ? cmViewRef.current.state.doc.toString()
+            : bodyInputRef.current;
+        const draftKey = `notenotes_qn_draft_${effectiveProfileId}`;
+        if (!titleInput.trim() && !currentBody.trim()) {
+          window.localStorage.removeItem(draftKey);
+        } else {
+          const draftPayload = {
+            title: titleInput,
+            content: currentBody,
+            selectedFolder,
+            captureMode,
+            updatedAt: Date.now(),
+          };
+          window.localStorage.setItem(draftKey, JSON.stringify(draftPayload));
+        }
+      } catch {}
+    }, 300);
+    return () => {
+      if (draftSaveTimerRef.current) {
+        clearTimeout(draftSaveTimerRef.current);
+      }
+    };
+  }, [titleInput, bodyInput, selectedFolder, captureMode, effectiveProfileId, viewMode]);
+
+  const handleDiscardDraft = useCallback(() => {
+    try {
+      window.localStorage.removeItem(`notenotes_qn_draft_${effectiveProfileId}`);
+    } catch {}
+    setTitleInput('');
+    bodyInputRef.current = '';
+    setBodyInput('');
+    setCmSeedBody('');
+    if (cmViewRef.current) {
+      cmViewRef.current.dispatch({
+        changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: '' },
+      });
+    }
+    setHasRestoredDraft(false);
+    setStatusFeedback('Draft discarded.');
+    setTimeout(() => setStatusFeedback(null), 2500);
+  }, [effectiveProfileId]);
 
   const allNotebooks = useMemo(() => {
     const set = new Set<string>([...effectiveNotebooks, ...extraNotebooks]);
@@ -447,6 +525,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           const nextTheme: AppThemePreset = data.editorPrefs?.theme || 'dark';
           applyWorkspaceTheme(nextTheme);
           setAppTheme(nextTheme);
+          if (data.editorPrefs?.editorFont) {
+            applyEditorTypography(data.editorPrefs.editorFont);
+          }
           setStandaloneHotstrings(
             data.hotstrings
               ? { ...getDefaultHotstringMap(), ...data.hotstrings }
@@ -1028,6 +1109,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         setLoadedNotebooks(result.customNotebooks);
         setLoadedActiveNoteId(savedNote.id);
         setProfilesList(listProfiles());
+
+        try {
+          window.localStorage.removeItem(`notenotes_qn_draft_${pid}`);
+        } catch {}
+        setHasRestoredDraft(false);
 
         broadcastVaultExternalUpdate({ note: savedNote, profileId: pid });
         onExternalNoteSaved?.(savedNote, pid);
@@ -1617,6 +1703,22 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           </button>
         </div>
       </div>
+
+      {hasRestoredDraft && (
+        <div className="px-3 py-1 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
+          <span className="flex items-center gap-1.5 truncate">
+            <Clock size={12} className="text-amber-400 shrink-0" />
+            <span className="truncate">Draft restored from previous session.</span>
+          </span>
+          <button
+            type="button"
+            onClick={handleDiscardDraft}
+            className="px-2 py-0.5 bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 rounded text-[10px] font-medium transition shrink-0"
+          >
+            Discard Draft
+          </button>
+        </div>
+      )}
 
       {/* Destination Notebook & Title / Append Target */}
       <div className="px-3 py-2 bg-zinc-900/50 border-b border-zinc-800/80 space-y-2 shrink-0">

@@ -11,6 +11,7 @@ import {
 } from '../services/desktopTraySettings';
 import { pluginManager } from '../services/plugins/pluginManager';
 import { applyWorkspaceTheme } from '../services/themes';
+import { applyEditorTypography } from '../services/fonts';
 
 export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
@@ -108,6 +109,10 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   useEffect(() => {
     applyWorkspaceTheme(vault.editorPrefs.theme || 'dark');
   }, [vault.editorPrefs.theme]);
+
+  useEffect(() => {
+    applyEditorTypography(vault.editorPrefs.editorFont || 'system-sans');
+  }, [vault.editorPrefs.editorFont]);
 
   useEffect(() => {
     let styleEl = document.getElementById('notenotes-custom-css') as HTMLStyleElement | null;

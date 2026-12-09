@@ -82,6 +82,7 @@ import { SyncSettingsModal } from './SyncSettingsModal';
 import { ImportAppsModal } from './ImportAppsModal';
 import { PluginsTab } from './PluginsTab';
 import { ThemeSelectorMenuBar } from './ThemeSelectorMenuBar';
+import { EditorTypographyMenuBar } from './EditorTypographyMenuBar';
 import { useLowPerformanceMode } from '../services/performanceMode';
 
 interface JoplinOptionsModalProps {
@@ -664,34 +665,20 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   />
                 </div>
 
-                {/* Editor Font */}
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-zinc-800/70">
-                  <div>
-                    <div className="font-medium text-zinc-200">Editor Font Family</div>
-                    <div className="text-zinc-500">Use clean prose Sans-serif or technical Monospace in Edit mode</div>
+                {/* Editor Typography */}
+                <div className="space-y-2.5 pt-3 border-t border-zinc-800/70">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-zinc-200">Editor Typography</div>
+                      <div className="text-zinc-500">
+                        Hover any font family to preview live across notes &amp; preview
+                      </div>
+                    </div>
                   </div>
-                  <div className="inline-flex items-center p-1 bg-zinc-900 border border-zinc-800 rounded-lg shrink-0">
-                    {(
-                      [
-                        { id: 'sans', label: 'Sans-serif' },
-                        { id: 'mono', label: 'Monospace' },
-                      ] as { id: EditorFontFamily; label: string }[]
-                    ).map(item => {
-                      const active = (editorPrefs.editorFont || 'sans') === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => onUpdateEditorPrefs({ ...editorPrefs, editorFont: item.id })}
-                          className={`px-3 py-1 rounded-md text-xs font-medium transition ${
-                            active ? 'bg-cyan-600 text-white' : 'text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {item.label}
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <EditorTypographyMenuBar
+                    value={editorPrefs.editorFont || 'system-sans'}
+                    onChange={nextFont => onUpdateEditorPrefs({ ...editorPrefs, editorFont: nextFont })}
+                  />
                 </div>
 
                 {/* Editor Width */}
@@ -751,11 +738,11 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 </div>
               </div>
 
-              {/* Editor Behavior */}
+               {/* Editor Behavior */}
               <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-4">
                 <div className="font-semibold text-white text-sm">Markdown Editor Preferences</div>
 
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between pt-1">
                   <div>
                     <div className="font-medium text-zinc-200">Editor Font Size</div>
                     <div className="text-zinc-500">Adjust CodeMirror Markdown text size ({editorPrefs.fontSize}px)</div>

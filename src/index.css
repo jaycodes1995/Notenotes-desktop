@@ -481,16 +481,19 @@ body.is-electron *,
   background-color: var(--nn-cm-active-line) !important;
 }
 
-.nn-editor-font-sans .cm-editor,
-.nn-editor-font-sans .cm-scroller,
-.nn-editor-font-sans .cm-content {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+.cm-editor .cm-editor,
+.cm-editor .cm-scroller,
+.cm-editor .cm-content,
+.markdown-preview {
+  font-family: var(--editor-font-family, system-ui, -apple-system, sans-serif) !important;
 }
 
-.nn-editor-font-mono .cm-editor,
-.nn-editor-font-mono .cm-scroller,
-.nn-editor-font-mono .cm-content {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace !important;
+/* Ensure inline code blocks and code block lines preserve monospace regardless of editor font family */
+.cm-editor .cm-nn-inline-code,
+.cm-editor .cm-nn-codeblock-line,
+.markdown-preview :not(pre) > code,
+.markdown-preview pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
 }
 
 .nn-editor-centered .cm-content {
