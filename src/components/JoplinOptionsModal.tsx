@@ -36,7 +36,6 @@ import {
   setConfiguredGithubRepo,
 } from '../lib/updater';
 import {
-  AppThemePreset,
   CloudDirectoryImportSummary,
   CustomHotstring,
   DriveBackupStatus,
@@ -82,6 +81,7 @@ import {
 import { SyncSettingsModal } from './SyncSettingsModal';
 import { ImportAppsModal } from './ImportAppsModal';
 import { PluginsTab } from './PluginsTab';
+import { ThemeSelectorMenuBar } from './ThemeSelectorMenuBar';
 import { useLowPerformanceMode } from '../services/performanceMode';
 
 interface JoplinOptionsModalProps {
@@ -652,110 +652,16 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     <div>
                       <div className="font-medium text-zinc-200">App Theme Preset</div>
                       <div className="text-zinc-500">
-                        CSS-variable palette saved per vault{activeProfile?.name ? ` (${activeProfile.name})` : ''}
+                        Hover any theme to preview live · saved per vault
+                        {activeProfile?.name ? ` (${activeProfile.name})` : ''}
                       </div>
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    {(
-                      [
-                        {
-                          id: 'dark',
-                          label: 'NoteNotes Dark',
-                          canvas: '#09090b',
-                          surface: '#18181b',
-                          border: '#27272a',
-                          accent: '#22d3ee',
-                          text: '#f4f4f5',
-                        },
-                        {
-                          id: 'oled',
-                          label: 'OLED Pure Black',
-                          canvas: '#000000',
-                          surface: '#0a0a0d',
-                          border: '#27272a',
-                          accent: '#22d3ee',
-                          text: '#ffffff',
-                        },
-                        {
-                          id: 'midnight',
-                          label: 'Midnight Slate',
-                          canvas: '#0b1120',
-                          surface: '#111a2e',
-                          border: '#1e293b',
-                          accent: '#38bdf8',
-                          text: '#f1f5f9',
-                        },
-                        {
-                          id: 'light',
-                          label: 'Soft Paper Light',
-                          canvas: '#faf8f5',
-                          surface: '#f2efe9',
-                          border: '#dcd6ca',
-                          accent: '#0e7490',
-                          text: '#1c1917',
-                        },
-                      ] as {
-                        id: AppThemePreset;
-                        label: string;
-                        canvas: string;
-                        surface: string;
-                        border: string;
-                        accent: string;
-                        text: string;
-                      }[]
-                    ).map(item => {
-                      const active = (editorPrefs.theme || 'dark') === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => onUpdateEditorPrefs({ ...editorPrefs, theme: item.id })}
-                          className={`group flex flex-col gap-2 p-2.5 rounded-lg border text-left transition ${
-                            active
-                              ? 'border-cyan-500/70 bg-cyan-500/10 ring-1 ring-cyan-500/40'
-                              : 'border-zinc-800 bg-zinc-900/60 hover:border-zinc-700'
-                          }`}
-                        >
-                          <div
-                            className="w-full h-7 rounded border flex overflow-hidden shrink-0"
-                            style={{ backgroundColor: item.canvas, borderColor: item.border }}
-                          >
-                            <div
-                              className="w-5 h-full border-r flex flex-col justify-center gap-1 px-1"
-                              style={{ backgroundColor: item.surface, borderColor: item.border }}
-                            >
-                              <span
-                                className="block w-full h-1 rounded-full"
-                                style={{ backgroundColor: item.accent }}
-                              />
-                              <span
-                                className="block w-2/3 h-1 rounded-full opacity-40"
-                                style={{ backgroundColor: item.text }}
-                              />
-                            </div>
-                            <div className="flex-1 flex flex-col justify-center gap-1 px-1.5">
-                              <span
-                                className="block w-3/4 h-1 rounded-full opacity-75"
-                                style={{ backgroundColor: item.text }}
-                              />
-                              <span
-                                className="block w-1/2 h-1 rounded-full opacity-35"
-                                style={{ backgroundColor: item.text }}
-                              />
-                            </div>
-                          </div>
-                          <span
-                            className={`text-[11px] font-medium whitespace-nowrap truncate ${
-                              active ? 'text-cyan-400' : 'text-zinc-300 group-hover:text-white'
-                            }`}
-                          >
-                            {item.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <ThemeSelectorMenuBar
+                    value={editorPrefs.theme || 'dark'}
+                    hasCustomCss={Boolean(editorPrefs.customCss?.trim())}
+                    onChange={nextTheme => onUpdateEditorPrefs({ ...editorPrefs, theme: nextTheme })}
+                  />
                 </div>
 
                 {/* Editor Font */}

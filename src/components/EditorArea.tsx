@@ -724,6 +724,25 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
     [setActiveNoteId, setOpenTabs]
   );
 
+  const handleCloseTabs = React.useCallback(
+    (ids: string[]) => {
+      const closeSet = new Set(ids);
+      if (closeSet.size === 0) return;
+      if (closeSet.has(activeNoteIdRef.current) && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('notenotes:flush-editor'));
+      }
+      for (const tabId of closeSet) {
+        onFlushVersionSnapshotRef.current(tabId);
+      }
+      const newTabs = openTabsRef.current.filter(t => !closeSet.has(t));
+      setOpenTabs(newTabs);
+      if (closeSet.has(activeNoteIdRef.current)) {
+        setActiveNoteId(newTabs.length > 0 ? newTabs[newTabs.length - 1] : '');
+      }
+    },
+    [setActiveNoteId, setOpenTabs]
+  );
+
   const handleCloseOtherTabs = React.useCallback(
     (keepTabId: string) => {
       const currentTabs = openTabsRef.current;
@@ -1281,6 +1300,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
           shortcuts={shortcuts}
           onSelectTab={setActiveNoteId}
           onCloseTab={handleCloseTab}
+          onCloseTabs={handleCloseTabs}
           onCloseOtherTabs={handleCloseOtherTabs}
           onCloseAllTabs={handleCloseAllTabs}
           onToggleSidebar={onToggleSidebar}

@@ -31,6 +31,7 @@ import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
 import { pluginManager, usePluginRuntime } from '../services/plugins/pluginManager';
 import { markEditorActivity } from '../services/performanceMode';
+import { isLightTheme } from '../services/themes';
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -724,7 +725,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = React.memo(({
         key={noteId}
         value={cmInitialValue}
         height="100%"
-        theme={editorPrefs.theme === 'light' ? 'light' : 'dark'}
+        theme={isLightTheme(editorPrefs.theme) ? 'light' : 'dark'}
         editable={!locked}
         basicSetup={cmBasicSetup}
         extensions={cmExtensions}

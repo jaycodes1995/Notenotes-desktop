@@ -47,7 +47,19 @@ export interface Note {
 
 export type NoteSortBy = 'updatedAt' | 'createdAt' | 'title' | 'words';
 export type NoteSortOrder = 'desc' | 'asc';
-export type AppThemePreset = 'dark' | 'oled' | 'midnight' | 'light';
+export type AppThemePreset =
+  | 'dark'
+  | 'oled'
+  | 'midnight'
+  | 'nord'
+  | 'catppuccin-mocha'
+  | 'solarized-dark'
+  | 'rose-pine'
+  | 'gruvbox-dark'
+  | 'light'
+  | 'solarized-light'
+  | 'catppuccin-latte'
+  | 'everforest-light';
 export type EditorFontFamily = 'sans' | 'mono';
 export type EditorWidthMode = 'centered' | 'full';
 

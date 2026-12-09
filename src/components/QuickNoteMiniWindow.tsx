@@ -75,6 +75,7 @@ import {
   readCachedHotstrings,
   resolveDynamicHotstringReplacement,
 } from '../services/shortcuts';
+import { applyWorkspaceTheme, isLightTheme } from '../services/themes';
 import {
   applyRichMarkdownCommand,
   RichMarkdownCommand,
@@ -309,7 +310,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       ? ((document.documentElement.getAttribute('data-theme') as AppThemePreset | null) || 'dark')
       : 'dark'
   );
-  const quickTheme: 'dark' | 'light' = appTheme === 'light' ? 'light' : 'dark';
+  const quickTheme: 'dark' | 'light' = isLightTheme(appTheme) ? 'light' : 'dark';
   const profileColorStyles = resolveProfileColorStyles(activeProfile.color, appTheme);
 
   useEffect(() => {
@@ -444,7 +445,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
         if (mode === 'window') {
           const nextTheme: AppThemePreset = data.editorPrefs?.theme || 'dark';
-          document.documentElement.setAttribute('data-theme', nextTheme);
+          applyWorkspaceTheme(nextTheme);
           setAppTheme(nextTheme);
           setStandaloneHotstrings(
             data.hotstrings

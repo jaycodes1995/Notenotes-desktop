@@ -10,6 +10,7 @@ import {
   getElectronDesktopBridge,
   PersistedElectronAppState,
 } from './desktopTraySettings';
+import { isLightTheme } from './themes';
 
 export const PROFILES_REGISTRY_KEY = 'notenotes_profiles_v1';
 export const ACTIVE_PROFILE_ID_KEY = 'notenotes_active_profile_id_v1';
@@ -191,7 +192,7 @@ export function resolveProfileColorStyles(
     (typeof document !== 'undefined'
       ? ((document.documentElement.getAttribute('data-theme') as AppThemePreset | null) || 'dark')
       : 'dark');
-  const isLight = resolvedTheme === 'light';
+  const isLight = isLightTheme(resolvedTheme);
 
   let textRgb = rgb;
   if (isLight) {

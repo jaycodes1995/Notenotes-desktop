@@ -20,6 +20,7 @@ export interface TabBarProps {
   shortcuts: ShortcutMap;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
+  onCloseTabs?: (tabIds: string[]) => void;
   onCloseOtherTabs: (keepTabId: string) => void;
   onCloseAllTabs: () => void;
   onToggleSidebar: () => void;
@@ -34,12 +35,14 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
   shortcuts,
   onSelectTab,
   onCloseTab,
+  onCloseTabs,
   onCloseOtherTabs,
   onCloseAllTabs,
   onToggleSidebar,
   onToggleNoteList,
 }) => {
   const [isAllTabsOpen, setIsAllTabsOpen] = useState(false);
+  const [selectedTabIds, setSelectedTabIds] = useState<Set<string>>(() => new Set());
   const [tabContextMenu, setTabContextMenu] = useState<{
     tabId: string;
     x: number;
@@ -113,8 +116,60 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
     if (resolvedTabs.length === 0) {
       setIsAllTabsOpen(false);
       setTabContextMenu(null);
+      setSelectedTabIds(new Set());
     }
   }, [resolvedTabs.length]);
+
+  // Reset checkbox selections whenever dropdown closes
+  useEffect(() => {
+    if (!isAllTabsOpen) {
+      setSelectedTabIds(prev => (prev.size === 0 ? prev : new Set()));
+    }
+  }, [isAllTabsOpen]);
+
+  // Prune checkbox selections if any selected tabs are closed individually or externally
+  useEffect(() => {
+    setSelectedTabIds(prev => {
+      if (prev.size === 0) return prev;
+      const openSet = new Set(resolvedTabs.map(t => t.id));
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (openSet.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [resolvedTabs]);
+
+  const toggleTabSelection = (tabId: string) => {
+    setSelectedTabIds(prev => {
+      const next = new Set(prev);
+      if (next.has(tabId)) {
+        next.delete(tabId);
+      } else {
+        next.add(tabId);
+      }
+      return next;
+    });
+  };
+
+  const handleCloseSelectedTabs = () => {
+    if (selectedTabIds.size === 0) return;
+    const targets = Array.from(selectedTabIds);
+    setSelectedTabIds(new Set());
+    if (targets.length >= resolvedTabs.length) {
+      setIsAllTabsOpen(false);
+    }
+    if (onCloseTabs) {
+      onCloseTabs(targets);
+    } else {
+      targets.forEach(id => onCloseTab(id));
+    }
+  };
 
   const handleTabContextMenu = (tabId: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -255,6 +310,22 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
           >
             {/* Bulk Close Actions */}
             <div className="px-2 pb-1.5 border-b border-zinc-800 space-y-0.5">
+              {selectedTabIds.size > 0 && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={handleCloseSelectedTabs}
+                  className="w-full px-2.5 py-1.5 rounded-lg text-left flex items-center justify-between gap-2 bg-cyan-600/15 hover:bg-cyan-600/25 border border-cyan-500/35 text-cyan-300 font-medium transition"
+                >
+                  <span className="flex items-center gap-2">
+                    <CheckSquare size={13} className="text-cyan-400 shrink-0" />
+                    <span>Close Selected ({selectedTabIds.size})</span>
+                  </span>
+                  <span className="text-[10px] text-cyan-400/90 tabular-nums">
+                    Tabs
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -299,10 +370,34 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
               </button>
             </div>
 
-            {/* Open Tabs List */}
-            <div className="px-3 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 flex items-center justify-between">
-              <span>All Open Tabs</span>
-              <span className="tabular-nums">{resolvedTabs.length}</span>
+            {/* Open Tabs List + Select All / Clear */}
+            <div className="px-3 pt-1.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5">
+                <span>All Open Tabs</span>
+                <span className="tabular-nums">({resolvedTabs.length})</span>
+              </span>
+              {resolvedTabs.length > 0 && (
+                <div className="flex items-center gap-2 normal-case font-medium tracking-normal">
+                  {selectedTabIds.size < resolvedTabs.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTabIds(new Set(resolvedTabs.map(t => t.id)))}
+                      className="text-cyan-400 hover:text-cyan-300 transition"
+                    >
+                      Select All
+                    </button>
+                  )}
+                  {selectedTabIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTabIds(new Set())}
+                      className="text-zinc-400 hover:text-white transition"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
             {resolvedTabs.length === 0 ? (
               <div className="px-3 py-3 text-center text-zinc-500 text-[11px] italic">
@@ -312,6 +407,7 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
               <div className="max-h-64 overflow-y-auto px-1 space-y-0.5">
                 {resolvedTabs.map(tabNote => {
                   const isActive = tabNote.id === activeNoteId;
+                  const isChecked = selectedTabIds.has(tabNote.id);
                   const title = tabNote.title || DEFAULT_UNTITLED_NOTE_TITLE;
                   return (
                     <div
@@ -320,13 +416,23 @@ export const TabBar: React.FC<TabBarProps> = React.memo(({
                         setIsAllTabsOpen(false);
                         onSelectTab(tabNote.id);
                       }}
-                      className={`group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg cursor-pointer transition ${
-                        isActive
+                      className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg cursor-pointer transition ${
+                        isChecked
+                          ? 'bg-cyan-500/10 text-zinc-100'
+                          : isActive
                           ? 'bg-cyan-600/15 text-cyan-300 font-medium'
                           : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'
                       }`}
                     >
                       <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onClick={e => e.stopPropagation()}
+                          onChange={() => toggleTabSelection(tabNote.id)}
+                          aria-label={`Select tab ${title}`}
+                          className="w-3.5 h-3.5 rounded accent-cyan-500 cursor-pointer shrink-0"
+                        />
                         <span
                           className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                             isActive ? 'bg-cyan-400' : 'bg-zinc-600'

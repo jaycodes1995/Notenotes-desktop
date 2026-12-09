@@ -10,6 +10,7 @@ import {
   syncTraySettingsToElectron,
 } from '../services/desktopTraySettings';
 import { pluginManager } from '../services/plugins/pluginManager';
+import { applyWorkspaceTheme } from '../services/themes';
 
 export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   const [pinUnlockProfile, setPinUnlockProfile] = useState<VaultProfile | null>(null);
@@ -105,7 +106,7 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', vault.editorPrefs.theme || 'dark');
+    applyWorkspaceTheme(vault.editorPrefs.theme || 'dark');
   }, [vault.editorPrefs.theme]);
 
   useEffect(() => {
