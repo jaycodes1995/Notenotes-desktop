@@ -82,6 +82,7 @@ import {
 import { SyncSettingsModal } from './SyncSettingsModal';
 import { ImportAppsModal } from './ImportAppsModal';
 import { PluginsTab } from './PluginsTab';
+import { useLowPerformanceMode } from '../services/performanceMode';
 
 interface JoplinOptionsModalProps {
   isOpen: boolean;
@@ -178,6 +179,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   nextAutoSyncAt = null,
   onImportFiles,
 }) => {
+  const [lowPerformanceMode, setLowPerformanceMode] = useLowPerformanceMode();
   const [tab, setTab] = useState<OptionsModalTab>(initialTab);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory | 'custom'>('all');
   const [search, setSearch] = useState('');
@@ -888,6 +890,22 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     </div>
                   );
                 })}
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
+                  <div>
+                    <div className="font-medium text-zinc-200">
+                      Low-Performance Mode (Lightweight Rendering)
+                    </div>
+                    <div className="text-zinc-500">
+                      Disables backdrop blur, shadows, and UI animations, hides note card snippets, and pauses live Inspector stats while typing
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={lowPerformanceMode}
+                    onChange={setLowPerformanceMode}
+                    ariaLabel="Low-Performance Mode (Lightweight Rendering)"
+                  />
+                </div>
               </div>
 
               {/* Desktop & Window Behavior (System Tray & Quick Note Mini Window) */}

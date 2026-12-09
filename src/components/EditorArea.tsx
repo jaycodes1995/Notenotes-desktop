@@ -25,11 +25,9 @@ import {
   Info,
   Printer,
   ArrowUpDown,
-  PanelLeft,
   FolderTree,
   FolderInput,
   Sliders,
-  Menu,
   Columns2,
   Check,
   Puzzle,
@@ -55,8 +53,15 @@ import { RichMarkdownToolbar } from './RichMarkdownToolbar';
 import { MarkdownEditor } from './MarkdownEditor';
 import { MarkdownPreview } from './MarkdownPreview';
 import { DualSyncStatusBar } from './DualSyncStatusBar';
+import { TabBar } from './TabBar';
 import { applyRichMarkdownCommand } from '../services/markdownTools';
 import { usePluginRuntime } from '../services/plugins/pluginManager';
+import {
+  DEFAULT_UNTITLED_NOTE_TITLE,
+  isDefaultUntitledTitle,
+  resolveFallbackNoteTitle,
+  toEditableTitleInputValue,
+} from '../utils/noteTitle';
 
 function stripMarkdownPreview(raw: string): string {
   if (!raw) return '';
@@ -84,10 +89,12 @@ function stripMarkdownPreview(raw: string): string {
 
 interface NoteListItemProps {
   note: Note;
+  selectedNotebook: string | null;
   isActive: boolean;
   isMultiSelected: boolean;
-  dragNoteIds: string[];
+  multiDragNoteIds: string[] | null;
   wordCount: number;
+  hidePreviewSnippet: boolean;
   onCardClick: (id: string, e: React.MouseEvent) => void;
   onCardContextMenu: (id: string, e: React.MouseEvent) => void;
   onToggleTodoCompleted: (id: string) => void;
@@ -98,10 +105,12 @@ interface NoteListItemProps {
 
 const NoteListItem = React.memo<NoteListItemProps>(({
   note,
+  selectedNotebook,
   isActive,
   isMultiSelected,
-  dragNoteIds,
+  multiDragNoteIds,
   wordCount,
+  hidePreviewSnippet,
   onCardClick,
   onCardContextMenu,
   onToggleTodoCompleted,
@@ -109,11 +118,24 @@ const NoteListItem = React.memo<NoteListItemProps>(({
   onDeleteNote,
   onTogglePin,
 }) => {
-  const previewText = useMemo(() => stripMarkdownPreview(note.content), [note.content]);
+  const previewText = useMemo(
+    () => (hidePreviewSnippet ? '' : stripMarkdownPreview(note.content)),
+    [note.content, hidePreviewSnippet]
+  );
   const formattedDate = useMemo(
     () => new Date(note.updatedAt).toLocaleDateString(),
     [note.updatedAt]
   );
+  const nestedSubfolderLabel = useMemo(() => {
+    if (!selectedNotebook || !note.notebook) return null;
+    const prefix = `${selectedNotebook}/`;
+    if (!note.notebook.startsWith(prefix)) return null;
+    const rel = note.notebook.slice(prefix.length).trim();
+    if (!rel) return null;
+    const parts = rel.split('/').filter(Boolean);
+    if (parts.length <= 2) return parts.join(' / ');
+    return `… / ${parts.slice(-2).join(' / ')}`;
+  }, [selectedNotebook, note.notebook]);
 
   return (
     <div
@@ -121,11 +143,14 @@ const NoteListItem = React.memo<NoteListItemProps>(({
       onDragStart={e => {
         if (note.trash) return;
         e.dataTransfer.effectAllowed = 'move';
-        e.dataTransfer.setData('application/x-notenotes-note-ids', JSON.stringify(dragNoteIds));
+        e.dataTransfer.setData(
+          'application/x-notenotes-note-ids',
+          JSON.stringify(multiDragNoteIds || [note.id])
+        );
       }}
       onClick={e => onCardClick(note.id, e)}
       onContextMenu={e => onCardContextMenu(note.id, e)}
-      className={`p-3 cursor-pointer transition group select-none ${
+      className={`${hidePreviewSnippet ? 'px-3 py-2' : 'p-3'} cursor-pointer transition group select-none ${
         isMultiSelected
           ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-500/45'
           : isActive
@@ -165,7 +190,7 @@ const NoteListItem = React.memo<NoteListItemProps>(({
                 : 'text-zinc-200'
             }`}
           >
-            {note.title || 'Untitled'}
+            {note.title || DEFAULT_UNTITLED_NOTE_TITLE}
           </span>
         </div>
         <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition shrink-0">
@@ -218,15 +243,32 @@ const NoteListItem = React.memo<NoteListItemProps>(({
           )}
         </div>
       </div>
-      <p className="text-[11px] text-zinc-400 line-clamp-2 mb-2">
-        {previewText || 'No additional text'}
-      </p>
+      {!hidePreviewSnippet && (
+        <p className="text-[11px] text-zinc-400 line-clamp-2 mb-2">
+          {previewText || 'No additional text'}
+        </p>
+      )}
       <div className="flex items-center justify-between text-[10px] text-zinc-500 gap-2">
-        <span className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]">
-          {note.notebook || 'All Notes'}
-        </span>
+        {nestedSubfolderLabel ? (
+          <span
+            className="inline-flex items-center gap-1 bg-cyan-500/10 border border-cyan-500/25 px-1.5 py-0.5 rounded text-cyan-300 truncate max-w-[155px]"
+            title={`Subfolder: ${note.notebook}`}
+          >
+            <Folder size={10} className="shrink-0 text-cyan-400" />
+            <span className="truncate">{nestedSubfolderLabel}</span>
+          </span>
+        ) : !hidePreviewSnippet ? (
+          <span
+            className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]"
+            title={note.notebook || 'All Notes'}
+          >
+            {note.notebook || 'All Notes'}
+          </span>
+        ) : (
+          <span />
+        )}
         <span className="flex items-center gap-2 shrink-0 tabular-nums">
-          <span>{wordCount}w</span>
+          {!hidePreviewSnippet && <span>{wordCount}w</span>}
           <span className="flex items-center gap-1">
             <Clock size={10} /> {formattedDate}
           </span>
@@ -314,9 +356,10 @@ interface EditorAreaProps {
   onResetSplitRatio?: () => void;
   onRunPluginEditorAction?: (actionKey: string) => void;
   onRunPluginNoteTransformer?: (transformerKey: string, mode: 'apply' | 'export') => void;
+  lowPerformanceMode?: boolean;
 }
 
-export const EditorArea: React.FC<EditorAreaProps> = ({
+export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
   profileId = 'default',
   notes,
   filteredNotes,
@@ -394,6 +437,7 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   onResetSplitRatio,
   onRunPluginEditorAction,
   onRunPluginNoteTransformer,
+  lowPerformanceMode = false,
 }) => {
   const pluginRuntime = usePluginRuntime();
   const [newTagInput, setNewTagInput] = useState<string>('');
@@ -428,18 +472,28 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
   }, [contextMenu]);
 
   const selectedNoteIdSet = useMemo(() => new Set(selectedNoteIds), [selectedNoteIds]);
+  const filteredNotesRef = useRef(filteredNotes);
+  filteredNotesRef.current = filteredNotes;
+  const openTabsRef = useRef(openTabs);
+  openTabsRef.current = openTabs;
+  const selectedNoteIdsCountRef = useRef(selectedNoteIds.length);
+  selectedNoteIdsCountRef.current = selectedNoteIds.length;
+  const activeNoteCardRef = useRef(activeNote);
+  activeNoteCardRef.current = activeNote;
 
   const handleNoteCardClick = React.useCallback(
     (noteId: string, e: React.MouseEvent) => {
+      const currentFiltered = filteredNotesRef.current;
+      const currentActive = activeNoteCardRef.current;
       if ((e.ctrlKey || e.metaKey) && onChangeSelectedNoteIds) {
         e.preventDefault();
         onChangeSelectedNoteIds(prev => {
           if (prev.length === 0) {
             const activeInFiltered =
-              activeNote &&
-              activeNote.id !== noteId &&
-              filteredNotes.some(n => n.id === activeNote.id);
-            return activeInFiltered ? [activeNote.id, noteId] : [noteId];
+              currentActive &&
+              currentActive.id !== noteId &&
+              currentFiltered.some(n => n.id === currentActive.id);
+            return activeInFiltered ? [currentActive.id, noteId] : [noteId];
           }
           return prev.includes(noteId) ? prev.filter(id => id !== noteId) : [...prev, noteId];
         });
@@ -449,34 +503,26 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
       if (e.shiftKey && onChangeSelectedNoteIds) {
         e.preventDefault();
-        const anchorId = selectionAnchorIdRef.current || activeNote?.id || noteId;
-        const anchorIdx = filteredNotes.findIndex(n => n.id === anchorId);
-        const targetIdx = filteredNotes.findIndex(n => n.id === noteId);
+        const anchorId = selectionAnchorIdRef.current || currentActive?.id || noteId;
+        const anchorIdx = currentFiltered.findIndex(n => n.id === anchorId);
+        const targetIdx = currentFiltered.findIndex(n => n.id === noteId);
         if (anchorIdx !== -1 && targetIdx !== -1) {
           const [start, end] = anchorIdx <= targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
-          onChangeSelectedNoteIds(filteredNotes.slice(start, end + 1).map(n => n.id));
+          onChangeSelectedNoteIds(currentFiltered.slice(start, end + 1).map(n => n.id));
           return;
         }
       }
 
-      if (selectedNoteIds.length > 0 && onChangeSelectedNoteIds) {
+      if (selectedNoteIdsCountRef.current > 0 && onChangeSelectedNoteIds) {
         onChangeSelectedNoteIds([]);
       }
       selectionAnchorIdRef.current = noteId;
       setActiveNoteId(noteId);
-      if (!openTabs.includes(noteId)) {
+      if (!openTabsRef.current.includes(noteId)) {
         setOpenTabs(prev => [...prev, noteId]);
       }
     },
-    [
-      activeNote,
-      filteredNotes,
-      onChangeSelectedNoteIds,
-      openTabs,
-      selectedNoteIds.length,
-      setActiveNoteId,
-      setOpenTabs,
-    ]
+    [onChangeSelectedNoteIds, setActiveNoteId, setOpenTabs]
   );
 
   const handleNoteCardContextMenu = React.useCallback(
@@ -502,24 +548,101 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     }
   }, [jumpToHeadingRequest, editorMode]);
 
-  const [localTitle, setLocalTitle] = useState(activeNote?.title || '');
+  const [localTitle, setLocalTitle] = useState(() =>
+    toEditableTitleInputValue(activeNote?.title, activeNote?.isTodo)
+  );
   const titleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusTitleNoteIdRef = useRef<string | null>(null);
+  const syncedTitleNoteIdRef = useRef<string | null>(activeNote?.id || null);
+  const prevTitleNoteRef = useRef<Note | null>(activeNote);
+  const activeNoteRef = useRef(activeNote);
+  activeNoteRef.current = activeNote;
+  const localTitleRef = useRef(localTitle);
+  localTitleRef.current = localTitle;
+  const onUpdateNoteRef = useRef(onUpdateNote);
+  onUpdateNoteRef.current = onUpdateNote;
+
+  const focusTitleInputIfReady = React.useCallback((targetNoteId: string) => {
+    requestAnimationFrame(() => {
+      if (
+        pendingFocusTitleNoteIdRef.current === targetNoteId &&
+        titleInputRef.current &&
+        !titleInputRef.current.disabled
+      ) {
+        pendingFocusTitleNoteIdRef.current = null;
+        titleInputRef.current.focus();
+      }
+    });
+  }, []);
 
   useEffect(() => {
-    setLocalTitle(activeNote?.title || '');
-    if (titleTimerRef.current) {
-      clearTimeout(titleTimerRef.current);
-      titleTimerRef.current = null;
+    const onFocusTitle = (e: Event) => {
+      const detail = (e as CustomEvent<{ noteId?: string }>).detail;
+      if (!detail?.noteId) return;
+      pendingFocusTitleNoteIdRef.current = detail.noteId;
+      if (activeNoteRef.current?.id === detail.noteId) {
+        focusTitleInputIfReady(detail.noteId);
+      }
+    };
+    window.addEventListener('notenotes:focus-note-title', onFocusTitle);
+    return () => window.removeEventListener('notenotes:focus-note-title', onFocusTitle);
+  }, [focusTitleInputIfReady]);
+
+  useEffect(() => {
+    const nextNoteId = activeNote?.id || null;
+    const isNoteSwitch = syncedTitleNoteIdRef.current !== nextNoteId;
+    const isInputFocused =
+      typeof document !== 'undefined' &&
+      titleInputRef.current !== null &&
+      document.activeElement === titleInputRef.current;
+
+    if (isNoteSwitch) {
+      if (titleTimerRef.current) {
+        clearTimeout(titleTimerRef.current);
+        titleTimerRef.current = null;
+        const prevNote = prevTitleNoteRef.current;
+        if (prevNote) {
+          const resolvedPrev = resolveFallbackNoteTitle(localTitleRef.current, {
+            isTodo: prevNote.isTodo,
+            previousTitle: prevNote.title,
+          });
+          if (resolvedPrev !== prevNote.title) {
+            onUpdateNoteRef.current(prevNote.id, { title: resolvedPrev });
+          }
+        }
+      }
+      syncedTitleNoteIdRef.current = nextNoteId;
+      prevTitleNoteRef.current = activeNote;
+      setLocalTitle(toEditableTitleInputValue(activeNote?.title, activeNote?.isTodo));
+    } else {
+      prevTitleNoteRef.current = activeNote;
+      if (!isInputFocused) {
+        setLocalTitle(toEditableTitleInputValue(activeNote?.title, activeNote?.isTodo));
+      }
     }
-  }, [activeNote?.id, activeNote?.title]);
+
+    if (nextNoteId && pendingFocusTitleNoteIdRef.current === nextNoteId) {
+      focusTitleInputIfReady(nextNoteId);
+    }
+  }, [activeNote, activeNote?.id, activeNote?.title, activeNote?.isTodo, focusTitleInputIfReady]);
 
   const flushTitle = (nextTitle: string) => {
     if (titleTimerRef.current) {
       clearTimeout(titleTimerRef.current);
       titleTimerRef.current = null;
     }
-    if (activeNote && nextTitle !== activeNote.title) {
-      onUpdateNote(activeNote.id, { title: nextTitle });
+    if (!activeNote) return;
+    const resolvedTitle = resolveFallbackNoteTitle(nextTitle, {
+      isTodo: activeNote.isTodo,
+      previousTitle: activeNote.title,
+    });
+    if (resolvedTitle !== activeNote.title) {
+      onUpdateNote(activeNote.id, { title: resolvedTitle });
+    }
+    const nextEditable = toEditableTitleInputValue(resolvedTitle, activeNote.isTodo);
+    if (nextEditable !== localTitle) {
+      setLocalTitle(nextEditable);
     }
   };
 
@@ -529,8 +652,13 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
       clearTimeout(titleTimerRef.current);
     }
     titleTimerRef.current = setTimeout(() => {
-      if (activeNote && newTitle !== activeNote.title) {
-        onUpdateNote(activeNote.id, { title: newTitle });
+      if (!activeNote) return;
+      const resolvedTitle = resolveFallbackNoteTitle(newTitle, {
+        isTodo: activeNote.isTodo,
+        previousTitle: activeNote.title,
+      });
+      if (resolvedTitle !== activeNote.title) {
+        onUpdateNote(activeNote.id, { title: resolvedTitle });
       }
     }, 400);
   };
@@ -576,15 +704,56 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
     }
   };
 
-  const closeTab = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    onFlushVersionSnapshot(id);
-    const newTabs = openTabs.filter(t => t !== id);
-    setOpenTabs(newTabs);
-    if (activeNoteId === id && newTabs.length > 0) {
-      setActiveNoteId(newTabs[newTabs.length - 1]);
+  const activeNoteIdRef = useRef(activeNoteId);
+  activeNoteIdRef.current = activeNoteId;
+  const onFlushVersionSnapshotRef = useRef(onFlushVersionSnapshot);
+  onFlushVersionSnapshotRef.current = onFlushVersionSnapshot;
+
+  const handleCloseTab = React.useCallback(
+    (id: string) => {
+      if (id === activeNoteIdRef.current && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('notenotes:flush-editor'));
+      }
+      onFlushVersionSnapshotRef.current(id);
+      const newTabs = openTabsRef.current.filter(t => t !== id);
+      setOpenTabs(newTabs);
+      if (activeNoteIdRef.current === id) {
+        setActiveNoteId(newTabs.length > 0 ? newTabs[newTabs.length - 1] : '');
+      }
+    },
+    [setActiveNoteId, setOpenTabs]
+  );
+
+  const handleCloseOtherTabs = React.useCallback(
+    (keepTabId: string) => {
+      const currentTabs = openTabsRef.current;
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('notenotes:flush-editor'));
+      }
+      for (const tabId of currentTabs) {
+        if (tabId !== keepTabId) {
+          onFlushVersionSnapshotRef.current(tabId);
+        }
+      }
+      setOpenTabs(currentTabs.includes(keepTabId) ? [keepTabId] : []);
+      if (activeNoteIdRef.current !== keepTabId) {
+        setActiveNoteId(keepTabId);
+      }
+    },
+    [setActiveNoteId, setOpenTabs]
+  );
+
+  const handleCloseAllTabs = React.useCallback(() => {
+    const currentTabs = openTabsRef.current;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('notenotes:flush-editor'));
     }
-  };
+    for (const tabId of currentTabs) {
+      onFlushVersionSnapshotRef.current(tabId);
+    }
+    setOpenTabs([]);
+    setActiveNoteId('');
+  }, [setActiveNoteId, setOpenTabs]);
 
   const listHeaderTitle =
     viewFilter === 'trash'
@@ -758,12 +927,40 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
               <Search size={14} className="absolute left-2.5 top-2 text-zinc-500" />
               <input
                 type="text"
-                placeholder="Filter notes..."
+                placeholder={selectedNotebook ? 'Search folder & subfolders...' : 'Filter notes...'}
                 value={searchQuery}
                 onChange={e => setSearchQuery(e.target.value)}
-                className="w-full bg-zinc-900 border border-zinc-700/60 rounded-lg pl-8 pr-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                onKeyDown={e => {
+                  if (e.key === 'Escape' && searchQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery('');
+                  }
+                }}
+                className="w-full bg-zinc-900 border border-zinc-700/60 rounded-lg pl-8 pr-7 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1.5 p-0.5 rounded text-zinc-500 hover:text-white hover:bg-zinc-800 transition"
+                  title="Clear search (Esc)"
+                  aria-label="Clear search"
+                >
+                  <X size={12} />
+                </button>
+              )}
             </div>
+            {selectedNotebook && searchQuery.trim() !== '' && !includeSubnotebooks && (
+              <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-400/90 px-0.5">
+                <span className="flex items-center gap-1 truncate">
+                  <FolderTree size={10} className="shrink-0" />
+                  <span className="truncate">
+                    Searching {selectedNotebook.split('/').pop()} + subfolders
+                  </span>
+                </span>
+              </div>
+            )}
 
             {/* Sort Controls */}
             <div className="flex items-center justify-between text-[11px] text-zinc-400 gap-2">
@@ -837,30 +1034,46 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
           >
             {filteredNotes.length === 0 ? (
               <div className="p-8 text-center text-zinc-500 text-xs space-y-2">
-                <p>No notes in {listHeaderTitle}</p>
-                {viewFilter !== 'trash' && (
+                <p>
+                  {searchQuery.trim()
+                    ? `No notes matching "${searchQuery.trim()}" in ${listHeaderTitle}${selectedNotebook ? ' (or subfolders)' : ''}`
+                    : `No notes in ${listHeaderTitle}`}
+                </p>
+                {searchQuery.trim() ? (
                   <button
-                    onClick={() => onCreateNote(viewFilter === 'todos')}
+                    type="button"
+                    onClick={() => setSearchQuery('')}
                     className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1.5 rounded-lg text-[11px] transition"
                   >
-                    + Create {viewFilter === 'todos' ? 'To-do' : 'Note'} Here
+                    Clear search
                   </button>
+                ) : (
+                  viewFilter !== 'trash' && (
+                    <button
+                      onClick={() => onCreateNote(viewFilter === 'todos')}
+                      className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1.5 rounded-lg text-[11px] transition"
+                    >
+                      + Create {viewFilter === 'todos' ? 'To-do' : 'Note'} Here
+                    </button>
+                  )
                 )}
               </div>
             ) : (
               <>
                 {filteredNotes.slice(0, visibleNotesLimit).map(note => {
                   const isMultiSelected = selectedNoteIdSet.has(note.id);
-                  const dragNoteIds =
-                    isMultiSelected && selectedNoteIds.length > 1 ? selectedNoteIds : [note.id];
+                  const multiDragNoteIds =
+                    isMultiSelected && selectedNoteIds.length > 1 ? selectedNoteIds : null;
                   return (
                     <NoteListItem
                       key={note.id}
                       note={note}
+                      selectedNotebook={selectedNotebook}
                       isActive={activeNote?.id === note.id}
                       isMultiSelected={isMultiSelected}
-                      dragNoteIds={dragNoteIds}
-                      wordCount={getWordCountCached(note)}
+                      multiDragNoteIds={multiDragNoteIds}
+                      wordCount={lowPerformanceMode ? 0 : getWordCountCached(note)}
+                      hidePreviewSnippet={lowPerformanceMode}
                       onCardClick={handleNoteCardClick}
                       onCardContextMenu={handleNoteCardContextMenu}
                       onToggleTodoCompleted={onToggleTodoCompleted}
@@ -1060,64 +1273,19 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
 
       {/* Editor & Preview Pane */}
       <div className="flex-1 min-w-0 flex flex-col h-full bg-zinc-950 overflow-hidden">
-        {/* Tabs Bar — Exact 44px height with continuous 1px bottom border */}
-        <div className="h-[44px] bg-zinc-900 border-b border-zinc-800 flex items-center overflow-x-auto px-2 gap-1 shrink-0">
-          <button
-            onClick={onToggleSidebar}
-            className="md:hidden p-1.5 rounded-lg shrink-0 text-zinc-400 hover:text-white hover:bg-zinc-800 transition"
-            title="Open Notebooks Menu"
-          >
-            <Menu size={15} />
-          </button>
-          <button
-            onClick={onToggleNoteList}
-            className={`p-1.5 rounded-lg mr-1 shrink-0 transition ${
-              isNoteListOpen ? 'text-zinc-400 hover:text-white hover:bg-zinc-800' : 'text-cyan-400 bg-zinc-800'
-            }`}
-            title={`Toggle Note List (${shortcuts['app.toggleNoteList'] || 'Alt+L'})`}
-          >
-            <PanelLeft size={14} />
-          </button>
-
-          {openTabs.map(tabId => {
-            const n = notes.find(item => item.id === tabId);
-            if (!n) return null;
-            const isActive = activeNoteId === tabId;
-            return (
-              <div
-                key={tabId}
-                onClick={() => setActiveNoteId(tabId)}
-                onMouseDown={e => {
-                  if (e.button === 1) e.preventDefault();
-                }}
-                onAuxClick={e => {
-                  if (e.button === 1) closeTab(tabId, e);
-                }}
-                title={`${n.title || 'Untitled'} (middle-click to close)`}
-                className={`flex items-center gap-2 px-3 py-1.5 rounded-t-lg text-xs cursor-pointer border-t-2 transition shrink-0 ${
-                  isActive
-                    ? 'bg-zinc-950 border-cyan-500 text-white font-medium'
-                    : 'bg-zinc-900/60 border-transparent text-zinc-400 hover:bg-zinc-800/80'
-                }`}
-              >
-                {n.isTodo && (
-                  <span className="text-cyan-400">
-                    {n.todoCompleted ? <CheckSquare size={11} /> : <Square size={11} />}
-                  </span>
-                )}
-                <span className="truncate max-w-[120px]">{n.title || 'Untitled'}</span>
-                <button
-                  onClick={e => closeTab(tabId, e)}
-                  className="p-0.5 hover:bg-zinc-800 rounded-full text-zinc-500 hover:text-zinc-200"
-                  title="Close tab"
-                >
-                  <X size={12} />
-                </button>
-              </div>
-            );
-          })}
-          {openTabs.length === 0 && <div className="text-xs text-zinc-500 px-2">No open tabs</div>}
-        </div>
+        <TabBar
+          notes={notes}
+          openTabs={openTabs}
+          activeNoteId={activeNoteId}
+          isNoteListOpen={isNoteListOpen}
+          shortcuts={shortcuts}
+          onSelectTab={setActiveNoteId}
+          onCloseTab={handleCloseTab}
+          onCloseOtherTabs={handleCloseOtherTabs}
+          onCloseAllTabs={handleCloseAllTabs}
+          onToggleSidebar={onToggleSidebar}
+          onToggleNoteList={onToggleNoteList}
+        />
 
         {/* Toolbar & Note Metadata Bar */}
         {activeNote && (
@@ -1134,19 +1302,45 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
                   </button>
                 )}
                 <input
+                  ref={titleInputRef}
                   type="text"
                   value={localTitle}
                   disabled={Boolean(activeNote.locked)}
                   spellCheck={editorPrefs.spellCheck !== false}
+                  onFocus={() => {
+                    if (isDefaultUntitledTitle(localTitle, activeNote.isTodo)) {
+                      setLocalTitle('');
+                    }
+                  }}
                   onChange={e => handleTitleChange(e.target.value)}
                   onBlur={() => flushTitle(localTitle)}
                   onKeyDown={e => {
+                    if (
+                      isDefaultUntitledTitle(localTitle, activeNote.isTodo) &&
+                      localTitle.length > 0 &&
+                      e.key.length === 1 &&
+                      !e.ctrlKey &&
+                      !e.metaKey &&
+                      !e.altKey
+                    ) {
+                      setLocalTitle('');
+                    }
                     if (e.key === 'Enter') {
+                      e.preventDefault();
                       flushTitle(localTitle);
+                      if (editorMode === 'edit' || editorMode === 'split') {
+                        editorViewRef.current?.focus();
+                      }
                     }
                   }}
-                  placeholder="Note Title..."
-                  className={`bg-transparent font-bold text-base sm:text-lg text-white focus:outline-none flex-1 min-w-0 placeholder-zinc-600 ${
+                  placeholder={
+                    activeNote.isTodo &&
+                    (activeNote.title || '').trim().toLowerCase() === 'untitled to-do'
+                      ? 'Untitled To-do'
+                      : DEFAULT_UNTITLED_NOTE_TITLE
+                  }
+                  aria-label="Note title"
+                  className={`bg-transparent font-bold text-base sm:text-lg text-white focus:outline-none flex-1 min-w-0 placeholder-zinc-400 focus:placeholder-zinc-500 ${
                     activeNote.isTodo && activeNote.todoCompleted ? 'line-through text-zinc-400' : ''
                   }`}
                 />
@@ -1729,4 +1923,4 @@ export const EditorArea: React.FC<EditorAreaProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -164,17 +164,54 @@ function findAllMarkdownTables(doc: Text): ParsedMarkdownTable[] {
   return tables;
 }
 
-const DEFAULT_TABLE_HEADER_RE = /^(Header|Column)\s*\d*$/i;
+const DEFAULT_TABLE_HEADER_RE = /^(?:Header|Column|Col|Title)\s*\d*$/i;
 const TABLE_IDLE_COMMIT_MS = 850;
 
-function selectAllCellContents(el: HTMLElement) {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const sel = window.getSelection();
-  if (!sel) return;
-  const range = document.createRange();
-  range.selectNodeContents(el);
-  sel.removeAllRanges();
-  sel.addRange(range);
+function getDefaultHeaderLabel(colIndex: number): string {
+  return `Header ${colIndex + 1}`;
+}
+
+function isDefaultHeaderLabel(value: string): boolean {
+  const trimmed = (value || '').trim();
+  return trimmed.length === 0 || DEFAULT_TABLE_HEADER_RE.test(trimmed);
+}
+
+function getHeaderCellRenderState(
+  rawValue: string,
+  colIndex: number,
+  existingPlaceholder?: string | null
+): { domText: string; placeholder: string; isDefault: boolean } {
+  const trimmed = (rawValue || '').trim();
+  const fallbackPlaceholder = (existingPlaceholder || '').trim() || getDefaultHeaderLabel(colIndex);
+  if (trimmed.length === 0) {
+    return {
+      domText: '',
+      placeholder: fallbackPlaceholder,
+      isDefault: true,
+    };
+  }
+  if (DEFAULT_TABLE_HEADER_RE.test(trimmed)) {
+    return {
+      domText: '',
+      placeholder: trimmed,
+      isDefault: true,
+    };
+  }
+  return {
+    domText: rawValue,
+    placeholder: fallbackPlaceholder,
+    isDefault: false,
+  };
+}
+
+function getHeaderPlaceholderLabel(cell: HTMLElement, colIndex: number): string {
+  return (cell.getAttribute('data-placeholder') || '').trim() || getDefaultHeaderLabel(colIndex);
+}
+
+function clearEmptyContentEditableNodes(cell: HTMLElement) {
+  if ((cell.textContent || '') === '' && cell.childNodes.length > 0) {
+    cell.replaceChildren();
+  }
 }
 
 function getCellSelectionOffsets(cell: HTMLElement): { start: number; end: number } | null {
@@ -240,6 +277,8 @@ interface TableWidgetCtx {
   from: number;
   to: number;
   headers: string[];
+  headerPlaceholders: string[];
+  customEditedHeaderCols: Set<number>;
   alignments: TableAlign[];
   rows: string[][];
   activeRow: number; // -1 for header, >=0 for body row
@@ -247,6 +286,7 @@ interface TableWidgetCtx {
   pendingFocus: { row: number; col: number; start?: number; end?: number } | null;
   tableHost: HTMLDivElement;
   toolbarEl: HTMLDivElement;
+  isComposing: boolean;
   commitTimer?: ReturnType<typeof setTimeout> | null;
   pendingCommit?: {
     headers: string[];
@@ -307,7 +347,13 @@ class InteractiveTableWidget extends WidgetType {
     if (!Number.isFinite(r) || !Number.isFinite(c)) return;
     const cleanVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
     if (r === -1 && c >= 0 && c < ctx.headers.length) {
-      ctx.headers[c] = cleanVal;
+      if (cleanVal.trim().length > 0) {
+        ctx.customEditedHeaderCols.add(c);
+        ctx.headers[c] = cleanVal;
+      } else {
+        ctx.customEditedHeaderCols.delete(c);
+        ctx.headers[c] = getHeaderPlaceholderLabel(cell, c);
+      }
     } else if (r >= 0 && r < ctx.rows.length && c >= 0 && c < ctx.headers.length) {
       ctx.rows[r][c] = cleanVal;
     }
@@ -351,6 +397,11 @@ class InteractiveTableWidget extends WidgetType {
       ctx.commitTimer = null;
       if (ctx.destroyed) {
         ctx.pendingCommit = null;
+        return;
+      }
+      if (ctx.isComposing && ctx.pendingCommit) {
+        const pending = ctx.pendingCommit;
+        this.queueCommitTable(dom, ctx, pending.headers, pending.alignments, pending.rows, delayMs);
         return;
       }
       if (ctx.pendingCommit) {
@@ -456,10 +507,19 @@ class InteractiveTableWidget extends WidgetType {
       `[data-nn-row="${row}"][data-nn-col="${col}"]`
     );
     if (!target) return;
-    target.focus();
-    if (row === -1 && DEFAULT_TABLE_HEADER_RE.test((target.textContent || '').trim())) {
+    const ctx = this.getCtx(dom);
+    if (
+      row === -1 &&
+      !ctx?.customEditedHeaderCols.has(col) &&
+      isDefaultHeaderLabel(target.textContent || '')
+    ) {
+      if ((target.textContent || '').length > 0 || target.childNodes.length > 0) {
+        target.replaceChildren();
+      }
       target.dataset.placeholderPristine = 'true';
-      selectAllCellContents(target);
+    }
+    target.focus();
+    if (row === -1 && (target.textContent || '').length === 0) {
       return;
     }
     if (placeAtEnd && typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -517,16 +577,24 @@ class InteractiveTableWidget extends WidgetType {
     editable.setAttribute('role', 'textbox');
     editable.setAttribute('data-nn-row', String(row));
     editable.setAttribute('data-nn-col', String(col));
-    if (isHeader) {
-      editable.setAttribute('data-placeholder', `Header ${col + 1}`);
-    }
     editable.style.textAlign = align;
-    editable.textContent = value;
+
+    let initialDisplayValue = value;
+    if (isHeader) {
+      const placeholderHint = ctx.headerPlaceholders[col] || getDefaultHeaderLabel(col);
+      const headerState = ctx.customEditedHeaderCols.has(col)
+        ? { domText: value, placeholder: placeholderHint, isDefault: false }
+        : getHeaderCellRenderState(value, col, placeholderHint);
+      ctx.headerPlaceholders[col] = headerState.placeholder;
+      editable.setAttribute('data-placeholder', headerState.placeholder);
+      initialDisplayValue = headerState.domText;
+    }
+    editable.textContent = initialDisplayValue;
 
     const previewStrip = document.createElement('div');
     previewStrip.className = 'cm-nn-cell-images';
     previewStrip.style.display = 'none';
-    this.syncCellImagePreviews(previewStrip, value);
+    this.syncCellImagePreviews(previewStrip, initialDisplayValue);
     previewStrip.addEventListener('mousedown', e => {
       e.preventDefault();
       e.stopPropagation();
@@ -546,17 +614,15 @@ class InteractiveTableWidget extends WidgetType {
       ctx.activeCol = col;
       dom.setAttribute('data-focused', 'true');
       this.updateToolbarState(ctx);
-      if (isHeader && DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
+      if (
+        isHeader &&
+        !ctx.customEditedHeaderCols.has(col) &&
+        isDefaultHeaderLabel(editable.textContent || '')
+      ) {
+        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+          editable.replaceChildren();
+        }
         editable.dataset.placeholderPristine = 'true';
-        requestAnimationFrame(() => {
-          if (
-            typeof document !== 'undefined' &&
-            document.activeElement === editable &&
-            editable.dataset.placeholderPristine === 'true'
-          ) {
-            selectAllCellContents(editable);
-          }
-        });
       } else {
         delete editable.dataset.placeholderPristine;
       }
@@ -564,17 +630,48 @@ class InteractiveTableWidget extends WidgetType {
 
     editable.addEventListener('mouseup', e => {
       e.stopPropagation();
-      if (
-        isHeader &&
-        editable.dataset.placeholderPristine === 'true' &&
-        DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())
-      ) {
-        selectAllCellContents(editable);
-      }
     });
 
     editable.addEventListener('blur', () => {
+      ctx.isComposing = false;
       delete editable.dataset.placeholderPristine;
+      if (isHeader) {
+        clearEmptyContentEditableNodes(editable);
+        const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
+        if (cleanVal.trim().length === 0) {
+          editable.replaceChildren();
+          ctx.customEditedHeaderCols.delete(col);
+          const fallbackHeader = getHeaderPlaceholderLabel(editable, col);
+          if (ctx.headers[col] !== fallbackHeader) {
+            ctx.headers[col] = fallbackHeader;
+            ctx.pendingCommit = {
+              headers: [...ctx.headers],
+              alignments: [...ctx.alignments],
+              rows: ctx.rows.map(r => [...r]),
+            };
+          }
+        } else {
+          ctx.customEditedHeaderCols.add(col);
+          if (ctx.headers[col] !== cleanVal) {
+            ctx.headers[col] = cleanVal;
+            ctx.pendingCommit = {
+              headers: [...ctx.headers],
+              alignments: [...ctx.alignments],
+              rows: ctx.rows.map(r => [...r]),
+            };
+          }
+        }
+      } else {
+        const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
+        if (ctx.rows[row] && ctx.rows[row][col] !== cleanVal) {
+          ctx.rows[row][col] = cleanVal;
+          ctx.pendingCommit = {
+            headers: [...ctx.headers],
+            alignments: [...ctx.alignments],
+            rows: ctx.rows.map(r => [...r]),
+          };
+        }
+      }
       this.flushPendingTableCommit(dom, ctx);
       requestAnimationFrame(() => {
         if (!dom.contains(document.activeElement)) {
@@ -588,37 +685,57 @@ class InteractiveTableWidget extends WidgetType {
     });
 
     editable.addEventListener('compositionstart', () => {
-      if (isHeader && editable.dataset.placeholderPristine === 'true') {
-        if (DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
-          editable.textContent = '';
+      ctx.isComposing = true;
+      if (
+        isHeader &&
+        !ctx.customEditedHeaderCols.has(col) &&
+        isDefaultHeaderLabel(editable.textContent || '')
+      ) {
+        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+          editable.replaceChildren();
         }
         delete editable.dataset.placeholderPristine;
       }
     });
 
+    editable.addEventListener('compositionend', () => {
+      ctx.isComposing = false;
+    });
+
     editable.addEventListener('input', () => {
       if (ctx.view.state.readOnly) return;
       delete editable.dataset.placeholderPristine;
-      const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
+      clearEmptyContentEditableNodes(editable);
+      const rawVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
       const nextHeaders = [...ctx.headers];
       const nextRows = ctx.rows.map(r => [...r]);
-      if (row === -1) {
-        nextHeaders[col] = cleanVal;
+      if (isHeader) {
+        if (rawVal.trim().length > 0) {
+          ctx.customEditedHeaderCols.add(col);
+          nextHeaders[col] = rawVal;
+        } else {
+          ctx.customEditedHeaderCols.delete(col);
+          nextHeaders[col] = getHeaderPlaceholderLabel(editable, col);
+        }
       } else if (nextRows[row]) {
-        nextRows[row][col] = cleanVal;
+        nextRows[row][col] = rawVal;
       }
       ctx.headers = nextHeaders;
       ctx.rows = nextRows;
-      this.syncCellImagePreviews(previewStrip, cleanVal);
+      this.syncCellImagePreviews(previewStrip, rawVal);
       this.queueCommitTable(dom, ctx, nextHeaders, ctx.alignments, nextRows, TABLE_IDLE_COMMIT_MS);
     });
 
     editable.addEventListener('paste', e => {
       e.preventDefault();
       e.stopPropagation();
-      if (isHeader && editable.dataset.placeholderPristine === 'true') {
-        if (DEFAULT_TABLE_HEADER_RE.test((editable.textContent || '').trim())) {
-          editable.textContent = '';
+      if (
+        isHeader &&
+        !ctx.customEditedHeaderCols.has(col) &&
+        isDefaultHeaderLabel(editable.textContent || '')
+      ) {
+        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+          editable.replaceChildren();
         }
         delete editable.dataset.placeholderPristine;
       }
@@ -728,15 +845,16 @@ class InteractiveTableWidget extends WidgetType {
 
       if (
         isHeader &&
-        editable.dataset.placeholderPristine === 'true' &&
+        !ctx.customEditedHeaderCols.has(col) &&
         !e.ctrlKey &&
         !e.metaKey &&
         !e.altKey &&
         e.key.length === 1
       ) {
-        const currentText = (editable.textContent || '').trim();
-        if (DEFAULT_TABLE_HEADER_RE.test(currentText)) {
-          editable.textContent = '';
+        if (isDefaultHeaderLabel(editable.textContent || '')) {
+          if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+            editable.replaceChildren();
+          }
         }
         delete editable.dataset.placeholderPristine;
       }
@@ -831,6 +949,13 @@ class InteractiveTableWidget extends WidgetType {
       from: this.table.from,
       to: this.table.to,
       headers: [...this.table.headers],
+      headerPlaceholders: this.table.headers.map((h, idx) => {
+        const trimmed = (h || '').trim();
+        return trimmed && DEFAULT_TABLE_HEADER_RE.test(trimmed)
+          ? trimmed
+          : getDefaultHeaderLabel(idx);
+      }),
+      customEditedHeaderCols: new Set<number>(),
       alignments: [...this.table.alignments],
       rows: this.table.rows.map(r => [...r]),
       activeRow: 0,
@@ -838,6 +963,7 @@ class InteractiveTableWidget extends WidgetType {
       pendingFocus: null,
       tableHost,
       toolbarEl,
+      isComposing: false,
       destroyed: false,
     };
     this.setCtx(dom, ctx);
@@ -895,7 +1021,10 @@ class InteractiveTableWidget extends WidgetType {
       mkBtn('+ Col', 'Add column to the right', () => {
         this.flushPendingTableCommit(dom, ctx);
         const nextColIdx = ctx.headers.length;
-        const nextHeaders = [...ctx.headers, `Header ${nextColIdx + 1}`];
+        const nextPlaceholder = getDefaultHeaderLabel(nextColIdx);
+        ctx.headerPlaceholders = [...ctx.headerPlaceholders, nextPlaceholder];
+        ctx.customEditedHeaderCols.delete(nextColIdx);
+        const nextHeaders = [...ctx.headers, nextPlaceholder];
         const nextAlignments: TableAlign[] = [...ctx.alignments, 'left'];
         const nextRows = ctx.rows.map(r => [...r, '']);
         ctx.pendingFocus = { row: -1, col: nextColIdx };
@@ -933,6 +1062,13 @@ class InteractiveTableWidget extends WidgetType {
           if (ctx.headers.length <= 1) return;
           const targetCol = Math.max(0, Math.min(ctx.activeCol, ctx.headers.length - 1));
           const nextHeaders = ctx.headers.filter((_, idx) => idx !== targetCol);
+          ctx.headerPlaceholders = ctx.headerPlaceholders.filter((_, idx) => idx !== targetCol);
+          const nextCustomCols = new Set<number>();
+          ctx.customEditedHeaderCols.forEach(cIdx => {
+            if (cIdx < targetCol) nextCustomCols.add(cIdx);
+            else if (cIdx > targetCol) nextCustomCols.add(cIdx - 1);
+          });
+          ctx.customEditedHeaderCols = nextCustomCols;
           const nextAlignments = ctx.alignments.filter((_, idx) => idx !== targetCol);
           const nextRows = ctx.rows.map(r => r.filter((_, idx) => idx !== targetCol));
           const nextCol = Math.min(targetCol, nextHeaders.length - 1);
@@ -1051,15 +1187,40 @@ class InteractiveTableWidget extends WidgetType {
           cell.contentEditable = view.state.readOnly ? 'false' : 'true';
           if (cell === activeEl || cell === activeCell || cell.contains(activeEl)) {
             const localVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
-            if (r === -1 && c >= 0 && c < ctx.headers.length) ctx.headers[c] = localVal;
-            else if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = localVal;
+            if (r === -1 && c >= 0 && c < ctx.headers.length) {
+              if (localVal.trim().length > 0) {
+                ctx.customEditedHeaderCols.add(c);
+                ctx.headers[c] = localVal;
+              } else {
+                ctx.customEditedHeaderCols.delete(c);
+                ctx.headers[c] = getHeaderPlaceholderLabel(cell, c);
+              }
+            } else if (r >= 0 && ctx.rows[r]) {
+              ctx.rows[r][c] = localVal;
+            }
             return;
           }
           if (!ctx.pendingCommit) {
             const expected = r === -1 ? (this.table.headers[c] ?? '') : (this.table.rows[r]?.[c] ?? '');
-            if (r === -1 && c >= 0 && c < ctx.headers.length) ctx.headers[c] = expected;
-            else if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = expected;
-            if (cell.textContent !== expected) {
+            if (r === -1 && c >= 0 && c < ctx.headers.length) {
+              ctx.headers[c] = expected;
+              const placeholderHint = ctx.headerPlaceholders[c] || getDefaultHeaderLabel(c);
+              const headerState = ctx.customEditedHeaderCols.has(c)
+                ? { domText: expected, placeholder: placeholderHint, isDefault: false }
+                : getHeaderCellRenderState(expected, c, placeholderHint);
+              ctx.headerPlaceholders[c] = headerState.placeholder;
+              cell.setAttribute('data-placeholder', headerState.placeholder);
+              if ((cell.textContent || '') !== headerState.domText) {
+                cell.textContent = headerState.domText;
+              }
+              const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
+              if (previewEl) {
+                this.syncCellImagePreviews(previewEl, headerState.domText);
+              }
+              return;
+            }
+            if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = expected;
+            if ((cell.textContent || '') !== expected) {
               cell.textContent = expected;
             }
             const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
@@ -1076,6 +1237,14 @@ class InteractiveTableWidget extends WidgetType {
     ctx.headers = [...this.table.headers];
     ctx.alignments = [...this.table.alignments];
     ctx.rows = this.table.rows.map(r => [...r]);
+    if (prevCols !== nextCols) {
+      ctx.headerPlaceholders = ctx.headers.map((h, idx) => {
+        const trimmed = (h || '').trim();
+        return trimmed && DEFAULT_TABLE_HEADER_RE.test(trimmed)
+          ? trimmed
+          : (ctx.headerPlaceholders[idx] || getDefaultHeaderLabel(idx));
+      });
+    }
 
     if (prevRows === nextRowsCount && prevCols === nextCols && !pending) {
       const cells = dom.querySelectorAll<HTMLElement>('[data-nn-row][data-nn-col]');
@@ -1089,7 +1258,30 @@ class InteractiveTableWidget extends WidgetType {
           cell.parentElement.style.textAlign = align;
         }
         cell.contentEditable = view.state.readOnly ? 'false' : 'true';
-        if (cell.textContent !== expected) {
+        if (r === -1) {
+          if (
+            ctx.customEditedHeaderCols.has(c) &&
+            (cell.textContent || '').trim() !== expected.trim() &&
+            isDefaultHeaderLabel(expected)
+          ) {
+            ctx.customEditedHeaderCols.delete(c);
+          }
+          const placeholderHint = ctx.headerPlaceholders[c] || getDefaultHeaderLabel(c);
+          const headerState = ctx.customEditedHeaderCols.has(c)
+            ? { domText: expected, placeholder: placeholderHint, isDefault: false }
+            : getHeaderCellRenderState(expected, c, placeholderHint);
+          ctx.headerPlaceholders[c] = headerState.placeholder;
+          cell.setAttribute('data-placeholder', headerState.placeholder);
+          if ((cell.textContent || '') !== headerState.domText) {
+            cell.textContent = headerState.domText;
+          }
+          const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
+          if (previewEl) {
+            this.syncCellImagePreviews(previewEl, headerState.domText);
+          }
+          return;
+        }
+        if ((cell.textContent || '') !== expected) {
           cell.textContent = expected;
         }
         const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');

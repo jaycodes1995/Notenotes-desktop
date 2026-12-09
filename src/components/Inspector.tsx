@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FileText, Link2, BookOpen, Hash, PanelRightClose, Puzzle } from 'lucide-react';
 import { Note, BacklinkInfo } from '../types/note';
 import { usePluginRuntime } from '../services/plugins/pluginManager';
+import { getLastEditorActivityAt } from '../services/performanceMode';
 
 interface InspectorProps {
   isOpen: boolean;
@@ -13,10 +14,11 @@ interface InspectorProps {
   onJumpToHeading: (headingText: string, lineIndex: number) => void;
   onOpenStatsModal: () => void;
   onRunPluginEditorAction?: (actionKey: string) => void;
+  lowPerformanceMode?: boolean;
   width?: number;
 }
 
-export const Inspector: React.FC<InspectorProps> = ({
+export const Inspector: React.FC<InspectorProps> = React.memo(({
   isOpen,
   onToggleOpen,
   activeNote,
@@ -26,27 +28,64 @@ export const Inspector: React.FC<InspectorProps> = ({
   onJumpToHeading,
   onOpenStatsModal,
   onRunPluginEditorAction,
+  lowPerformanceMode = false,
   width = 280,
 }) => {
   const pluginRuntime = usePluginRuntime();
-  // Throttle note text parsing by 250ms to keep typing buttery smooth
+  // Throttle note text parsing; in Low-Performance Mode, pause recalculation until typing fully stops
   const [debouncedContent, setDebouncedContent] = useState<string>(() => activeNote?.content || '');
   const prevNoteIdRef = useRef<string | undefined>(activeNote?.id);
+  const latestContentRef = useRef<string>(activeNote?.content || '');
+  latestContentRef.current = activeNote?.content || '';
 
   useEffect(() => {
     if (!isOpen || !activeNote) return;
 
+    const nextContent = activeNote.content || '';
     if (activeNote.id !== prevNoteIdRef.current) {
       prevNoteIdRef.current = activeNote.id;
-      setDebouncedContent(activeNote.content || '');
+      setDebouncedContent(nextContent);
       return;
     }
 
-    const timer = setTimeout(() => {
-      setDebouncedContent(activeNote.content || '');
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [activeNote?.content, activeNote?.id, isOpen]);
+    if (!lowPerformanceMode) {
+      const timer = setTimeout(() => {
+        setDebouncedContent(nextContent);
+      }, 250);
+      return () => clearTimeout(timer);
+    }
+
+    const IDLE_STOP_MS = 1000;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleIdleCheck = () => {
+      const elapsed = Date.now() - getLastEditorActivityAt();
+      const waitMs = elapsed >= IDLE_STOP_MS ? IDLE_STOP_MS : IDLE_STOP_MS - elapsed;
+      timer = setTimeout(() => {
+        const sinceLastKey = Date.now() - getLastEditorActivityAt();
+        if (sinceLastKey < IDLE_STOP_MS) {
+          scheduleIdleCheck();
+          return;
+        }
+        setDebouncedContent(latestContentRef.current);
+      }, waitMs);
+    };
+
+    scheduleIdleCheck();
+
+    const flushInspectorNow = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      setDebouncedContent(latestContentRef.current);
+    };
+
+    window.addEventListener('notenotes:flush-editor', flushInspectorNow);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('notenotes:flush-editor', flushInspectorNow);
+    };
+  }, [activeNote?.content, activeNote?.id, isOpen, lowPerformanceMode]);
 
   // Word count, characters, lines, sentences, paragraphs & reading time
   const stats = useMemo(() => {
@@ -246,4 +285,4 @@ export const Inspector: React.FC<InspectorProps> = ({
       </div>
     </>
   );
-};
+});

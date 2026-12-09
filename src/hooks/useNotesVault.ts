@@ -68,6 +68,12 @@ import { firebaseAdapter } from '../services/sync/adapters/firebaseAdapter';
 import { decryptData, encryptData } from '../services/sync/e2ee';
 import { setActiveImageStoreProfile } from '../services/storage/imageStore';
 import {
+  getInitialActiveNoteIdForProfile,
+  getInitialOpenTabsForProfile,
+  getInitialSeedNotesForProfile,
+  isMainVaultProfile,
+} from '../services/storage/vaultSeeder';
+import {
   ACTIVE_PROFILE_ID_KEY,
   createProfileRecord,
   DEFAULT_PROFILE_ID,
@@ -184,42 +190,6 @@ const IDLE_SYNC_PROGRESS: SyncProgress = {
   message: '',
 };
 
-const INITIAL_NOTES: Note[] = [
-  {
-    id: 'welcome',
-    title: 'Welcome to NoteNotes Desktop',
-    content: `# Welcome to NoteNotes Desktop 🚀\n\nNoteNotes is an ultra-fast, local-first Markdown knowledge base designed for Windows and web.\n\n## Key Features\n- **3-Pane Workspace**: Folders, tags, open tabs, live preview, and backlinks inspector.\n- **WikiLinks**: Connect notes instantly using \[[Getting Started]] or \[[Markdown Guide]].\n- **Global Tasks**: Track todo items across all notes with Ctrl+T.\n- **Multi-Cloud & E2EE**: Sync securely with local folders, Google Drive, OneDrive, Dropbox, WebDAV, and S3 with zero-knowledge encryption.\n\n- [x] Explore the sidebar notebooks\n- [ ] Try creating a new note with Ctrl+N\n- [ ] Open the Command Palette with Ctrl+K`,
-    notebook: 'Getting Started',
-    tags: ['welcome', 'docs'],
-    pinned: true,
-    trash: false,
-    updatedAt: Date.now(),
-    rev: 1,
-  },
-  {
-    id: 'getting-started',
-    title: 'Getting Started',
-    content: `# Getting Started with Markdown\n\nWrite effortlessly using standard Markdown syntax.\n\nCheck out our \[[Welcome to NoteNotes Desktop]] for overview.`,
-    notebook: 'Getting Started',
-    tags: ['docs'],
-    pinned: true,
-    trash: false,
-    updatedAt: Date.now(),
-    rev: 1,
-  },
-  {
-    id: 'markdown-guide',
-    title: 'Markdown Guide',
-    content: `# Markdown Syntax Cheatsheet\n\n## Formatting\n- **Bold** (*Italic*)\n- Lists and task checklists\n- \`code snippets\`\n\n- [ ] Review markdown documentation\n- [x] Configure sync target`,
-    notebook: 'Guides',
-    tags: ['markdown', 'guide'],
-    pinned: false,
-    trash: false,
-    updatedAt: Date.now(),
-    rev: 1,
-  },
-];
-
 function migrateInboxNotebookPath(nb?: string): string {
   const trimmed = (nb || '').trim();
   if (!trimmed || trimmed === 'Inbox') return '';
@@ -256,6 +226,39 @@ function writeLastNotebookForProfile(profileId: string, notebookPath: string | n
   }
 }
 
+export function getDescendantFolderIds(
+  activeFolderId: string,
+  folders: string[],
+  notes?: Pick<Note, 'notebook'>[]
+): Set<string> {
+  const normalized = (activeFolderId || '').trim();
+  const result = new Set<string>();
+  if (!normalized) return result;
+  result.add(normalized);
+  const prefix = `${normalized}/`;
+  for (const folder of folders) {
+    if (folder === normalized || folder.startsWith(prefix)) {
+      result.add(folder);
+    }
+  }
+  if (notes) {
+    for (const note of notes) {
+      if (note.notebook && (note.notebook === normalized || note.notebook.startsWith(prefix))) {
+        result.add(note.notebook);
+      }
+    }
+  }
+  return result;
+}
+
+export interface SidebarSummary {
+  activeNotesCount: number;
+  trashCount: number;
+  pinnedCount: number;
+  openTodosCount: number;
+  folderCounts: Record<string, number>;
+}
+
 export function useNotesVault() {
   const [profiles, setProfiles] = useState<VaultProfile[]>(() => listProfiles());
   const [activeProfileId, setActiveProfileIdState] = useState<string>(() => getActiveProfileId());
@@ -280,22 +283,18 @@ export function useNotesVault() {
   const [notes, setNotes] = useState<Note[]>(() =>
     initialCache?.notes && initialCache.notes.length > 0
       ? initialCache.notes.map(n => ({ ...n, notebook: migrateInboxNotebookPath(n.notebook) }))
-      : activeProfileId === DEFAULT_PROFILE_ID
-      ? INITIAL_NOTES
-      : []
+      : getInitialSeedNotesForProfile(activeProfileId)
   );
   const notesRef = useRef<Note[]>(notes);
   notesRef.current = notes;
 
   const [activeNoteId, setActiveNoteIdRaw] = useState<string>(() =>
-    initialCache?.activeNoteId || (activeProfileId === DEFAULT_PROFILE_ID ? 'welcome' : '')
+    initialCache ? (initialCache.activeNoteId ?? '') : getInitialActiveNoteIdForProfile(activeProfileId)
   );
   const [openTabs, setOpenTabs] = useState<string[]>(() =>
-    initialCache?.openTabs && initialCache.openTabs.length > 0
+    initialCache && Array.isArray(initialCache.openTabs)
       ? initialCache.openTabs
-      : activeProfileId === DEFAULT_PROFILE_ID
-      ? ['welcome']
-      : []
+      : getInitialOpenTabsForProfile(activeProfileId)
   );
   const [syncConfig, setSyncConfig] = useState<SyncConfig>(() => ({
     ...DEFAULT_SYNC_CONFIG,
@@ -403,9 +402,7 @@ export function useNotesVault() {
   const [lastSyncCompletedAt, setLastSyncCompletedAt] = useState<number>(() => Date.now());
   const [syncProgress, setSyncProgress] = useState<SyncProgress>(IDLE_SYNC_PROGRESS);
   const [customNotebooks, setCustomNotebooks] = useState<string[]>(
-    () =>
-      initialCache?.customNotebooks ||
-      (activeProfileId === DEFAULT_PROFILE_ID ? ['Getting Started', 'Guides', 'Work/Projects', 'Personal/Journal'] : [])
+    () => initialCache?.customNotebooks || []
   );
   const customNotebooksRef = useRef<string[]>(customNotebooks);
   customNotebooksRef.current = customNotebooks;
@@ -621,21 +618,31 @@ export function useNotesVault() {
     const rawNotes = await tx.store.getAll();
     let loadedAllNotes: Note[];
 
-    if (rawNotes.length === 0 && !vaultInitialized && targetProfile.id === DEFAULT_PROFILE_ID) {
-      const writeTx = database.transaction('notes', 'readwrite');
-      for (const note of INITIAL_NOTES) {
-        await writeTx.store.put(note);
-        versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
+    if (rawNotes.length === 0 && !vaultInitialized && isMainVaultProfile(targetProfile)) {
+      const seedNotes = getInitialSeedNotesForProfile(targetProfile);
+      if (seedNotes.length > 0) {
+        const writeTx = database.transaction('notes', 'readwrite');
+        for (const note of seedNotes) {
+          await writeTx.store.put(note);
+          versionBaselineRef.current.set(note.id, { title: note.title, content: note.content });
+        }
+        await writeTx.done;
       }
-      await writeTx.done;
       await (database as unknown as { put: (store: string, val: unknown, key: string) => Promise<unknown> }).put(
         'config',
         true,
         'vaultInitialized'
       );
-      loadedAllNotes = INITIAL_NOTES;
-      setNotes(INITIAL_NOTES);
+      loadedAllNotes = seedNotes;
+      setNotes(seedNotes);
     } else {
+      if (rawNotes.length === 0 && !vaultInitialized && !isMainVaultProfile(targetProfile)) {
+        await (database as unknown as { put: (store: string, val: unknown, key: string) => Promise<unknown> }).put(
+          'config',
+          true,
+          'vaultInitialized'
+        );
+      }
       const notesToMigrate: Note[] = [];
       loadedAllNotes = rawNotes.map(note => {
         const nextNotebook = migrateInboxNotebookPath(note.notebook);
@@ -662,13 +669,16 @@ export function useNotesVault() {
     // Reconcile active note / open tabs against loaded notes
     const activeLoaded = loadedAllNotes.filter(n => !n.trash);
     const loadedIdSet = new Set(loadedAllNotes.map(n => n.id));
+    const hadExplicitCache = Boolean(readProfileQuickCache(targetProfile.id)?.openTabs);
     setOpenTabs(prevTabs => {
       const valid = prevTabs.filter(id => loadedIdSet.has(id));
       if (valid.length > 0) return valid;
+      if (hadExplicitCache && prevTabs.length === 0) return [];
       return activeLoaded[0] ? [activeLoaded[0].id] : [];
     });
     setActiveNoteIdRaw(prevActive => {
       if (prevActive && loadedIdSet.has(prevActive)) return prevActive;
+      if (hadExplicitCache && prevActive === '') return '';
       return activeLoaded[0]?.id || loadedAllNotes[0]?.id || '';
     });
     setLastNotebookForProfile(readLastNotebookForProfile(targetProfile.id));
@@ -736,7 +746,7 @@ export function useNotesVault() {
         await database.put('config', cleanedNbs, 'customNotebooks');
       }
       setCustomNotebooks(cleanedNbs);
-    } else if (targetProfile.id !== DEFAULT_PROFILE_ID) {
+    } else {
       setCustomNotebooks([]);
     }
 
@@ -1941,9 +1951,17 @@ export function useNotesVault() {
     const targetNotebook = notebook ?? (selectedNotebook || '');
     const now = Date.now();
     const contentHash = await computeNoteContentHash(content);
+    const trimmedTitle = (title || '').trim();
+    const resolvedTitle = !trimmedTitle
+      ? isTodo
+        ? 'Untitled To-do'
+        : 'Untitled Note'
+      : isTodo && title === 'Untitled Note'
+      ? 'Untitled To-do'
+      : title;
     const newNote: Note = {
       id: Math.random().toString(36).substring(2, 11),
-      title: isTodo && title === 'Untitled Note' ? 'Untitled To-do' : title,
+      title: resolvedTitle,
       content,
       contentHash,
       notebook: targetNotebook,
@@ -1964,6 +1982,17 @@ export function useNotesVault() {
     setActiveNoteId(newNote.id);
     if (!openTabs.includes(newNote.id)) {
       setOpenTabs(prev => [...prev, newNote.id]);
+    }
+    const normTitle = resolvedTitle.trim().toLowerCase();
+    if (
+      typeof window !== 'undefined' &&
+      (normTitle === 'untitled note' || (isTodo && normTitle === 'untitled to-do'))
+    ) {
+      window.dispatchEvent(
+        new CustomEvent('notenotes:focus-note-title', {
+          detail: { noteId: newNote.id },
+        })
+      );
     }
     if (syncConfigRef.current.autoBackupDriveEdits) {
       scheduleAutoDriveBackup();
@@ -4437,12 +4466,14 @@ export function useNotesVault() {
     [importCloudDriveDirectory]
   );
 
-  // Derived active note
+  // Derived active note (null when no tab/note is selected)
   const activeNote = useMemo(() => {
-    return notes.find(n => n.id === activeNoteId) || notes[0] || null;
+    if (!activeNoteId) return null;
+    return notes.find(n => n.id === activeNoteId) || null;
   }, [notes, activeNoteId]);
 
   // Notebooks tree list (expands nested paths like Work/Projects -> Work, Work/Projects)
+  const prevNotebooksRef = useRef<string[]>([]);
   const notebooks = useMemo(() => {
     const set = new Set<string>();
     const addWithAncestors = (path: string) => {
@@ -4457,17 +4488,93 @@ export function useNotesVault() {
     notes.forEach(n => {
       if (n.notebook) addWithAncestors(n.notebook);
     });
-    return Array.from(set).sort();
+    const next = Array.from(set).sort();
+    const prev = prevNotebooksRef.current;
+    if (next.length === prev.length && next.every((v, i) => v === prev[i])) {
+      return prev;
+    }
+    prevNotebooksRef.current = next;
+    return next;
   }, [notes, customNotebooks]);
 
-  // Tags list
+  // Tags list (structurally memoized so note body edits don't change array identity)
+  const prevTagsRef = useRef<string[]>([]);
   const tags = useMemo(() => {
     const set = new Set<string>();
     notes.forEach(n => {
       n.tags?.forEach(t => set.add(t));
     });
-    return Array.from(set).sort();
+    const next = Array.from(set).sort();
+    const prev = prevTagsRef.current;
+    if (next.length === prev.length && next.every((v, i) => v === prev[i])) {
+      return prev;
+    }
+    prevTagsRef.current = next;
+    return next;
   }, [notes]);
+
+  // Sidebar folder counts & view counts (single-pass & structurally memoized)
+  const prevSidebarSummaryRef = useRef<SidebarSummary | null>(null);
+  const sidebarSummary = useMemo<SidebarSummary>(() => {
+    let activeNotesCount = 0;
+    let trashCount = 0;
+    let pinnedCount = 0;
+    let openTodosCount = 0;
+    const folderCounts: Record<string, number> = {};
+
+    for (const note of notes) {
+      if (note.trash) {
+        trashCount++;
+        continue;
+      }
+      activeNotesCount++;
+      if (note.pinned) pinnedCount++;
+      if (note.isTodo && !note.todoCompleted) openTodosCount++;
+      if (note.notebook) {
+        const parts = note.notebook.split('/').filter(Boolean);
+        let prefix = '';
+        for (let i = 0; i < parts.length; i++) {
+          prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+          folderCounts[prefix] = (folderCounts[prefix] || 0) + 1;
+        }
+      }
+    }
+
+    const prev = prevSidebarSummaryRef.current;
+    if (
+      prev &&
+      prev.activeNotesCount === activeNotesCount &&
+      prev.trashCount === trashCount &&
+      prev.pinnedCount === pinnedCount &&
+      prev.openTodosCount === openTodosCount
+    ) {
+      const prevKeys = Object.keys(prev.folderCounts);
+      const nextKeys = Object.keys(folderCounts);
+      if (
+        prevKeys.length === nextKeys.length &&
+        nextKeys.every(k => prev.folderCounts[k] === folderCounts[k])
+      ) {
+        return prev;
+      }
+    }
+
+    const nextSummary: SidebarSummary = {
+      activeNotesCount,
+      trashCount,
+      pinnedCount,
+      openTodosCount,
+      folderCounts,
+    };
+    prevSidebarSummaryRef.current = nextSummary;
+    return nextSummary;
+  }, [notes]);
+
+  const trimmedSearchQuery = searchQuery.trim();
+  const activeFolderSubtree = useMemo(() => {
+    if (!selectedNotebook) return null;
+    if (!includeSubnotebooks && !trimmedSearchQuery) return null;
+    return getDescendantFolderIds(selectedNotebook, notebooks);
+  }, [selectedNotebook, includeSubnotebooks, trimmedSearchQuery, notebooks]);
 
   // Filtered & sorted notes list
   const filteredNotes = useMemo(() => {
@@ -4477,14 +4584,14 @@ export function useNotesVault() {
       if (viewFilter === 'pinned' && !n.pinned) return false;
       if (viewFilter === 'todos' && !n.isTodo) return false;
       if (selectedNotebook) {
-        const matchesNotebook = includeSubnotebooks
-          ? n.notebook === selectedNotebook || n.notebook.startsWith(`${selectedNotebook}/`)
+        const matchesNotebook = activeFolderSubtree
+          ? activeFolderSubtree.has(n.notebook)
           : n.notebook === selectedNotebook;
         if (!matchesNotebook) return false;
       }
       if (selectedTag && !n.tags?.includes(selectedTag)) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
+      if (trimmedSearchQuery) {
+        const q = trimmedSearchQuery.toLowerCase();
         return n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q);
       }
       return true;
@@ -4516,7 +4623,15 @@ export function useNotesVault() {
       }
       return (a.updatedAt - b.updatedAt) * dir;
     });
-  }, [notes, viewFilter, selectedNotebook, selectedTag, searchQuery, editorPrefs]);
+  }, [
+    notes,
+    viewFilter,
+    selectedNotebook,
+    activeFolderSubtree,
+    selectedTag,
+    trimmedSearchQuery,
+    editorPrefs,
+  ]);
 
   // Global tasks aggregator (lazy: only computed when Tasks modal is open)
   const allTasks = useMemo(() => {
@@ -4558,22 +4673,39 @@ export function useNotesVault() {
     }
   }, [updateNote]);
 
-  // Outgoing wikilinks and incoming backlinks for active note (lazy & rev-cached)
+  // Outgoing wikilinks and incoming backlinks for active note (lazy, rev-cached & structurally memoized)
+  const prevOutgoingWikilinksRef = useRef<string[]>([]);
   const outgoingWikilinks = useMemo(() => {
-    if (!isInspectorOpen || !activeNote || !activeNote.content.includes('[[')) return [];
-    const matches = activeNote.content.matchAll(/\[\[([^\]]+)\]\]/g);
-    const links = new Set<string>();
-    for (const m of matches) {
-      links.add(m[1]);
+    const next =
+      !isInspectorOpen || !activeNote || !activeNote.content.includes('[[')
+        ? []
+        : Array.from(
+            new Set(
+              Array.from(activeNote.content.matchAll(/\[\[([^\]]+)\]\]/g), m => m[1])
+            )
+          );
+    const prev = prevOutgoingWikilinksRef.current;
+    if (next.length === prev.length && next.every((v, i) => v === prev[i])) {
+      return prev;
     }
-    return Array.from(links);
+    prevOutgoingWikilinksRef.current = next;
+    return next;
   }, [activeNote, isInspectorOpen]);
 
+  const prevIncomingBacklinksRef = useRef<BacklinkInfo[]>([]);
   const incomingBacklinks = useMemo(() => {
-    if (!isInspectorOpen || !activeNote) return [];
+    if (!isInspectorOpen || !activeNote) {
+      if (prevIncomingBacklinksRef.current.length === 0) return prevIncomingBacklinksRef.current;
+      prevIncomingBacklinksRef.current = [];
+      return prevIncomingBacklinksRef.current;
+    }
     const backlinks: BacklinkInfo[] = [];
     const targetTitle = activeNote.title.toLowerCase();
-    if (!targetTitle) return [];
+    if (!targetTitle) {
+      if (prevIncomingBacklinksRef.current.length === 0) return prevIncomingBacklinksRef.current;
+      prevIncomingBacklinksRef.current = [];
+      return prevIncomingBacklinksRef.current;
+    }
     const linkCache = wikilinkCacheRef.current;
 
     for (const note of notes) {
@@ -4602,9 +4734,23 @@ export function useNotesVault() {
         });
       }
     }
+    const prev = prevIncomingBacklinksRef.current;
+    if (
+      backlinks.length === prev.length &&
+      backlinks.every(
+        (b, i) =>
+          b.sourceNoteId === prev[i].sourceNoteId &&
+          b.sourceTitle === prev[i].sourceTitle &&
+          b.snippet === prev[i].snippet
+      )
+    ) {
+      return prev;
+    }
+    prevIncomingBacklinksRef.current = backlinks;
     return backlinks;
   }, [activeNote, notes, isInspectorOpen]);
 
+  const prevDriveBackupStatusRef = useRef<DriveBackupStatus | null>(null);
   const driveBackupStatus = useMemo<DriveBackupStatus>(() => {
     const activeNotes = notes.filter(
       n => !n.trash && !/(^|\/)\.[^/]+(\/|$)/i.test((n.notebook || '').replace(/\\/g, '/').trim())
@@ -4614,66 +4760,73 @@ export function useNotesVault() {
     ).length;
     const hasAnyBackup = activeNotes.some(n => Boolean(n.driveBackupFileId));
 
+    let nextStatus: DriveBackupStatus;
     if (isBackingUpDrive) {
       const count = pendingCount > 0 ? pendingCount : 1;
-      return {
+      nextStatus = {
         state: 'backing-up',
         pendingCount,
         label: `Backing up ${count} note${count === 1 ? '' : 's'}...`,
         lastRunAt: lastDriveBackupAt ?? undefined,
       };
-    }
-
-    if (syncPaused) {
-      return {
+    } else if (syncPaused) {
+      nextStatus = {
         state: 'paused',
         pendingCount,
         label: pendingCount > 0 ? `Sync Paused (${pendingCount} local)` : 'Sync Paused',
         lastRunAt: lastDriveBackupAt ?? undefined,
       };
-    }
-
-    if (driveSessionExpired) {
-      return {
+    } else if (driveSessionExpired) {
+      nextStatus = {
         state: 'error',
         pendingCount,
         label: 'Drive session expired — reconnect',
         lastRunAt: lastDriveBackupAt ?? undefined,
       };
-    }
-
-    if (driveBackupError) {
-      return {
+    } else if (driveBackupError) {
+      nextStatus = {
         state: 'error',
         pendingCount,
         label: 'Drive Backup: Attention needed',
         lastRunAt: lastDriveBackupAt ?? undefined,
       };
-    }
-
-    if (hasAnyBackup || syncConfig.autoBackupDriveEdits || syncConfig.driveBackupFolderId || lastDriveBackupAt) {
+    } else if (hasAnyBackup || syncConfig.autoBackupDriveEdits || syncConfig.driveBackupFolderId || lastDriveBackupAt) {
       if (pendingCount === 0) {
-        return {
+        nextStatus = {
           state: 'up-to-date',
           pendingCount: 0,
           label: 'Drive Backup: Up to date',
           lastRunAt: lastDriveBackupAt ?? undefined,
         };
+      } else {
+        nextStatus = {
+          state: 'pending',
+          pendingCount,
+          label: `Drive Backup: ${pendingCount} pending`,
+          lastRunAt: lastDriveBackupAt ?? undefined,
+        };
       }
-      return {
-        state: 'pending',
+    } else {
+      nextStatus = {
+        state: 'idle',
         pendingCount,
-        label: `Drive Backup: ${pendingCount} pending`,
-        lastRunAt: lastDriveBackupAt ?? undefined,
+        label: `Drive Backup (${activeProfile.slug}): Ready`,
       };
     }
 
-    return {
-      state: 'idle',
-      pendingCount,
-      label: `Drive Backup (${activeProfile.slug}): Ready`,
-    };
-  }, [notes, isBackingUpDrive, syncPaused, driveBackupError, syncConfig.autoBackupDriveEdits, syncConfig.driveBackupFolderId, lastDriveBackupAt, activeProfile.slug]);
+    const prev = prevDriveBackupStatusRef.current;
+    if (
+      prev &&
+      prev.state === nextStatus.state &&
+      prev.pendingCount === nextStatus.pendingCount &&
+      prev.label === nextStatus.label &&
+      prev.lastRunAt === nextStatus.lastRunAt
+    ) {
+      return prev;
+    }
+    prevDriveBackupStatusRef.current = nextStatus;
+    return nextStatus;
+  }, [notes, isBackingUpDrive, syncPaused, driveSessionExpired, driveBackupError, syncConfig.autoBackupDriveEdits, syncConfig.driveBackupFolderId, lastDriveBackupAt, activeProfile.slug]);
 
   const flushAndClearTimersForProfileSwitch = useCallback(async () => {
     if (typeof window !== 'undefined') {
@@ -4786,11 +4939,15 @@ export function useNotesVault() {
         notesRef.current = migratedCached;
         setNotes(migratedCached);
         setOpenTabs(
-          cachedTabs.length > 0
-            ? cachedTabs
+          Array.isArray(cachedTarget.openTabs)
+            ? cachedTarget.openTabs
             : [migratedCached[0].id]
         );
-        setActiveNoteIdRaw(cachedTarget.activeNoteId || migratedCached[0].id);
+        setActiveNoteIdRaw(
+          typeof cachedTarget.activeNoteId === 'string'
+            ? cachedTarget.activeNoteId
+            : migratedCached[0].id
+        );
         setCustomNotebooks(cachedTarget.customNotebooks || []);
         setEditorPrefs(
           cachedTarget.editorPrefs
@@ -5316,6 +5473,7 @@ export function useNotesVault() {
     dismissSyncProgress,
     notebooks,
     tags,
+    sidebarSummary,
     filteredNotes,
     selectedNotebook,
     setSelectedNotebook,

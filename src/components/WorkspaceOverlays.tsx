@@ -145,7 +145,6 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
           vault.setViewFilter('all');
           vault.setSelectedNotebook(null);
         }}
-        onCreateSummaryNote={vault.createNote}
       />
       <JoplinOptionsModal
         isOpen={vault.isOptionsModalOpen}

@@ -95,6 +95,7 @@ import {
   isSupportedImageFile,
   saveImageBlob,
 } from '../services/storage/imageStore';
+import { isDefaultUntitledTitle } from '../utils/noteTitle';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -957,7 +958,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           : bodyInputRef.current;
       bodyInputRef.current = currentBody;
       const trimmedBody = currentBody.trimEnd();
-      const trimmedTitle = titleInput.trim();
+      const rawTrimmedTitle = titleInput.trim();
+      const trimmedTitle = isDefaultUntitledTitle(rawTrimmedTitle) ? '' : rawTrimmedTitle;
       if (!trimmedBody && !trimmedTitle) {
         setErrorFeedback('Type a quick note or title first.');
         setCmSeedBody(bodyInputRef.current);
@@ -1833,10 +1835,30 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           <input
             type="text"
             value={titleInput}
+            onFocus={() => {
+              if (titleInput && isDefaultUntitledTitle(titleInput)) {
+                setTitleInput('');
+              }
+            }}
             onChange={e => {
               setTitleInput(e.target.value);
             }}
+            onBlur={() => {
+              if (titleInput && isDefaultUntitledTitle(titleInput)) {
+                setTitleInput('');
+              }
+            }}
             onKeyDown={e => {
+              if (
+                titleInput.length > 0 &&
+                isDefaultUntitledTitle(titleInput) &&
+                e.key.length === 1 &&
+                !e.ctrlKey &&
+                !e.metaKey &&
+                !e.altKey
+              ) {
+                setTitleInput('');
+              }
               if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
                 e.preventDefault();
                 void handleSave(e.shiftKey ? 'new' : 'close');
@@ -1849,7 +1871,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 handleCloseWindow();
               }
             }}
-            placeholder={`Title (auto: Quick Note — ${formatQuickDateTime(Date.now())})`}
+            placeholder={`Untitled Note (auto: Quick Note — ${formatQuickDateTime(Date.now())})`}
+            aria-label="Quick note title"
             className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
           />
         ) : resolvedAppendTarget ? (

@@ -1,7 +1,10 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { QuickNoteMiniWindow } from './components/QuickNoteMiniWindow.tsx';
+import { applyLowPerformanceModeRootClass } from './services/performanceMode.ts';
 import './index.css';
+
+applyLowPerformanceModeRootClass();
 
 const isQuickNoteMode =
   typeof window !== 'undefined' &&

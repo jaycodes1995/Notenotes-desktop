@@ -54,7 +54,11 @@ function isSafeRepoRelativeFile(relPath: unknown): relPath is string {
   return true;
 }
 
-async function fetchTextBounded(url: string, acceptJson = false): Promise<string> {
+async function fetchTextBounded(
+  url: string,
+  acceptJson = false,
+  allowNotFound = false
+): Promise<string | null> {
   if (!isAllowedGitHubUrl(url)) {
     throw new Error('Blocked non-GitHub plugin registry URL.');
   }
@@ -67,7 +71,11 @@ async function fetchTextBounded(url: string, acceptJson = false): Promise<string
         ? { Accept: 'application/vnd.github+json' }
         : { Accept: 'text/plain, application/json, */*' },
     });
+    if (res.status === 404 && allowNotFound) {
+      return null;
+    }
     if (!res.ok) {
+      if (allowNotFound) return null;
       throw new Error(`HTTP ${res.status}`);
     }
     const contentLength = Number(res.headers.get('content-length') || 0);
@@ -172,7 +180,10 @@ function inferCategory(rawCategory: unknown, topics?: unknown): string {
 
 async function fetchCuratedRegistry(): Promise<CommunityRegistryPlugin[]> {
   try {
-    const raw = await fetchTextBounded(CURATED_COMMUNITY_REGISTRY_URL, false);
+    const raw = await fetchTextBounded(CURATED_COMMUNITY_REGISTRY_URL, false, true);
+    if (!raw || !raw.trim()) {
+      return [];
+    }
     const parsed = JSON.parse(raw) as unknown;
     const list = Array.isArray(parsed)
       ? parsed
@@ -265,6 +276,7 @@ async function fetchGitHubTopicPlugins(): Promise<{
 }> {
   try {
     const raw = await fetchTextBounded(GITHUB_TOPIC_SEARCH_URL, true);
+    if (!raw) return { entries: [] };
     const parsed = JSON.parse(raw) as { items?: GitHubRepoSearchItem[] };
     const repos = Array.isArray(parsed.items) ? parsed.items : [];
 
@@ -281,7 +293,8 @@ async function fetchGitHubTopicPlugins(): Promise<{
 
           const manifestUrl = buildRawUrl(fullName, branch, 'manifest.json');
           try {
-            const manifestRaw = await fetchTextBounded(manifestUrl, false);
+            const manifestRaw = await fetchTextBounded(manifestUrl, false, true);
+            if (!manifestRaw) return null;
             const manifestParsed = JSON.parse(manifestRaw) as Partial<PluginManifest>;
             if (!manifestParsed || typeof manifestParsed !== 'object') return null;
 
@@ -429,7 +442,8 @@ async function fetchLatestReleaseAssets(
   const assetMap = new Map<string, string>();
   try {
     const url = `https://api.github.com/repos/${repoFullName}/releases/latest`;
-    const raw = await fetchTextBounded(url, true);
+    const raw = await fetchTextBounded(url, true, true);
+    if (!raw) return assetMap;
     const parsed = JSON.parse(raw) as { assets?: GitHubReleaseAsset[] };
     const assets = Array.isArray(parsed.assets) ? parsed.assets : [];
     for (const asset of assets) {
@@ -471,14 +485,27 @@ export async function installOrUpdateRegistryPlugin(
 
   if (entry.manifestUrl) {
     try {
-      const mRaw = await fetchTextBounded(entry.manifestUrl, false);
-      manifestObj = { ...manifestObj, ...(JSON.parse(mRaw) as Partial<PluginManifest>) };
+      const mRaw = await fetchTextBounded(entry.manifestUrl, false, true);
+      if (mRaw) {
+        manifestObj = { ...manifestObj, ...(JSON.parse(mRaw) as Partial<PluginManifest>) };
+      } else {
+        const assets = await getReleaseAssets();
+        const assetManifestUrl = assets.get('manifest.json');
+        if (assetManifestUrl) {
+          const assetRaw = await fetchTextBounded(assetManifestUrl, false, true);
+          if (assetRaw) {
+            manifestObj = { ...manifestObj, ...(JSON.parse(assetRaw) as Partial<PluginManifest>) };
+          }
+        }
+      }
     } catch {
       const assets = await getReleaseAssets();
       const assetManifestUrl = assets.get('manifest.json');
       if (assetManifestUrl) {
-        const mRaw = await fetchTextBounded(assetManifestUrl, false);
-        manifestObj = { ...manifestObj, ...(JSON.parse(mRaw) as Partial<PluginManifest>) };
+        const mRaw = await fetchTextBounded(assetManifestUrl, false, true);
+        if (mRaw) {
+          manifestObj = { ...manifestObj, ...(JSON.parse(mRaw) as Partial<PluginManifest>) };
+        }
       }
     }
   }
@@ -500,12 +527,21 @@ export async function installOrUpdateRegistryPlugin(
 
   if (candidateMainUrl) {
     try {
-      code = await fetchTextBounded(candidateMainUrl, false);
+      const fetched = await fetchTextBounded(candidateMainUrl, false, true);
+      if (fetched !== null) {
+        code = fetched;
+      } else {
+        const assets = await getReleaseAssets();
+        const assetMainUrl = assets.get(mainFile.toLowerCase()) || assets.get('main.js');
+        if (assetMainUrl) {
+          code = (await fetchTextBounded(assetMainUrl, false, true)) ?? undefined;
+        }
+      }
     } catch {
       const assets = await getReleaseAssets();
       const assetMainUrl = assets.get(mainFile.toLowerCase()) || assets.get('main.js');
       if (assetMainUrl) {
-        code = await fetchTextBounded(assetMainUrl, false);
+        code = (await fetchTextBounded(assetMainUrl, false, true)) ?? undefined;
       }
     }
   }
@@ -516,12 +552,21 @@ export async function installOrUpdateRegistryPlugin(
     (entry.repoFullName ? buildRawUrl(entry.repoFullName, branch, cssFile) : undefined);
   if (candidateCssUrl) {
     try {
-      css = await fetchTextBounded(candidateCssUrl, false);
+      const fetchedCss = await fetchTextBounded(candidateCssUrl, false, true);
+      if (fetchedCss !== null) {
+        css = fetchedCss;
+      } else {
+        const assets = await getReleaseAssets();
+        const assetCssUrl = assets.get(cssFile.toLowerCase()) || assets.get('styles.css');
+        if (assetCssUrl) {
+          css = (await fetchTextBounded(assetCssUrl, false, true)) ?? undefined;
+        }
+      }
     } catch {
       const assets = await getReleaseAssets();
       const assetCssUrl = assets.get(cssFile.toLowerCase()) || assets.get('styles.css');
       if (assetCssUrl) {
-        css = await fetchTextBounded(assetCssUrl, false);
+        css = (await fetchTextBounded(assetCssUrl, false, true)) ?? undefined;
       }
     }
   }

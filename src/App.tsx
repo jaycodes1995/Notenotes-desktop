@@ -1,7 +1,8 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { useNotesVault } from './hooks/useNotesVault';
 import { usePaneWidths } from './hooks/usePaneWidths';
 import { useWorkspaceEffects } from './hooks/useWorkspaceEffects';
+import { useLowPerformanceMode } from './services/performanceMode';
 import { Sidebar } from './components/Sidebar';
 import { EditorArea } from './components/EditorArea';
 import { Inspector } from './components/Inspector';
@@ -10,6 +11,7 @@ import { WorkspaceOverlays } from './components/WorkspaceOverlays';
 
 export default function App() {
   const vault = useNotesVault();
+  const [lowPerformanceMode] = useLowPerformanceMode();
   const {
     widths, setSidebarWidth, setNoteListWidth, setInspectorWidth, setSplitRatio,
     resetSidebarWidth, resetNoteListWidth, resetInspectorWidth, resetSplitRatio,
@@ -28,31 +30,81 @@ export default function App() {
     nonce: number;
   } | null>(null);
 
+  const {
+    setIsSidebarOpen,
+    setIsNoteListOpen,
+    setIsInspectorOpen,
+    createNote,
+    setIsTaskModalOpen,
+    setIsStatsModalOpen,
+    setIsCommandPaletteOpen,
+    triggerSync,
+    setIsProfileModalOpen,
+    moveNotesBatch,
+  } = vault;
+
+  const handleToggleSidebar = useCallback(() => setIsSidebarOpen(prev => !prev), [setIsSidebarOpen]);
+  const handleToggleNoteList = useCallback(() => setIsNoteListOpen(prev => !prev), [setIsNoteListOpen]);
+  const handleToggleInspector = useCallback(() => setIsInspectorOpen(prev => !prev), [setIsInspectorOpen]);
+  const handleCloseInspector = useCallback(() => setIsInspectorOpen(false), [setIsInspectorOpen]);
+  const handleCreateNote = useCallback(
+    (isTodo?: boolean) => createNote(undefined, undefined, '', Boolean(isTodo)),
+    [createNote]
+  );
+  const handleOpenTaskModal = useCallback(() => setIsTaskModalOpen(true), [setIsTaskModalOpen]);
+  const handleOpenStatsModal = useCallback(() => setIsStatsModalOpen(true), [setIsStatsModalOpen]);
+  const handleOpenCommandPalette = useCallback(() => setIsCommandPaletteOpen(true), [setIsCommandPaletteOpen]);
+  const handleTriggerSync = useCallback(() => {
+    void triggerSync();
+  }, [triggerSync]);
+  const handleOpenProfileModal = useCallback(() => setIsProfileModalOpen(true), [setIsProfileModalOpen]);
+  const handleMoveNotesToFolder = useCallback(
+    async (ids: string[], target: string) => {
+      const moved = await moveNotesBatch(ids, target);
+      if (moved > 0) setSelectedNoteIds([]);
+      return moved;
+    },
+    [moveNotesBatch, setSelectedNoteIds]
+  );
+  const handleJumpToHeading = useCallback(
+    (text: string, lineIndex: number) => setJumpToHeadingRequest({ text, lineIndex, nonce: Date.now() }),
+    []
+  );
+  const handleRunPluginAction = useCallback(
+    (key: string) => {
+      void runPluginEditorAction(key);
+    },
+    [runPluginEditorAction]
+  );
+  const handleRunPluginTransformer = useCallback(
+    (key: string, mode: 'apply' | 'export') => {
+      void runPluginNoteTransformer(key, mode);
+    },
+    [runPluginNoteTransformer]
+  );
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 font-sans">
+    <div className={`flex h-screen w-screen overflow-hidden bg-zinc-950 font-sans${lowPerformanceMode ? ' low-perf-mode' : ''}`}>
       <Sidebar
-        isOpen={vault.isSidebarOpen} onToggleOpen={() => vault.setIsSidebarOpen(!vault.isSidebarOpen)}
+        isOpen={vault.isSidebarOpen} onToggleOpen={handleToggleSidebar}
         notebooks={vault.notebooks} tags={vault.tags} selectedNotebook={vault.selectedNotebook}
         setSelectedNotebook={vault.setSelectedNotebook} selectedTag={vault.setSelectedTag} selectedTagValue={vault.selectedTag}
         viewFilter={vault.viewFilter} setViewFilter={vault.setViewFilter}
-        onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
+        onCreateNote={handleCreateNote}
         onCreateNotebook={vault.createNotebook} onRenameNotebook={vault.renameNotebook} onDeleteNotebook={vault.deleteNotebook}
         onEmptyTrash={vault.emptyTrash} onImportMarkdownFiles={vault.importMarkdownFiles}
-        onOpenTaskModal={() => vault.setIsTaskModalOpen(true)}
-        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)} onOpenOptionsModal={vault.openOptionsModal}
-        onOpenCommandPalette={() => vault.setIsCommandPaletteOpen(true)}
-        onTriggerSync={() => void vault.triggerSync()} isSyncing={vault.isSyncing} syncProgress={vault.syncProgress}
+        onOpenTaskModal={handleOpenTaskModal}
+        onOpenStatsModal={handleOpenStatsModal} onOpenOptionsModal={vault.openOptionsModal}
+        onOpenCommandPalette={handleOpenCommandPalette}
+        onTriggerSync={handleTriggerSync} isSyncing={vault.isSyncing} syncProgress={vault.syncProgress}
         onDismissSyncProgress={vault.dismissSyncProgress} driveBackupStatus={vault.driveBackupStatus} syncConfig={vault.syncConfig}
-        syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused} shortcuts={vault.shortcuts} notes={vault.notes}
+        syncPaused={vault.syncPaused} onToggleSyncPaused={vault.toggleSyncPaused} shortcuts={vault.shortcuts}
+        sidebarSummary={vault.sidebarSummary}
         profiles={vault.profiles} activeProfile={vault.activeProfile} onSelectProfile={handleSidebarSelectProfile}
         activeTheme={vault.editorPrefs.theme || 'dark'}
-        onOpenProfileModal={() => vault.setIsProfileModalOpen(true)} onOpenQuickNote={handleOpenQuickNote}
+        onOpenProfileModal={handleOpenProfileModal} onOpenQuickNote={handleOpenQuickNote}
         nextAutoSyncAt={vault.nextAutoSyncAt} lastNotebookPath={vault.lastNotebookForProfile} width={widths.sidebarWidth}
-        onMoveNotesToFolder={async (ids, target) => {
-          const moved = await vault.moveNotesBatch(ids, target);
-          if (moved > 0) setSelectedNoteIds([]);
-          return moved;
-        }}
+        onMoveNotesToFolder={handleMoveNotesToFolder}
       />
       {vault.isSidebarOpen && (
         <ResizeHandle
@@ -69,17 +121,17 @@ export default function App() {
         includeSubnotebooks={vault.includeSubnotebooks} setIncludeSubnotebooks={vault.setIncludeSubnotebooks}
         activeNote={vault.activeNote} activeNoteId={vault.activeNoteId} setActiveNoteId={vault.setActiveNoteId}
         openTabs={vault.openTabs} setOpenTabs={vault.setOpenTabs}
-        onCreateNote={(isTodo) => vault.createNote(undefined, undefined, '', Boolean(isTodo))}
+        onCreateNote={handleCreateNote}
         onUpdateNote={vault.updateNote} onDeleteNote={vault.deleteNote} onRestoreNote={vault.restoreNote}
         onEmptyTrash={vault.emptyTrash} onTogglePin={vault.togglePin} onToggleTodoType={vault.toggleTodoType}
         onToggleTodoCompleted={vault.toggleTodoCompleted} onToggleLock={vault.toggleLockNote}
         onDuplicateNote={vault.duplicateNote} onExportMarkdown={vault.exportSingleNoteMarkdown}
         onExportHtml={vault.exportSingleNoteHtml} onSelectNoteByTitle={handleSelectNoteByTitle}
         searchQuery={vault.searchQuery} setSearchQuery={vault.setSearchQuery}
-        isNoteListOpen={vault.isNoteListOpen} onToggleNoteList={() => vault.setIsNoteListOpen(!vault.isNoteListOpen)}
-        onToggleSidebar={() => vault.setIsSidebarOpen(!vault.isSidebarOpen)}
-        isInspectorOpen={vault.isInspectorOpen} onToggleInspector={() => vault.setIsInspectorOpen(!vault.isInspectorOpen)}
-        onToggleTask={vault.toggleTaskInNote} onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
+        isNoteListOpen={vault.isNoteListOpen} onToggleNoteList={handleToggleNoteList}
+        onToggleSidebar={handleToggleSidebar}
+        isInspectorOpen={vault.isInspectorOpen} onToggleInspector={handleToggleInspector}
+        onToggleTask={vault.toggleTaskInNote} onOpenStatsModal={handleOpenStatsModal}
         onOpenOptionsModal={vault.openOptionsModal}
         onOpenNoteProperties={() => vault.setIsNotePropertiesOpen(true)} onOpenHistoryDrawer={() => vault.setIsHistoryDrawerOpen(true)}
         onFlushVersionSnapshot={vault.flushEditSnapshotIfDirty} driveBackupStatus={vault.driveBackupStatus}
@@ -102,8 +154,9 @@ export default function App() {
         selectedNoteIds={selectedNoteIds}
         onChangeSelectedNoteIds={setSelectedNoteIds}
         onOpenNoteMover={openNoteMover}
-        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
-        onRunPluginNoteTransformer={(key, mode) => void runPluginNoteTransformer(key, mode)}
+        onRunPluginEditorAction={handleRunPluginAction}
+        onRunPluginNoteTransformer={handleRunPluginTransformer}
+        lowPerformanceMode={lowPerformanceMode}
       />
       {vault.isInspectorOpen && vault.activeNote && (
         <ResizeHandle
@@ -115,12 +168,13 @@ export default function App() {
         />
       )}
       <Inspector
-        isOpen={vault.isInspectorOpen} onToggleOpen={() => vault.setIsInspectorOpen(false)}
+        isOpen={vault.isInspectorOpen} onToggleOpen={handleCloseInspector}
         activeNote={vault.activeNote} outgoingWikilinks={vault.outgoingWikilinks}
         incomingBacklinks={vault.incomingBacklinks} onSelectNoteByTitle={handleSelectNoteByTitle}
-        onJumpToHeading={(text, lineIndex) => setJumpToHeadingRequest({ text, lineIndex, nonce: Date.now() })}
-        onOpenStatsModal={() => vault.setIsStatsModalOpen(true)}
-        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
+        onJumpToHeading={handleJumpToHeading}
+        onOpenStatsModal={handleOpenStatsModal}
+        onRunPluginEditorAction={handleRunPluginAction}
+        lowPerformanceMode={lowPerformanceMode}
         width={widths.inspectorWidth}
       />
       <WorkspaceOverlays
@@ -131,8 +185,8 @@ export default function App() {
         noteMoverTargetIds={noteMoverTargetIds}
         onOpenNoteMover={openNoteMover}
         onCloseNoteMover={closeNoteMover}
-        onRunPluginEditorAction={key => void runPluginEditorAction(key)}
-        onRunPluginNoteTransformer={(key, mode) => void runPluginNoteTransformer(key, mode)}
+        onRunPluginEditorAction={handleRunPluginAction}
+        onRunPluginNoteTransformer={handleRunPluginTransformer}
       />
     </div>
   );

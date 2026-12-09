@@ -42,6 +42,7 @@ import {
 } from '../types/note';
 import { resolveProfileColorStyles } from '../services/profileManager';
 import { getEffectiveSyncMode, isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
+import type { SidebarSummary } from '../hooks/useNotesVault';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
 
 interface SidebarProps {
@@ -74,7 +75,8 @@ interface SidebarProps {
   syncPaused?: boolean;
   onToggleSyncPaused?: () => void;
   shortcuts: ShortcutMap;
-  notes: Note[];
+  notes?: Note[];
+  sidebarSummary?: SidebarSummary;
   profiles?: VaultProfile[];
   activeProfile?: VaultProfile;
   activeTheme?: AppThemePreset;
@@ -135,15 +137,25 @@ function getNotebookAncestorChain(notebookPath?: string | null): Set<string> {
   return next;
 }
 
-function buildNotebookTree(notebooks: string[], notes: Note[]): NotebookTreeNode[] {
+function buildNotebookTree(
+  notebooks: string[],
+  notes: Note[] = [],
+  folderCounts?: Record<string, number>
+): NotebookTreeNode[] {
   const countsByPath = new Map<string, number>();
-  for (const note of notes) {
-    if (note.trash || !note.notebook) continue;
-    const parts = note.notebook.split('/').filter(Boolean);
-    let prefix = '';
-    for (let i = 0; i < parts.length; i++) {
-      prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
-      countsByPath.set(prefix, (countsByPath.get(prefix) || 0) + 1);
+  if (folderCounts) {
+    for (const [k, v] of Object.entries(folderCounts)) {
+      countsByPath.set(k, v);
+    }
+  } else {
+    for (const note of notes) {
+      if (note.trash || !note.notebook) continue;
+      const parts = note.notebook.split('/').filter(Boolean);
+      let prefix = '';
+      for (let i = 0; i < parts.length; i++) {
+        prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+        countsByPath.set(prefix, (countsByPath.get(prefix) || 0) + 1);
+      }
     }
   }
 
@@ -181,7 +193,7 @@ function buildNotebookTree(notebooks: string[], notes: Note[]): NotebookTreeNode
   return rootNodes;
 }
 
-export const Sidebar: React.FC<SidebarProps> = ({
+export const Sidebar: React.FC<SidebarProps> = React.memo(({
   isOpen,
   onToggleOpen,
   notebooks,
@@ -210,7 +222,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   syncPaused = false,
   onToggleSyncPaused,
   shortcuts,
-  notes,
+  notes = [],
+  sidebarSummary,
   profiles = [],
   activeProfile,
   activeTheme = 'dark',
@@ -250,8 +263,29 @@ export const Sidebar: React.FC<SidebarProps> = ({
     setExpandedNotebooks(getNotebookAncestorChain(lastNotebookPath));
   }, [activeProfile?.id, lastNotebookPath]);
 
-  const notebookTree = useMemo(() => buildNotebookTree(notebooks, notes), [notebooks, notes]);
-  const activeNotesCount = useMemo(() => notes.filter(n => !n.trash).length, [notes]);
+  const folderCounts = sidebarSummary?.folderCounts;
+  const notebookTree = useMemo(
+    () => buildNotebookTree(notebooks, folderCounts ? undefined : notes, folderCounts),
+    [notebooks, folderCounts, notes]
+  );
+  const derivedCounts = useMemo(() => {
+    if (sidebarSummary) return sidebarSummary;
+    let activeNotesCount = 0;
+    let trashCount = 0;
+    let pinnedCount = 0;
+    let openTodosCount = 0;
+    for (const n of notes) {
+      if (n.trash) {
+        trashCount++;
+      } else {
+        activeNotesCount++;
+        if (n.pinned) pinnedCount++;
+        if (n.isTodo && !n.todoCompleted) openTodosCount++;
+      }
+    }
+    return { activeNotesCount, trashCount, pinnedCount, openTodosCount };
+  }, [sidebarSummary, notes]);
+  const activeNotesCount = derivedCounts.activeNotesCount;
   const activeColorStyles = resolveProfileColorStyles(activeProfile?.color, activeTheme);
 
   // Live sync status indicator dot derived from active sync / backup state
@@ -414,9 +448,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   }
 
-  const trashCount = notes.filter(n => n.trash).length;
-  const pinnedCount = notes.filter(n => n.pinned && !n.trash).length;
-  const openTodosCount = notes.filter(n => n.isTodo && !n.todoCompleted && !n.trash).length;
+  const { trashCount, pinnedCount, openTodosCount } = derivedCounts;
 
   const isExpanded = (path: string) => expandedNotebooks.has(path);
 
@@ -838,7 +870,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <div className="flex items-center gap-2">
               <FileText size={15} /> All Notes
             </div>
-            <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{notes.filter(n => !n.trash).length}</span>
+            <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500">{activeNotesCount}</span>
           </button>
 
           <button
@@ -1100,5 +1132,5 @@ export const Sidebar: React.FC<SidebarProps> = ({
     </div>
     </>
   );
-};
+});
 

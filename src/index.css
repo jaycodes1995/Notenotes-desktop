@@ -623,6 +623,15 @@ body.is-electron *,
   pointer-events: none;
 }
 
+.cm-nn-th .cm-nn-table-cell:empty::before {
+  color: #a1a1aa;
+  font-weight: 500;
+}
+
+.cm-nn-th .cm-nn-table-cell:focus:empty::before {
+  color: #71717a;
+}
+
 .cm-nn-table-grid-pill {
   display: inline-flex;
   align-items: center;
@@ -1080,6 +1089,10 @@ body.is-electron *,
 [data-theme="light"] .cm-nn-th,
 [data-theme="light"] .cm-nn-td {
   border-color: var(--nn-border);
+}
+
+[data-theme="light"] .cm-nn-th .cm-nn-table-cell:empty::before {
+  color: var(--nn-text-subtle);
 }
 
 [data-theme="light"] .cm-nn-image-card {
@@ -1566,5 +1579,30 @@ body.is-electron *,
 
 [data-theme="light"] .markdown-preview tbody tr:nth-child(even) td {
   background-color: var(--nn-bg-surface);
+}
+
+/* ==========================================================================
+   Low-Performance / Lightweight Mode (.low-perf-mode)
+   Disables GPU-heavy backdrop-blur filters, box-shadows, and transitions/animations
+   ========================================================================== */
+html.low-perf-mode *,
+html.low-perf-mode *::before,
+html.low-perf-mode *::after,
+.low-perf-mode *,
+.low-perf-mode *::before,
+.low-perf-mode *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  transition-property: none !important;
+  transition-duration: 0s !important;
+  animation-duration: 0s !important;
+  animation-name: none !important;
+}
+
+html.low-perf-mode .cm-nn-table-cell:focus,
+.low-perf-mode .cm-nn-table-cell:focus {
+  outline: 1.5px solid rgba(34, 211, 238, 0.6) !important;
+  outline-offset: -1.5px;
 }
 

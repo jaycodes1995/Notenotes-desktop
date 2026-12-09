@@ -30,6 +30,7 @@ import {
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
 import { pluginManager, usePluginRuntime } from '../services/plugins/pluginManager';
+import { markEditorActivity } from '../services/performanceMode';
 
 const MD_SHORTCUT_TO_CMD: [ShortcutActionId, RichMarkdownCommand][] = [
   ['md.bold', 'bold'],
@@ -75,7 +76,7 @@ export interface MarkdownEditorProps {
   onTriggerActionById: (id: ShortcutActionId) => void;
 }
 
-export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
+export const MarkdownEditor: React.FC<MarkdownEditorProps> = React.memo(({
   noteId,
   value,
   locked,
@@ -220,12 +221,13 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const handleCmChange = useCallback(
     (nextVal: string) => {
       draftRef.current = nextVal;
+      markEditorActivity();
       if (debounceTimerRef.current) {
         clearTimeout(debounceTimerRef.current);
       }
       debounceTimerRef.current = setTimeout(() => {
         flushChanges();
-      }, 1000);
+      }, 400);
     },
     [flushChanges]
   );
@@ -779,4 +781,4 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
       />
     </div>
   );
-};
+});

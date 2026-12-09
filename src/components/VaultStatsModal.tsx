@@ -4,14 +4,12 @@ import {
   BarChart3,
   FileText,
   Folder,
-  Hash,
   CheckSquare,
-  Clock,
-  Copy,
-  Check,
-  Plus,
   Search,
   CopyCheck,
+  HardDrive,
+  Type,
+  Pin,
 } from 'lucide-react';
 import { Note, SyncConfig } from '../types/note';
 import { DuplicateScannerPanel } from './DuplicateScannerPanel';
@@ -26,7 +24,6 @@ interface VaultStatsModalProps {
   onSelectNote: (id: string) => void;
   onSelectNotebook: (notebook: string) => void;
   onSelectTag: (tag: string) => void;
-  onCreateSummaryNote: (title: string, notebook: string, content: string) => Promise<Note>;
   onTrashNotesBatch: (ids: string[]) => Promise<void>;
   onMergeDuplicateNotes: (keepId: string, trashIds: string[], mergedUpdates: Partial<Note>) => Promise<void>;
 }
@@ -36,13 +33,8 @@ type StatsTab = 'overview' | 'structure' | 'notes' | 'duplicates';
 interface NoteMetrics {
   note: Note;
   words: number;
-  chars: number;
-  lines: number;
-  headings: number;
   tasksTotal: number;
   tasksDone: number;
-  codeBlocks: number;
-  externalUrls: number;
   bytes: number;
 }
 
@@ -64,6 +56,41 @@ function formatTimestamp(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
+function countMarkdownTables(text: string): number {
+  if (!text || !text.includes('|')) return 0;
+  const lines = text.split('\n');
+  let tables = 0;
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (
+      !inFence &&
+      i + 1 < lines.length &&
+      /(^|[^\\])\|/.test(trimmed) &&
+      !trimmed.startsWith('>') &&
+      !/^#{1,6}\s/.test(trimmed)
+    ) {
+      const nextTrimmed = lines[i + 1].trim();
+      if (nextTrimmed.includes('|')) {
+        const stripped = nextTrimmed.replace(/^\|/, '').replace(/\|$/, '');
+        const cells = stripped.split('|');
+        if (cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c.trim()))) {
+          tables++;
+          i++;
+          while (i + 1 < lines.length && /(^|[^\\])\|/.test(lines[i + 1].trim())) {
+            i++;
+          }
+        }
+      }
+    }
+  }
+  return tables;
+}
+
 export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
   isOpen,
   onClose,
@@ -74,13 +101,11 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
   onSelectNote,
   onSelectNotebook,
   onSelectTag,
-  onCreateSummaryNote,
   onTrashNotesBatch,
   onMergeDuplicateNotes,
 }) => {
   const [activeTab, setActiveTab] = useState<StatsTab>('overview');
   const [filterText, setFilterText] = useState('');
-  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -97,151 +122,83 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
     const pinnedNotes = activeNotes.filter(n => n.pinned);
 
     let totalWords = 0;
-    let totalChars = 0;
-    let totalCharsNoSpaces = 0;
-    let totalLines = 0;
-    let totalSentences = 0;
-    let totalParagraphs = 0;
-    let totalWordChars = 0;
     let totalBytes = 0;
     let totalHeadings = 0;
     let totalTasks = 0;
     let completedTasks = 0;
     let totalCodeBlocks = 0;
+    let totalTables = 0;
     let totalExternalUrls = 0;
     let totalImages = 0;
-    let totalBlockquotes = 0;
 
-    const STOP_WORDS = new Set([
-      'the', 'and', 'for', 'that', 'with', 'this', 'from', 'your', 'have', 'are',
-      'was', 'were', 'will', 'not', 'but', 'you', 'all', 'can', 'had', 'her',
-      'his', 'one', 'our', 'out', 'has', 'they', 'their', 'what', 'when', 'which',
-      'who', 'how', 'use', 'into', 'than', 'then', 'them', 'these', 'those',
-      'about', 'been', 'being', 'could', 'should', 'would', 'there', 'where',
-      'while', 'also', 'more', 'some', 'such', 'only', 'just', 'like', 'very',
-      'https', 'http', 'www', 'com',
-    ]);
-    const wordFreq = new Map<string, number>();
     const perNoteMetrics: NoteMetrics[] = [];
+    const encoder = new TextEncoder();
 
     for (const n of activeNotes) {
       const text = n.content || '';
       const trimmed = text.trim();
-      const rawWords = trimmed ? trimmed.split(/\s+/) : [];
-      const words = rawWords.length;
-      const chars = text.length;
-      const charsNoSpaces = text.replace(/\s/g, '').length;
-      const lines = text ? text.split('\n').length : 0;
-      const paragraphs = trimmed ? trimmed.split(/\n\s*\n/).filter(Boolean).length : 0;
-      const sentences = trimmed ? trimmed.split(/[.!?]+(?:\s|$)/).filter(s => s.trim().length > 0).length : 0;
-      const bytes = new TextEncoder().encode(text + n.title).length;
-
-      const cleanTokens = text.toLowerCase().match(/[a-z0-9']{2,}/g) || [];
-      for (const tok of cleanTokens) {
-        totalWordChars += tok.length;
-        if (!STOP_WORDS.has(tok) && !/^\d+$/.test(tok)) {
-          wordFreq.set(tok, (wordFreq.get(tok) || 0) + 1);
-        }
-      }
+      const words = trimmed ? trimmed.split(/\s+/).length : 0;
+      const bytes = encoder.encode(text + (n.title || '')).length;
 
       const headings = (text.match(/^#{1,6}\s+.+/gm) || []).length;
       const pendingTasks = (text.match(/^\s*-\s+\[\s\]/gm) || []).length;
       const doneTasks = (text.match(/^\s*-\s+\[[xX]\]/gm) || []).length;
       const codeBlocks = Math.floor((text.match(/^```/gm) || []).length / 2);
+      const tables = countMarkdownTables(text);
       const externalUrls = (text.match(/https?:\/\/[^\s)>\]]+/g) || []).length;
       const images = (text.match(/!\[[^\]]*\]\([^)]+\)/g) || []).length;
-      const blockquotes = (text.match(/^\s*>\s+/gm) || []).length;
 
       totalWords += words;
-      totalChars += chars;
-      totalCharsNoSpaces += charsNoSpaces;
-      totalLines += lines;
-      totalSentences += sentences;
-      totalParagraphs += paragraphs;
       totalBytes += bytes;
       totalHeadings += headings;
       totalTasks += pendingTasks + doneTasks;
       completedTasks += doneTasks;
       totalCodeBlocks += codeBlocks;
+      totalTables += tables;
       totalExternalUrls += externalUrls;
       totalImages += images;
-      totalBlockquotes += blockquotes;
 
       perNoteMetrics.push({
         note: n,
         words,
-        chars,
-        lines,
-        headings,
         tasksTotal: pendingTasks + doneTasks,
         tasksDone: doneTasks,
-        codeBlocks,
-        externalUrls,
         bytes,
       });
     }
 
-    const notebookStats = notebooks.map(nb => {
-      const direct = perNoteMetrics.filter(m => m.note.notebook === nb);
-      const subtree = perNoteMetrics.filter(
-        m => m.note.notebook === nb || m.note.notebook.startsWith(`${nb}/`)
-      );
-      return {
-        name: nb,
-        directCount: direct.length,
-        subtreeCount: subtree.length,
-        words: subtree.reduce((acc, m) => acc + m.words, 0),
-        tasksOpen: subtree.reduce((acc, m) => acc + (m.tasksTotal - m.tasksDone), 0),
-      };
-    }).sort((a, b) => b.subtreeCount - a.subtreeCount || b.words - a.words);
+    const notebookStats = notebooks
+      .map(nb => {
+        const subtree = perNoteMetrics.filter(
+          m => m.note.notebook === nb || m.note.notebook.startsWith(`${nb}/`)
+        );
+        return {
+          name: nb,
+          subtreeCount: subtree.length,
+          words: subtree.reduce((acc, m) => acc + m.words, 0),
+          tasksOpen: subtree.reduce((acc, m) => acc + (m.tasksTotal - m.tasksDone), 0),
+        };
+      })
+      .sort((a, b) => b.subtreeCount - a.subtreeCount || b.words - a.words);
 
-    const tagStats = tags.map(tag => {
-      const matched = perNoteMetrics.filter(m => m.note.tags?.includes(tag));
-      return {
-        name: tag,
-        count: matched.length,
-        words: matched.reduce((acc, m) => acc + m.words, 0),
-      };
-    }).sort((a, b) => b.count - a.count || b.words - a.words);
+    const tagStats = tags
+      .map(tag => {
+        const matched = perNoteMetrics.filter(m => m.note.tags?.includes(tag));
+        return {
+          name: tag,
+          count: matched.length,
+          words: matched.reduce((acc, m) => acc + m.words, 0),
+        };
+      })
+      .sort((a, b) => b.count - a.count || b.words - a.words);
 
     const largestNotes = [...perNoteMetrics].sort((a, b) => b.words - a.words).slice(0, 12);
-    const recentNotes = [...perNoteMetrics].sort((a, b) => b.note.updatedAt - a.note.updatedAt).slice(0, 12);
-
-    const sortedWordCounts = perNoteMetrics.map(m => m.words).sort((a, b) => a - b);
-    const medianWords =
-      sortedWordCounts.length === 0
-        ? 0
-        : sortedWordCounts.length % 2 === 1
-        ? sortedWordCounts[Math.floor(sortedWordCounts.length / 2)]
-        : Math.round(
-            (sortedWordCounts[sortedWordCounts.length / 2 - 1] +
-              sortedWordCounts[sortedWordCounts.length / 2]) /
-              2
-          );
-
-    const longestNote = largestNotes[0] || null;
-    const shortestNote =
-      perNoteMetrics.length > 0
-        ? [...perNoteMetrics].sort((a, b) => a.words - b.words)[0]
-        : null;
+    const recentNotes = [...perNoteMetrics]
+      .sort((a, b) => b.note.updatedAt - a.note.updatedAt)
+      .slice(0, 12);
 
     const avgWords = activeNotes.length > 0 ? Math.round(totalWords / activeNotes.length) : 0;
-    const avgWordLength = totalWords > 0 ? (totalWordChars / totalWords).toFixed(1) : '0.0';
-    const readTimeMinutes = totalWords === 0 ? 0 : Math.max(1, Math.ceil(totalWords / 200));
-    const speakTimeMinutes = totalWords === 0 ? 0 : Math.max(1, Math.ceil(totalWords / 130));
     const taskCompletionPct = totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 100) : 0;
-
-    const wordBuckets = [
-      { label: 'Short (<100w)', count: perNoteMetrics.filter(m => m.words < 100).length },
-      { label: 'Medium (100–499w)', count: perNoteMetrics.filter(m => m.words >= 100 && m.words < 500).length },
-      { label: 'Long (500–1499w)', count: perNoteMetrics.filter(m => m.words >= 500 && m.words < 1500).length },
-      { label: 'Deep (1500+w)', count: perNoteMetrics.filter(m => m.words >= 1500).length },
-    ];
-
-    const topWords = Array.from(wordFreq.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 18)
-      .map(([word, count]) => ({ word, count }));
 
     return {
       activeCount: activeNotes.length,
@@ -250,31 +207,17 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
       notebookCount: notebooks.length,
       tagCount: tags.length,
       totalWords,
-      totalChars,
-      totalCharsNoSpaces,
-      totalLines,
-      totalSentences,
-      totalParagraphs,
-      uniqueWordsCount: wordFreq.size,
-      avgWordLength,
-      medianWords,
-      longestNote,
-      shortestNote,
       totalBytes,
       avgWords,
-      readTimeMinutes,
-      speakTimeMinutes,
-      wordBuckets,
-      topWords,
       totalHeadings,
       totalTasks,
       completedTasks,
       openTasks: totalTasks - completedTasks,
       taskCompletionPct,
       totalCodeBlocks,
+      totalTables,
       totalExternalUrls,
       totalImages,
-      totalBlockquotes,
       notebookStats,
       tagStats,
       largestNotes,
@@ -283,57 +226,6 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
   }, [notes, notebooks, tags]);
 
   if (!isOpen) return null;
-
-  const buildMarkdownReport = () => {
-    const lines = [
-      `# Vault Statistics & Key Information`,
-      ``,
-      `Generated on ${new Date().toLocaleString()}`,
-      ``,
-      `## Vault Summary`,
-      `- **Active Notes**: ${analytics.activeCount} (${analytics.pinnedCount} pinned, ${analytics.trashedCount} in trash)`,
-      `- **Notebooks**: ${analytics.notebookCount}`,
-      `- **Tags**: ${analytics.tagCount}`,
-      `- **Total Words**: ${analytics.totalWords.toLocaleString()} (avg ${analytics.avgWords}/note, median ${analytics.medianWords}/note, ${analytics.uniqueWordsCount.toLocaleString()} unique keywords)`,
-      `- **Characters**: ${analytics.totalChars.toLocaleString()} (${analytics.totalCharsNoSpaces.toLocaleString()} without spaces)`,
-      `- **Lines / Sentences / Paragraphs**: ${analytics.totalLines.toLocaleString()} / ${analytics.totalSentences.toLocaleString()} / ${analytics.totalParagraphs.toLocaleString()}`,
-      `- **Markdown Size**: ${formatBytes(analytics.totalBytes)}`,
-      `- **Reading / Speaking Time**: ~${analytics.readTimeMinutes} min read / ~${analytics.speakTimeMinutes} min speak`,
-      ``,
-      `## Tasks & Markdown Elements`,
-      `- **Tasks**: ${analytics.completedTasks}/${analytics.totalTasks} completed (${analytics.taskCompletionPct}%)`,
-      `- **Headings**: ${analytics.totalHeadings}`,
-      `- **Code Blocks**: ${analytics.totalCodeBlocks}`,
-      `- **External Links**: ${analytics.totalExternalUrls}`,
-      `- **Images / Blockquotes**: ${analytics.totalImages} / ${analytics.totalBlockquotes}`,
-      ``,
-      `## Top Notebooks`,
-      ...analytics.notebookStats.slice(0, 10).map(
-        nb => `- **${nb.name}**: ${nb.subtreeCount} note(s), ${nb.words.toLocaleString()} words`
-      ),
-    ];
-    return lines.join('\n');
-  };
-
-  const handleCopyReport = async () => {
-    try {
-      await navigator.clipboard.writeText(buildMarkdownReport());
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      setCopied(false);
-    }
-  };
-
-  const handleCreateOverviewNote = async () => {
-    const created = await onCreateSummaryNote(
-      'Vault Statistics Overview',
-      '',
-      buildMarkdownReport()
-    );
-    onSelectNote(created.id);
-    onClose();
-  };
 
   const q = filterText.trim().toLowerCase();
 
@@ -345,7 +237,9 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
           <div className="flex items-center gap-2.5">
             <BarChart3 size={18} className="text-cyan-400 shrink-0" />
             <div>
-              <h2 className="font-bold text-white text-sm leading-tight">Vault Statistics & Key Information</h2>
+              <h2 className="font-bold text-white text-sm leading-tight">
+                Vault Statistics &amp; Key Information
+              </h2>
               <div className="text-[11px] text-zinc-400 flex items-center gap-2 mt-0.5 tabular-nums">
                 <span>{analytics.activeCount} notes</span>
                 <span aria-hidden="true">·</span>
@@ -358,7 +252,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
             <button
               onClick={() => setActiveTab('duplicates')}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap shrink-0 border ${
@@ -372,24 +266,10 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
               Scan for Duplicates
             </button>
             <button
-              onClick={handleCopyReport}
-              className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap shrink-0"
-              title="Copy Vault Report as Markdown"
-            >
-              {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
-              {copied ? 'Copied' : 'Copy Markdown'}
-            </button>
-            <button
-              onClick={handleCreateOverviewNote}
-              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition whitespace-nowrap shrink-0"
-              title="Save an overview note into All Notes"
-            >
-              <Plus size={13} /> Save Overview Note
-            </button>
-            <button
               onClick={onClose}
               className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-white"
               title="Close (ESC)"
+              aria-label="Close Vault Statistics"
             >
               <X size={18} />
             </button>
@@ -399,12 +279,17 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
         {/* Navigation Tabs & Filter */}
         <div className="px-4 py-2.5 border-b border-zinc-800 flex flex-wrap items-center justify-between gap-3 bg-zinc-950/50">
           <div className="flex flex-wrap items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-lg">
-            {([
-              { id: 'overview', label: 'Overview' },
-              { id: 'structure', label: `Notebooks & Tags (${analytics.notebookCount + analytics.tagCount})` },
-              { id: 'notes', label: 'Largest & Recent' },
-              { id: 'duplicates', label: 'Scan for Duplicates' },
-            ] as { id: StatsTab; label: string }[]).map(tab => (
+            {(
+              [
+                { id: 'overview', label: 'Overview' },
+                {
+                  id: 'structure',
+                  label: `Notebooks & Tags (${analytics.notebookCount + analytics.tagCount})`,
+                },
+                { id: 'notes', label: 'Largest & Recent' },
+                { id: 'duplicates', label: 'Scan for Duplicates' },
+              ] as { id: StatsTab; label: string }[]
+            ).map(tab => (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id)}
@@ -432,16 +317,18 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 text-xs text-zinc-300">
+        <div className="flex-1 overflow-y-auto p-6 space-y-5 text-xs text-zinc-300">
           {activeTab === 'overview' && (
             <>
-              {/* 3-column Key Metrics Strip */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Core Vault Totals */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
                   <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                    <FileText size={13} className="text-cyan-400" /> Active Notes
+                    <FileText size={13} className="text-cyan-400" /> Total Notes
                   </div>
-                  <div className="text-2xl font-bold text-white mt-1 tabular-nums">{analytics.activeCount}</div>
+                  <div className="text-2xl font-bold text-white mt-1 tabular-nums">
+                    {analytics.activeCount}
+                  </div>
                   <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
                     {analytics.pinnedCount} pinned · {analytics.trashedCount} trash
                   </div>
@@ -449,38 +336,50 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
 
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
                   <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                    <Folder size={13} className="text-cyan-400" /> Notebooks & Tags
+                    <Folder size={13} className="text-cyan-400" /> Notebooks (Folders)
                   </div>
                   <div className="text-2xl font-bold text-white mt-1 tabular-nums">
-                    {analytics.notebookCount} <span className="text-sm font-normal text-zinc-500">/ {analytics.tagCount}</span>
+                    {analytics.notebookCount}
                   </div>
-                  <div className="text-[11px] text-zinc-500 mt-1">
-                    {analytics.notebookCount} folders · {analytics.tagCount} unique tags
+                  <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
+                    {analytics.tagCount} tag{analytics.tagCount === 1 ? '' : 's'}
                   </div>
                 </div>
 
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
                   <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
-                    <Clock size={13} className="text-cyan-400" /> Volume & Read Time
+                    <Type size={13} className="text-cyan-400" /> Total Words
                   </div>
                   <div className="text-2xl font-bold text-white mt-1 tabular-nums">
                     {analytics.totalWords.toLocaleString()}
                   </div>
                   <div className="text-[11px] text-zinc-500 mt-1 tabular-nums">
-                    ~{analytics.readTimeMinutes}m read · {analytics.avgWords} words/note
+                    avg {analytics.avgWords.toLocaleString()} words/note
+                  </div>
+                </div>
+
+                <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3.5">
+                  <div className="text-[11px] text-zinc-400 flex items-center gap-1.5">
+                    <HardDrive size={13} className="text-cyan-400" /> Storage Payload
+                  </div>
+                  <div className="text-2xl font-bold text-white mt-1 tabular-nums">
+                    {formatBytes(analytics.totalBytes)}
+                  </div>
+                  <div className="text-[11px] text-zinc-500 mt-1 uppercase font-mono">
+                    {syncConfig.target}
                   </div>
                 </div>
               </div>
 
-              {/* Tasks Progress & Markdown Elements */}
+              {/* Pinned Notes & Pending Tasks + Sync Info */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4 space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-white flex items-center gap-1.5">
-                      <CheckSquare size={14} className="text-cyan-400" /> Task Completion
+                      <CheckSquare size={14} className="text-cyan-400" /> Pinned Notes &amp; Pending Tasks
                     </span>
                     <span className="font-mono font-bold text-cyan-400 tabular-nums">
-                      {analytics.completedTasks} / {analytics.totalTasks} ({analytics.taskCompletionPct}%)
+                      {analytics.openTasks} pending
                     </span>
                   </div>
                   <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
@@ -489,174 +388,73 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                       style={{ width: `${analytics.taskCompletionPct}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[11px] text-zinc-400 tabular-nums pt-1">
-                    <span>{analytics.openTasks} open task(s) remaining</span>
-                    <span>{analytics.completedTasks} completed</span>
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400 tabular-nums pt-0.5">
+                    <span className="flex items-center gap-1">
+                      <Pin size={11} className="text-cyan-400" /> {analytics.pinnedCount} pinned note(s)
+                    </span>
+                    <span>
+                      {analytics.completedTasks} / {analytics.totalTasks} tasks done (
+                      {analytics.taskCompletionPct}%)
+                    </span>
                   </div>
                 </div>
 
                 <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4 space-y-2.5">
-                  <div className="font-semibold text-white">Sync & Storage Key Info</div>
+                  <div className="font-semibold text-white">Sync &amp; Storage Key Info</div>
                   <div className="grid grid-cols-2 gap-y-1.5 text-[11px]">
                     <span className="text-zinc-400">Sync Provider</span>
-                    <span className="text-right font-mono text-white uppercase">{syncConfig.target}</span>
+                    <span className="text-right font-mono text-white uppercase">
+                      {syncConfig.target}
+                    </span>
                     <span className="text-zinc-400">E2EE Encryption</span>
                     <span className="text-right font-medium text-white">
                       {syncConfig.e2eeEnabled ? 'Enabled (AES-GCM-256)' : 'Disabled'}
                     </span>
-                    <span className="text-zinc-400">Total Characters</span>
-                    <span className="text-right font-mono text-white tabular-nums">{analytics.totalChars.toLocaleString()}</span>
-                    <span className="text-zinc-400">Markdown Payload Size</span>
-                    <span className="text-right font-mono text-white tabular-nums">{formatBytes(analytics.totalBytes)}</span>
+                    <span className="text-zinc-400">Markdown Payload</span>
+                    <span className="text-right font-mono text-white tabular-nums">
+                      {formatBytes(analytics.totalBytes)}
+                    </span>
+                    <span className="text-zinc-400">Local Trash</span>
+                    <span className="text-right font-mono text-white tabular-nums">
+                      {analytics.trashedCount} note{analytics.trashedCount === 1 ? '' : 's'}
+                    </span>
                   </div>
                 </div>
               </div>
 
-              {/* Words, Text & Vocabulary Metrics */}
-              <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4 space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-white">Words, Text & Vocabulary Metrics</span>
-                  <span className="text-[11px] text-zinc-400 tabular-nums">
-                    ~{analytics.readTimeMinutes}m read · ~{analytics.speakTimeMinutes}m speak
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-center">
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.totalCharsNoSpaces.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Chars (no spaces)</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.totalLines.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Total Lines</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.totalSentences.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Sentences</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.totalParagraphs.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Paragraphs</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.uniqueWordsCount.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Unique Keywords</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.medianWords.toLocaleString()}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Median Words/Note</div>
-                  </div>
-                  <div className="border border-zinc-800/80 rounded-lg py-2 px-2">
-                    <div className="text-base font-bold text-white font-mono tabular-nums">
-                      {analytics.avgWordLength}
-                    </div>
-                    <div className="text-[11px] text-zinc-400">Avg Word Length</div>
-                  </div>
-                  <button
-                    onClick={() => {
-                      if (analytics.longestNote) {
-                        onSelectNote(analytics.longestNote.note.id);
-                        onClose();
-                      }
-                    }}
-                    disabled={!analytics.longestNote}
-                    className="border border-zinc-800/80 hover:border-cyan-500/60 rounded-lg py-2 px-2 transition text-center"
-                    title={analytics.longestNote ? `Open "${analytics.longestNote.note.title}"` : undefined}
-                  >
-                    <div className="text-base font-bold text-cyan-400 font-mono tabular-nums">
-                      {analytics.longestNote ? analytics.longestNote.words.toLocaleString() : 0}w
-                    </div>
-                    <div className="text-[11px] text-zinc-400 truncate">
-                      Longest{analytics.longestNote ? `: ${analytics.longestNote.note.title}` : ''}
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Note Length Distribution & Top Frequent Words */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4 space-y-2.5">
-                  <div className="font-semibold text-white">Note Word-Length Distribution</div>
-                  <div className="space-y-2">
-                    {analytics.wordBuckets.map(bucket => {
-                      const pct =
-                        analytics.activeCount > 0
-                          ? Math.round((bucket.count / analytics.activeCount) * 100)
-                          : 0;
-                      return (
-                        <div key={bucket.label} className="space-y-1">
-                          <div className="flex justify-between text-[11px] tabular-nums">
-                            <span className="text-zinc-300">{bucket.label}</span>
-                            <span className="font-mono text-zinc-400">
-                              {bucket.count} notes ({pct}%)
-                            </span>
-                          </div>
-                          <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-cyan-500 rounded-full"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4 space-y-2.5">
-                  <div className="font-semibold text-white">Top Repeated Words Across Vault</div>
-                  {analytics.topWords.length === 0 ? (
-                    <div className="text-zinc-500 italic py-4">Not enough words yet.</div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-[11px] tabular-nums">
-                      {analytics.topWords.slice(0, 12).map(item => (
-                        <div
-                          key={item.word}
-                          className="flex items-center justify-between border-b border-zinc-800/60 pb-1"
-                        >
-                          <span className="text-zinc-300 truncate">{item.word}</span>
-                          <span className="font-mono text-cyan-400">{item.count}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Markdown Syntax Inventory (Obsidian/Joplin plugin style) */}
+              {/* Compact Content Breakdown */}
               <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-4">
-                <div className="font-semibold text-white mb-3">Markdown Content Breakdown</div>
+                <div className="font-semibold text-white mb-3">Content Breakdown</div>
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-center">
                   <div className="border border-zinc-800/80 rounded-lg py-2.5 px-2">
-                    <div className="text-lg font-bold text-white font-mono tabular-nums">{analytics.totalHeadings}</div>
+                    <div className="text-lg font-bold text-white font-mono tabular-nums">
+                      {analytics.totalHeadings}
+                    </div>
                     <div className="text-[11px] text-zinc-400">Headings</div>
                   </div>
                   <div className="border border-zinc-800/80 rounded-lg py-2.5 px-2">
-                    <div className="text-lg font-bold text-white font-mono tabular-nums">{analytics.totalCodeBlocks}</div>
+                    <div className="text-lg font-bold text-white font-mono tabular-nums">
+                      {analytics.totalCodeBlocks}
+                    </div>
                     <div className="text-[11px] text-zinc-400">Code Blocks</div>
                   </div>
                   <div className="border border-zinc-800/80 rounded-lg py-2.5 px-2">
-                    <div className="text-lg font-bold text-white font-mono tabular-nums">{analytics.totalExternalUrls}</div>
-                    <div className="text-[11px] text-zinc-400">External URLs</div>
+                    <div className="text-lg font-bold text-white font-mono tabular-nums">
+                      {analytics.totalTables}
+                    </div>
+                    <div className="text-[11px] text-zinc-400">Tables</div>
                   </div>
                   <div className="border border-zinc-800/80 rounded-lg py-2.5 px-2">
-                    <div className="text-lg font-bold text-white font-mono tabular-nums">{analytics.totalImages}</div>
+                    <div className="text-lg font-bold text-white font-mono tabular-nums">
+                      {analytics.totalImages}
+                    </div>
                     <div className="text-[11px] text-zinc-400">Images</div>
                   </div>
                   <div className="border border-zinc-800/80 rounded-lg py-2.5 px-2">
-                    <div className="text-lg font-bold text-white font-mono tabular-nums">{analytics.totalBlockquotes}</div>
-                    <div className="text-[11px] text-zinc-400">Blockquotes</div>
+                    <div className="text-lg font-bold text-white font-mono tabular-nums">
+                      {analytics.totalExternalUrls}
+                    </div>
+                    <div className="text-[11px] text-zinc-400">External Links</div>
                   </div>
                 </div>
               </div>
@@ -685,7 +483,8 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                         <div className="min-w-0 pr-3">
                           <div className="text-white font-medium truncate">{nb.name}</div>
                           <div className="text-[11px] text-zinc-500 tabular-nums">
-                            {nb.words.toLocaleString()} words{nb.tasksOpen > 0 ? ` · ${nb.tasksOpen} open tasks` : ''}
+                            {nb.words.toLocaleString()} words
+                            {nb.tasksOpen > 0 ? ` · ${nb.tasksOpen} open tasks` : ''}
                           </div>
                         </div>
                         <span className="font-mono text-cyan-400 tabular-nums shrink-0">
@@ -699,7 +498,7 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
               {/* Tags Table */}
               <div className="space-y-2">
                 <div className="font-semibold text-white flex items-center gap-1.5">
-                  <Hash size={14} className="text-cyan-400" /> Tags ({analytics.tagCount})
+                  <span className="text-cyan-400 font-mono">#</span> Tags ({analytics.tagCount})
                 </div>
                 {analytics.tagStats.length === 0 ? (
                   <div className="text-zinc-500 py-8 border border-zinc-800 rounded-lg text-center">
@@ -749,7 +548,9 @@ export const VaultStatsModal: React.FC<VaultStatsModalProps> = ({
                       >
                         <div className="min-w-0 pr-3">
                           <div className="text-white font-medium truncate">{m.note.title}</div>
-                          <div className="text-[11px] text-zinc-500 truncate">{m.note.notebook || 'All Notes'}</div>
+                          <div className="text-[11px] text-zinc-500 truncate">
+                            {m.note.notebook || 'All Notes'}
+                          </div>
                         </div>
                         <div className="text-right font-mono tabular-nums shrink-0">
                           <div className="text-cyan-400">{m.words.toLocaleString()}w</div>
