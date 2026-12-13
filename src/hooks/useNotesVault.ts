@@ -168,6 +168,9 @@ import {
   VAULT_SYNC_BROADCAST_CHANNEL,
   VaultExternalUpdatePayload,
 } from '../services/desktopTraySettings';
+import { isDescendantOrSelf } from '../utils/folderSearch';
+
+export { isDescendantOrSelf };
 
 const AUTO_SNAPSHOT_DEBOUNCE_MS = 5 * 60 * 1000; // 5 minutes idle after last edit
 const AUTO_SNAPSHOT_CHAR_THRESHOLD = 30;
@@ -305,6 +308,8 @@ export function useNotesVault() {
 
   // Navigation filters
   const [selectedNotebook, setSelectedNotebookRaw] = useState<string | null>(null);
+  const selectedNotebookRef = useRef<string | null>(selectedNotebook);
+  selectedNotebookRef.current = selectedNotebook;
   const [lastNotebookForProfile, setLastNotebookForProfile] = useState<string | null>(() =>
     readLastNotebookForProfile(getActiveProfileId())
   );
@@ -2121,6 +2126,133 @@ export function useNotesVault() {
       setLastNotebookForProfile(null);
     }
   }, [db, selectedNotebook]);
+
+  const moveFolder = useCallback(
+    async (folderId: string, targetParentId: string | null): Promise<void> => {
+      const cleanSource = normalizeNotebookPath(folderId);
+      if (!cleanSource) return;
+
+      const cleanTargetParent = targetParentId ? normalizeNotebookPath(targetParentId) : '';
+
+      if (isDescendantOrSelf(cleanSource, cleanTargetParent || null)) {
+        showToast('Cannot move a folder into itself or one of its subfolders.', 'info');
+        return;
+      }
+
+      const leafName = cleanSource.split('/').filter(Boolean).pop() || cleanSource;
+      const newRootPath = cleanTargetParent ? `${cleanTargetParent}/${leafName}` : leafName;
+
+      if (newRootPath === cleanSource) {
+        showToast(
+          `"${leafName}" is already in ${cleanTargetParent || 'Vault Root'}`,
+          'info'
+        );
+        return;
+      }
+
+      const replacePrefix = (nb: string): string => {
+        const cleanNb = normalizeNotebookPath(nb);
+        if (!cleanNb) return '';
+        if (cleanNb === cleanSource) return newRootPath;
+        if (cleanNb.startsWith(`${cleanSource}/`)) {
+          return `${newRootPath}${cleanNb.slice(cleanSource.length)}`;
+        }
+        return cleanNb;
+      };
+
+      const isInSubtree = (nb: string): boolean => {
+        const cleanNb = normalizeNotebookPath(nb);
+        return cleanNb === cleanSource || cleanNb.startsWith(`${cleanSource}/`);
+      };
+
+      const now = Date.now();
+      const activeDb = dbRef.current || db;
+
+      const nextFoldersSet = new Set<string>();
+      for (const nb of customNotebooksRef.current) {
+        const mapped = replacePrefix(nb);
+        if (mapped) nextFoldersSet.add(mapped);
+      }
+
+      // Preserve any descendant subfolder paths present only on notes, plus target parent ancestors & newRootPath
+      const addPathWithAncestors = (path: string) => {
+        const parts = path.split('/').filter(Boolean);
+        let acc = '';
+        for (const part of parts) {
+          acc = acc ? `${acc}/${part}` : part;
+          nextFoldersSet.add(acc);
+        }
+      };
+      addPathWithAncestors(newRootPath);
+
+      const updatedNotesMap = new Map<string, Note>();
+      const nextNotes = notesRef.current.map(n => {
+        const cleanNb = normalizeNotebookPath(n.notebook || '');
+        if (!cleanNb || !isInSubtree(cleanNb)) return n;
+        const mappedNb = replacePrefix(cleanNb);
+        addPathWithAncestors(mappedNb);
+        const updated: Note = {
+          ...n,
+          notebook: mappedNb,
+          updatedAt: now,
+          rev: n.rev + 1,
+        };
+        updatedNotesMap.set(updated.id, updated);
+        return updated;
+      });
+
+      const nextCustomNotebooks = Array.from(nextFoldersSet).sort();
+      customNotebooksRef.current = nextCustomNotebooks;
+      setCustomNotebooks(nextCustomNotebooks);
+
+      if (updatedNotesMap.size > 0) {
+        notesRef.current = nextNotes;
+        setNotes(nextNotes);
+      }
+
+      if (activeDb) {
+        await activeDb.put('config', nextCustomNotebooks, 'customNotebooks');
+        if (updatedNotesMap.size > 0) {
+          const tx = activeDb.transaction('notes', 'readwrite');
+          for (const updated of updatedNotesMap.values()) {
+            await tx.store.put(updated);
+          }
+          await tx.done;
+        }
+      }
+
+      const currentSelected = selectedNotebookRef.current;
+      if (currentSelected && isInSubtree(currentSelected)) {
+        setSelectedNotebook(replacePrefix(currentSelected));
+      } else {
+        const savedLast = readLastNotebookForProfile(activeProfileIdRef.current);
+        if (savedLast && isInSubtree(savedLast)) {
+          const nextSaved = replacePrefix(savedLast);
+          writeLastNotebookForProfile(activeProfileIdRef.current, nextSaved);
+          setLastNotebookForProfile(nextSaved);
+        }
+      }
+
+      // Mark sync runtimes dirty for outward Push (Local -> Cloud)
+      setPrimarySyncRuntime(prev =>
+        prev.status === 'up-to-date' ? { ...prev, status: 'idle' } : prev
+      );
+      setSecondarySyncRuntime(prev =>
+        prev.status === 'up-to-date' ? { ...prev, status: 'idle' } : prev
+      );
+
+      if (
+        syncConfigRef.current.autoBackupDriveEdits &&
+        Array.from(updatedNotesMap.values()).some(n => !isNoteTrashed(n))
+      ) {
+        scheduleAutoDriveBackup();
+      }
+
+      const destLabel = cleanTargetParent || 'Vault Root';
+      showToast(`Moved folder "${leafName}" to ${destLabel}`);
+    },
+    [db, scheduleAutoDriveBackup, setSelectedNotebook, showToast]
+  );
 
   const flushEditSnapshotIfDirty = useCallback((noteId: string) => {
     const existingTimer = versionTimersRef.current.get(noteId);
@@ -5528,6 +5660,7 @@ export function useNotesVault() {
     createNotebook,
     renameNotebook,
     deleteNotebook,
+    moveFolder,
     updateNote,
     moveNotesBatch,
     deleteNote,

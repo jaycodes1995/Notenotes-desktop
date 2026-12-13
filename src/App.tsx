@@ -19,6 +19,7 @@ export default function App() {
   const {
     pinUnlockProfile, setPinUnlockProfile, isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen,
     selectedNoteIds, setSelectedNoteIds, noteMoverTargetIds, openNoteMover, closeNoteMover,
+    folderMoverSourcePath, openFolderMover, closeFolderMover,
     handleOpenQuickNote, openNoteTab, runActionById, runPluginEditorAction, runPluginNoteTransformer,
     handleSelectNoteByTitle, handleSidebarSelectProfile,
   } = useWorkspaceEffects(vault);
@@ -105,6 +106,8 @@ export default function App() {
         onOpenProfileModal={handleOpenProfileModal} onOpenQuickNote={handleOpenQuickNote}
         nextAutoSyncAt={vault.nextAutoSyncAt} lastNotebookPath={vault.lastNotebookForProfile} width={widths.sidebarWidth}
         onMoveNotesToFolder={handleMoveNotesToFolder}
+        onMoveFolder={vault.moveFolder}
+        onOpenFolderMover={openFolderMover}
       />
       {vault.isSidebarOpen && (
         <ResizeHandle
@@ -185,6 +188,8 @@ export default function App() {
         noteMoverTargetIds={noteMoverTargetIds}
         onOpenNoteMover={openNoteMover}
         onCloseNoteMover={closeNoteMover}
+        folderMoverSourcePath={folderMoverSourcePath}
+        onCloseFolderMover={closeFolderMover}
         onRunPluginEditorAction={handleRunPluginAction}
         onRunPluginNoteTransformer={handleRunPluginTransformer}
       />

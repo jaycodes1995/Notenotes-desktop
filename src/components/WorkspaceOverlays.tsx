@@ -24,6 +24,7 @@ import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 import { ProfileSwitcherModal } from './ProfileSwitcherModal';
 import { QuickNoteMiniWindow } from './QuickNoteMiniWindow';
 import { NoteMoverModal } from './NoteMoverModal';
+import { FolderMoverModal } from './FolderMoverModal';
 
 interface WorkspaceOverlaysProps {
   vault: ReturnType<typeof useNotesVault>;
@@ -37,6 +38,8 @@ interface WorkspaceOverlaysProps {
   noteMoverTargetIds?: string[] | null;
   onOpenNoteMover?: (noteIds?: string[]) => void;
   onCloseNoteMover?: () => void;
+  folderMoverSourcePath?: string | null;
+  onCloseFolderMover?: () => void;
   onRunPluginEditorAction?: (actionKey: string) => void;
   onRunPluginNoteTransformer?: (transformerKey: string, mode: 'apply' | 'export') => void;
 }
@@ -53,6 +56,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   noteMoverTargetIds = null,
   onOpenNoteMover,
   onCloseNoteMover,
+  folderMoverSourcePath = null,
+  onCloseFolderMover,
   onRunPluginEditorAction,
   onRunPluginNoteTransformer,
 }) => {
@@ -236,6 +241,18 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
           }
           return moved;
         }}
+      />
+      <FolderMoverModal
+        isOpen={Boolean(folderMoverSourcePath)}
+        onClose={() => onCloseFolderMover?.()}
+        sourceFolderPath={folderMoverSourcePath}
+        notebooks={vault.notebooks}
+        allNotes={vault.notes}
+        activeProfileColor={vault.activeProfile.color}
+        activeProfileName={vault.activeProfile.name}
+        activeTheme={vault.editorPrefs.theme || 'dark'}
+        onCreateNotebook={vault.createNotebook}
+        onMoveFolder={vault.moveFolder}
       />
 
       {startupUpdate && showUpdatePrompt && (

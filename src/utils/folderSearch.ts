@@ -24,6 +24,27 @@ export function getFolderLeafName(folderPath: string): string {
   return parts[parts.length - 1] || clean;
 }
 
+export function getParentFolderPath(folderPath: string): string {
+  const clean = normalizeFolderPath(folderPath);
+  if (!clean || !clean.includes('/')) return '';
+  return clean.slice(0, clean.lastIndexOf('/'));
+}
+
+/**
+ * Returns true if `targetParentId` is the folder itself or any nested descendant of `folderId`,
+ * preventing circular parent trees during folder moves.
+ */
+export function isDescendantOrSelf(
+  folderId: string,
+  targetParentId: string | null | undefined
+): boolean {
+  const cleanSource = normalizeFolderPath(folderId);
+  if (!cleanSource) return false;
+  const cleanTarget = targetParentId ? normalizeFolderPath(targetParentId) : '';
+  if (!cleanTarget) return false;
+  return cleanTarget === cleanSource || cleanTarget.startsWith(`${cleanSource}/`);
+}
+
 export function computeDirectFolderCounts(notes: Note[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const n of notes) {

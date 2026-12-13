@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Folder,
   FolderOpen,
+  FolderInput,
+  FolderUp,
   Hash,
   Pin,
   Trash2,
@@ -29,6 +31,7 @@ import {
   Zap,
   Cloud,
   Settings,
+  MoreVertical,
 } from 'lucide-react';
 import {
   AppThemePreset,
@@ -44,6 +47,7 @@ import { resolveProfileColorStyles } from '../services/profileManager';
 import { getEffectiveSyncMode, isSyncTargetConfigured, normalizeSyncIntervalMinutes } from '../services/sync/syncGuardrails';
 import type { SidebarSummary } from '../hooks/useNotesVault';
 import { AutoSyncCountdown } from './AutoSyncCountdown';
+import { getParentFolderPath, isDescendantOrSelf } from '../utils/folderSearch';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -87,6 +91,8 @@ interface SidebarProps {
   lastNotebookPath?: string | null;
   width?: number;
   onMoveNotesToFolder?: (noteIds: string[], targetNotebook: string) => Promise<number> | void;
+  onMoveFolder?: (folderId: string, targetParentId: string | null) => Promise<void> | void;
+  onOpenFolderMover?: (folderPath: string) => void;
 }
 
 interface NotebookTreeNode {
@@ -234,6 +240,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   lastNotebookPath = null,
   width = 240,
   onMoveNotesToFolder,
+  onMoveFolder,
+  onOpenFolderMover,
 }) => {
   const [expandedNotebooks, setExpandedNotebooks] = useState<Set<string>>(() =>
     getNotebookAncestorChain(selectedNotebook || lastNotebookPath)
@@ -245,6 +253,13 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const [confirmingEmpty, setConfirmingEmpty] = useState<'trash' | null>(null);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState<boolean>(false);
   const [dragOverNotebook, setDragOverNotebook] = useState<string | null>(null);
+  const [draggingFolderPath, setDraggingFolderPath] = useState<string | null>(null);
+  const draggingFolderPathRef = useRef<string | null>(null);
+  const [folderContextMenu, setFolderContextMenu] = useState<{
+    folderPath: string;
+    x: number;
+    y: number;
+  } | null>(null);
 
   const parseDraggedNoteIds = (dt: DataTransfer): string[] => {
     try {
@@ -258,6 +273,67 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       return [];
     }
   };
+
+  const parseDraggedFolderPath = (dt: DataTransfer): string => {
+    try {
+      const raw = dt.getData('application/x-notenotes-folder-path').trim();
+      return raw || draggingFolderPathRef.current || '';
+    } catch {
+      return draggingFolderPathRef.current || '';
+    }
+  };
+
+  const canDropFolderOnTarget = (sourcePath: string, targetParentPath: string | null): boolean => {
+    if (!sourcePath || !onMoveFolder) return false;
+    if (targetParentPath === null || targetParentPath === '') {
+      return sourcePath.includes('/');
+    }
+    if (isDescendantOrSelf(sourcePath, targetParentPath)) return false;
+    if (getParentFolderPath(sourcePath) === targetParentPath) return false;
+    return true;
+  };
+
+  const openFolderMenuAt = (
+    folderPath: string,
+    clientX: number,
+    clientY: number,
+    e?: React.MouseEvent
+  ) => {
+    e?.preventDefault();
+    e?.stopPropagation();
+    const menuWidth = 196;
+    const menuHeight = 176;
+    const clampedX =
+      typeof window !== 'undefined'
+        ? Math.max(8, Math.min(clientX, window.innerWidth - menuWidth - 8))
+        : clientX;
+    const clampedY =
+      typeof window !== 'undefined'
+        ? Math.max(8, Math.min(clientY, window.innerHeight - menuHeight - 8))
+        : clientY;
+    setFolderContextMenu({ folderPath, x: clampedX, y: clampedY });
+  };
+
+  useEffect(() => {
+    if (!folderContextMenu) return;
+    const closeMenu = () => setFolderContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setFolderContextMenu(null);
+      }
+    };
+    window.addEventListener('mousedown', closeMenu);
+    window.addEventListener('blur', closeMenu);
+    window.addEventListener('scroll', closeMenu, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', closeMenu);
+      window.removeEventListener('blur', closeMenu);
+      window.removeEventListener('scroll', closeMenu, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [folderContextMenu]);
 
   useEffect(() => {
     setExpandedNotebooks(getNotebookAncestorChain(lastNotebookPath));
@@ -494,10 +570,28 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     const isRenaming = renamingPath === node.fullPath;
 
     const isDragTarget = dragOverNotebook === node.fullPath;
+    const isBeingDragged = draggingFolderPath === node.fullPath;
+    const isFolderMenuOpen = folderContextMenu?.folderPath === node.fullPath;
 
     return (
       <div key={node.fullPath}>
         <div
+          draggable={!isRenaming && Boolean(onMoveFolder)}
+          onDragStart={e => {
+            if (isRenaming || !onMoveFolder) return;
+            e.stopPropagation();
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('application/x-notenotes-folder-path', node.fullPath);
+            e.dataTransfer.setData('text/plain', node.fullPath);
+            draggingFolderPathRef.current = node.fullPath;
+            setDraggingFolderPath(node.fullPath);
+            setFolderContextMenu(null);
+          }}
+          onDragEnd={() => {
+            draggingFolderPathRef.current = null;
+            setDraggingFolderPath(null);
+            setDragOverNotebook(null);
+          }}
           onClick={() => {
             if (!isRenaming) {
               setExpandedNotebooks(getNotebookAncestorChain(node.fullPath));
@@ -507,13 +601,37 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               if (window.innerWidth < 768) onToggleOpen();
             }
           }}
+          onContextMenu={e => {
+            if (isRenaming) return;
+            openFolderMenuAt(node.fullPath, e.clientX, e.clientY, e);
+          }}
           onDragOver={e => {
-            if (!onMoveNotesToFolder) return;
             if (e.dataTransfer.types.includes('application/x-notenotes-note-ids')) {
+              if (!onMoveNotesToFolder) return;
               e.preventDefault();
               e.dataTransfer.dropEffect = 'move';
               if (dragOverNotebook !== node.fullPath) {
                 setDragOverNotebook(node.fullPath);
+              }
+              return;
+            }
+            const draggedFolder = draggingFolderPathRef.current;
+            if (
+              draggedFolder ||
+              e.dataTransfer.types.includes('application/x-notenotes-folder-path')
+            ) {
+              if (draggedFolder && canDropFolderOnTarget(draggedFolder, node.fullPath)) {
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverNotebook !== node.fullPath) {
+                  setDragOverNotebook(node.fullPath);
+                }
+              } else {
+                e.dataTransfer.dropEffect = 'none';
+                if (dragOverNotebook === node.fullPath) {
+                  setDragOverNotebook(null);
+                }
               }
             }
           }}
@@ -526,18 +644,36 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             }
           }}
           onDrop={e => {
-            if (!onMoveNotesToFolder) return;
-            const ids = parseDraggedNoteIds(e.dataTransfer);
-            setDragOverNotebook(null);
-            if (ids.length > 0) {
+            const noteIds = parseDraggedNoteIds(e.dataTransfer);
+            if (noteIds.length > 0 && onMoveNotesToFolder) {
+              setDragOverNotebook(null);
               e.preventDefault();
-              void onMoveNotesToFolder(ids, node.fullPath);
+              void onMoveNotesToFolder(noteIds, node.fullPath);
+              return;
+            }
+            const draggedFolder = parseDraggedFolderPath(e.dataTransfer);
+            draggingFolderPathRef.current = null;
+            setDraggingFolderPath(null);
+            setDragOverNotebook(null);
+            if (draggedFolder && canDropFolderOnTarget(draggedFolder, node.fullPath)) {
+              e.preventDefault();
+              e.stopPropagation();
+              setExpandedNotebooks(prev => {
+                const next = new Set(prev);
+                for (const anc of getNotebookAncestorChain(node.fullPath)) {
+                  next.add(anc);
+                }
+                return next;
+              });
+              void onMoveFolder?.(draggedFolder, node.fullPath);
             }
           }}
           style={{ paddingLeft: `${8 + depth * 14}px` }}
           className={`group flex items-center justify-between pr-2 py-1.5 rounded-lg text-xs font-medium cursor-pointer transition ${
             isDragTarget
               ? 'bg-cyan-600/30 text-cyan-200 ring-1 ring-cyan-400'
+              : isBeingDragged
+              ? 'opacity-45 bg-zinc-800/40 text-zinc-400'
               : isSelected
               ? 'bg-cyan-600/20 text-cyan-400'
               : 'hover:bg-zinc-800/60 text-zinc-400'
@@ -580,7 +716,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
           {!isRenaming && (
             <div className="flex items-center gap-1 shrink-0">
-              <div className="hidden group-hover:flex items-center gap-0.5">
+              <div className={`${isFolderMenuOpen ? 'flex' : 'hidden group-hover:flex'} items-center gap-0.5`}>
                 <button
                   type="button"
                   onClick={(e) => {
@@ -623,8 +759,22 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
                 >
                   <Trash2 size={11} />
                 </button>
+                <button
+                  type="button"
+                  onClick={e => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    openFolderMenuAt(node.fullPath, rect.right, rect.bottom + 4, e);
+                  }}
+                  className={`p-0.5 hover:bg-zinc-700 rounded transition ${
+                    isFolderMenuOpen ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-white'
+                  }`}
+                  title="Folder options (Move Folder...)"
+                  aria-label={`Folder options for ${node.name}`}
+                >
+                  <MoreVertical size={12} />
+                </button>
               </div>
-              <span className="text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 group-hover:hidden">
+              <span className={`text-[10px] bg-zinc-800 px-1.5 py-0.5 rounded-full text-zinc-500 ${isFolderMenuOpen ? 'hidden' : 'group-hover:hidden'}`}>
                 {node.noteCount}
               </span>
             </div>
@@ -833,12 +983,31 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           <button
             onClick={() => { setViewFilter('all'); setSelectedNotebook(null); selectedTag(null); closeDrawerOnMobile(); }}
             onDragOver={e => {
-              if (!onMoveNotesToFolder) return;
               if (e.dataTransfer.types.includes('application/x-notenotes-note-ids')) {
+                if (!onMoveNotesToFolder) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'move';
                 if (dragOverNotebook !== '__ROOT__') {
                   setDragOverNotebook('__ROOT__');
+                }
+                return;
+              }
+              const draggedFolder = draggingFolderPathRef.current;
+              if (
+                draggedFolder ||
+                e.dataTransfer.types.includes('application/x-notenotes-folder-path')
+              ) {
+                if (draggedFolder && canDropFolderOnTarget(draggedFolder, null)) {
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverNotebook !== '__ROOT__') {
+                    setDragOverNotebook('__ROOT__');
+                  }
+                } else {
+                  e.dataTransfer.dropEffect = 'none';
+                  if (dragOverNotebook === '__ROOT__') {
+                    setDragOverNotebook(null);
+                  }
                 }
               }
             }}
@@ -851,12 +1020,20 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
               }
             }}
             onDrop={e => {
-              if (!onMoveNotesToFolder) return;
               const ids = parseDraggedNoteIds(e.dataTransfer);
-              setDragOverNotebook(null);
-              if (ids.length > 0) {
+              if (ids.length > 0 && onMoveNotesToFolder) {
+                setDragOverNotebook(null);
                 e.preventDefault();
                 void onMoveNotesToFolder(ids, '');
+                return;
+              }
+              const draggedFolder = parseDraggedFolderPath(e.dataTransfer);
+              draggingFolderPathRef.current = null;
+              setDraggingFolderPath(null);
+              setDragOverNotebook(null);
+              if (draggedFolder && canDropFolderOnTarget(draggedFolder, null)) {
+                e.preventDefault();
+                void onMoveFolder?.(draggedFolder, null);
               }
             }}
             className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition ${
@@ -1016,6 +1193,103 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             </div>
           )}
 
+          {/* Top-level Vault Root drop zone for un-nesting subfolders or moving notes to Root */}
+          <div
+            role="button"
+            tabIndex={0}
+            data-testid="vault-root-dropzone"
+            onClick={() => {
+              setViewFilter('all');
+              setSelectedNotebook(null);
+              selectedTag(null);
+              closeDrawerOnMobile();
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setViewFilter('all');
+                setSelectedNotebook(null);
+                selectedTag(null);
+                closeDrawerOnMobile();
+              }
+            }}
+            onDragOver={e => {
+              if (e.dataTransfer.types.includes('application/x-notenotes-note-ids')) {
+                if (!onMoveNotesToFolder) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverNotebook !== '__VAULT_ROOT__') {
+                  setDragOverNotebook('__VAULT_ROOT__');
+                }
+                return;
+              }
+              const draggedFolder = draggingFolderPathRef.current;
+              if (
+                draggedFolder ||
+                e.dataTransfer.types.includes('application/x-notenotes-folder-path')
+              ) {
+                if (draggedFolder && canDropFolderOnTarget(draggedFolder, null)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverNotebook !== '__VAULT_ROOT__') {
+                    setDragOverNotebook('__VAULT_ROOT__');
+                  }
+                } else {
+                  e.dataTransfer.dropEffect = 'none';
+                  if (dragOverNotebook === '__VAULT_ROOT__') {
+                    setDragOverNotebook(null);
+                  }
+                }
+              }
+            }}
+            onDragLeave={e => {
+              if (
+                dragOverNotebook === '__VAULT_ROOT__' &&
+                !e.currentTarget.contains(e.relatedTarget as Node)
+              ) {
+                setDragOverNotebook(null);
+              }
+            }}
+            onDrop={e => {
+              const ids = parseDraggedNoteIds(e.dataTransfer);
+              if (ids.length > 0 && onMoveNotesToFolder) {
+                setDragOverNotebook(null);
+                e.preventDefault();
+                void onMoveNotesToFolder(ids, '');
+                return;
+              }
+              const draggedFolder = parseDraggedFolderPath(e.dataTransfer);
+              draggingFolderPathRef.current = null;
+              setDraggingFolderPath(null);
+              setDragOverNotebook(null);
+              if (draggedFolder && canDropFolderOnTarget(draggedFolder, null)) {
+                e.preventDefault();
+                e.stopPropagation();
+                void onMoveFolder?.(draggedFolder, null);
+              }
+            }}
+            className={`mb-1 px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center justify-between gap-2 cursor-pointer transition border ${
+              dragOverNotebook === '__VAULT_ROOT__'
+                ? 'bg-cyan-600/30 text-cyan-200 border-cyan-400 ring-1 ring-cyan-400'
+                : draggingFolderPath && draggingFolderPath.includes('/')
+                ? 'border-dashed border-cyan-500/50 bg-cyan-500/10 text-cyan-300'
+                : viewFilter === 'all' && !selectedNotebook && !selectedTagValue
+                ? 'border-transparent text-zinc-300 bg-zinc-800/40'
+                : 'border-transparent text-zinc-500 hover:bg-zinc-800/50 hover:text-zinc-300'
+            }`}
+            title="Vault Root — drop a subfolder here to move it to top-level"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <FolderUp size={12} className={dragOverNotebook === '__VAULT_ROOT__' || (draggingFolderPath && draggingFolderPath.includes('/')) ? 'text-cyan-400 shrink-0' : 'text-zinc-500 shrink-0'} />
+              <span className="truncate">
+                {draggingFolderPath && draggingFolderPath.includes('/')
+                  ? 'Drop to move to Vault Root'
+                  : 'Vault Root'}
+              </span>
+            </span>
+          </div>
+
           <div className="space-y-0.5">
             {notebookTree.map(node => renderNotebookNode(node, 0))}
           </div>
@@ -1129,6 +1403,81 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           </span>
         </button>
       </div>
+
+      {/* Folder Context Menu (⋮ or right-click) */}
+      {folderContextMenu && (
+        <div
+          role="menu"
+          aria-label="Folder context menu"
+          onMouseDown={e => e.stopPropagation()}
+          style={{ left: `${folderContextMenu.x}px`, top: `${folderContextMenu.y}px` }}
+          className="fixed z-[80] w-48 bg-zinc-900 border border-zinc-700/90 rounded-xl shadow-2xl py-1 text-xs"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = folderContextMenu.folderPath;
+              setFolderContextMenu(null);
+              onOpenFolderMover?.(target);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-zinc-200"
+          >
+            <FolderInput size={13} className="text-cyan-400 shrink-0" />
+            <span>Move Folder…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = folderContextMenu.folderPath;
+              setFolderContextMenu(null);
+              setCreatingUnder(target);
+              setNewFolderName('');
+              setExpandedNotebooks(prev => {
+                const next = new Set(prev);
+                for (const anc of getNotebookAncestorChain(target)) {
+                  next.add(anc);
+                }
+                return next;
+              });
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-zinc-200"
+          >
+            <FolderPlus size={13} className="text-zinc-400 shrink-0" />
+            <span>New Sub-notebook</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = folderContextMenu.folderPath;
+              const leaf = target.split('/').pop() || target;
+              setFolderContextMenu(null);
+              setRenamingPath(target);
+              setRenameValue(leaf);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-zinc-800 flex items-center gap-2 text-zinc-200"
+          >
+            <Pencil size={13} className="text-zinc-400 shrink-0" />
+            <span>Rename Notebook</span>
+          </button>
+          <div className="my-1 border-t border-zinc-800" />
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              const target = folderContextMenu.folderPath;
+              setFolderContextMenu(null);
+              onDeleteNotebook(target);
+            }}
+            className="w-full px-3 py-2 text-left hover:bg-red-500/15 flex items-center gap-2 text-red-400"
+          >
+            <Trash2 size={13} className="shrink-0" />
+            <span>Delete Notebook</span>
+          </button>
+        </div>
+      )}
     </div>
     </>
   );

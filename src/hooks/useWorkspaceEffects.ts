@@ -18,9 +18,11 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
   const [isQuickNoteOverlayOpen, setIsQuickNoteOverlayOpen] = useState(false);
   const [selectedNoteIds, setSelectedNoteIds] = useState<string[]>([]);
   const [noteMoverTargetIds, setNoteMoverTargetIds] = useState<string[] | null>(null);
+  const [folderMoverSourcePath, setFolderMoverSourcePath] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedNoteIds([]);
+    setFolderMoverSourcePath(null);
   }, [vault.activeProfileId, vault.selectedNotebook, vault.selectedTag, vault.viewFilter]);
 
   useEffect(() => {
@@ -51,6 +53,17 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
 
   const closeNoteMover = useCallback(() => {
     setNoteMoverTargetIds(null);
+  }, []);
+
+  const openFolderMover = useCallback((folderPath: string) => {
+    const clean = (folderPath || '').trim();
+    if (clean) {
+      setFolderMoverSourcePath(clean);
+    }
+  }, []);
+
+  const closeFolderMover = useCallback(() => {
+    setFolderMoverSourcePath(null);
   }, []);
 
   const showToastRef = useRef(vault.showToast);
@@ -239,6 +252,7 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
         e.key === 'Escape' &&
         selectedNoteIds.length > 0 &&
         !noteMoverTargetIds &&
+        !folderMoverSourcePath &&
         !vault.isCommandPaletteOpen &&
         !vault.isOptionsModalOpen &&
         !vault.isTaskModalOpen &&
@@ -293,6 +307,7 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     handleOpenQuickNote,
     selectedNoteIds.length,
     noteMoverTargetIds,
+    folderMoverSourcePath,
     vault.isCommandPaletteOpen,
     vault.isOptionsModalOpen,
     vault.isTaskModalOpen,
@@ -338,6 +353,9 @@ export function useWorkspaceEffects(vault: ReturnType<typeof useNotesVault>) {
     noteMoverTargetIds,
     openNoteMover,
     closeNoteMover,
+    folderMoverSourcePath,
+    openFolderMover,
+    closeFolderMover,
     handleOpenQuickNote,
     openNoteTab,
     runActionById,
