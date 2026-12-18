@@ -54,6 +54,7 @@ import { MarkdownEditor } from './MarkdownEditor';
 import { MarkdownPreview } from './MarkdownPreview';
 import { DualSyncStatusBar } from './DualSyncStatusBar';
 import { TabBar } from './TabBar';
+import { FolderBreadcrumbPicker } from './FolderBreadcrumbPicker';
 import { applyRichMarkdownCommand } from '../services/markdownTools';
 import { usePluginRuntime } from '../services/plugins/pluginManager';
 import {
@@ -1621,25 +1622,16 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
               </div>
             </div>
 
-            {/* Notebook Assignment, Quick Mover, Tags & Due Date Row */}
+            {/* Notebook Assignment (Breadcrumb Drill-Down Picker), Quick Mover, Tags & Due Date Row */}
             <div className="flex items-center flex-wrap gap-2 text-[11px]">
               <div className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1">
-                <Folder size={12} className="text-cyan-400" />
-                <select
-                  value={activeNote.notebook || ''}
-                  onChange={e => onUpdateNote(activeNote.id, { notebook: e.target.value })}
-                  className="bg-transparent text-zinc-300 focus:outline-none cursor-pointer"
-                  title="Move note to notebook"
-                >
-                  <option value="" className="bg-zinc-900 text-zinc-400">
-                    All Notes (Uncategorized)
-                  </option>
-                  {notebooks.map(nb => (
-                    <option key={nb} value={nb} className="bg-zinc-900 text-zinc-200">
-                      {nb}
-                    </option>
-                  ))}
-                </select>
+                <FolderBreadcrumbPicker
+                  notebooks={notebooks}
+                  currentNotebook={activeNote.notebook || ''}
+                  onSelectNotebook={targetPath =>
+                    onUpdateNote(activeNote.id, { notebook: targetPath })
+                  }
+                />
                 <button
                   type="button"
                   onClick={() => onOpenNoteMover?.([activeNote.id])}
