@@ -1310,7 +1310,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
 
         {/* Toolbar & Note Metadata Bar */}
         {activeNote && (
-          <div className="px-3 sm:px-4 py-2.5 bg-zinc-900/40 border-b border-zinc-800 space-y-2 shrink-0">
+          <div className="px-3 sm:px-4 py-2.5 bg-zinc-900/40 border-b border-zinc-800 space-y-2 shrink-0 relative z-30">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 flex-1 min-w-[180px]">
                 {activeNote.isTodo && (

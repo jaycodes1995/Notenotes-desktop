@@ -106,3 +106,117 @@ export function formatQuickNoteRelativeTime(ts: number): string {
   const d = new Date(ts);
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
+
+export function expandQuickNoteFolders(notebooks: string[], notes: Note[]): string[] {
+  const set = new Set<string>();
+  const addPath = (raw: string) => {
+    const parts = (raw || '')
+      .split('/')
+      .map(s => s.trim())
+      .filter(Boolean);
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      set.add(acc);
+    }
+  };
+  for (const nb of notebooks) {
+    addPath(nb);
+  }
+  for (const note of notes) {
+    if (!isQuickNoteTrashed(note) && note.notebook) {
+      addPath(note.notebook);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+}
+
+export interface QuickNoteFolderEntry {
+  path: string;
+  name: string;
+  directNoteCount: number;
+  recursiveNoteCount: number;
+  subfolderCount: number;
+}
+
+export function getQuickNoteFolderHierarchy(
+  notes: Note[],
+  allExpandedFolders: string[],
+  currentPath: string | null
+): {
+  rootNoteCount: number;
+  subfolders: QuickNoteFolderEntry[];
+  directNotes: Note[];
+} {
+  const activeNotes = notes.filter(n => !isQuickNoteTrashed(n));
+  const normalizedTarget = currentPath === null ? null : (currentPath || '').trim();
+
+  let rootNoteCount = 0;
+  const directCountMap = new Map<string, number>();
+  for (const note of activeNotes) {
+    const nb = (note.notebook || '').trim();
+    if (!nb) {
+      rootNoteCount += 1;
+    } else {
+      directCountMap.set(nb, (directCountMap.get(nb) ?? 0) + 1);
+    }
+  }
+
+  // Root level ('') has no child subfolders listed underneath it when explicitly viewing Root/Inbox notes;
+  // Top-level overview (currentPath === null) lists all top-level parent folders.
+  const childFolderPaths =
+    normalizedTarget === ''
+      ? []
+      : allExpandedFolders.filter(folderPath => {
+          if (normalizedTarget === null) {
+            return !folderPath.includes('/');
+          }
+          const prefix = `${normalizedTarget}/`;
+          if (!folderPath.startsWith(prefix)) return false;
+          return !folderPath.slice(prefix.length).includes('/');
+        });
+
+  const subfolders: QuickNoteFolderEntry[] = childFolderPaths.map(folderPath => {
+    const prefix = `${folderPath}/`;
+    let subfolderCount = 0;
+    for (const candidate of allExpandedFolders) {
+      if (candidate.startsWith(prefix) && !candidate.slice(prefix.length).includes('/')) {
+        subfolderCount += 1;
+      }
+    }
+    let recursiveNoteCount = directCountMap.get(folderPath) ?? 0;
+    for (const [nb, cnt] of directCountMap.entries()) {
+      if (nb.startsWith(prefix)) {
+        recursiveNoteCount += cnt;
+      }
+    }
+    return {
+      path: folderPath,
+      name: folderPath.split('/').pop() || folderPath,
+      directNoteCount: directCountMap.get(folderPath) ?? 0,
+      recursiveNoteCount,
+      subfolderCount,
+    };
+  });
+
+  const directNotes =
+    normalizedTarget === null
+      ? []
+      : activeNotes
+          .filter(n => (n.notebook || '').trim() === normalizedTarget)
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  return {
+    rootNoteCount,
+    subfolders,
+    directNotes,
+  };
+}
+
+export function formatFolderBreadcrumb(notebookPath?: string): string {
+  const clean = (notebookPath || '').trim();
+  if (!clean) return 'Root / Inbox';
+  const parts = clean.split('/').filter(Boolean);
+  return `Root › ${parts.join(' › ')}`;
+}
+

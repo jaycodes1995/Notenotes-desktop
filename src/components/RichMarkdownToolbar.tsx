@@ -109,7 +109,7 @@ export const RichMarkdownToolbar: React.FC<RichMarkdownToolbarProps> = ({
   };
 
   return (
-    <div className="bg-zinc-900/70 border-b border-zinc-800 px-3 py-1 relative shrink-0 select-none">
+    <div className="bg-zinc-900/70 border-b border-zinc-800 px-3 py-1 relative z-10 shrink-0 select-none">
       {/* Single clean horizontal formatting bar */}
       <div className="flex items-center flex-nowrap gap-0.5 text-xs overflow-x-auto">
         {/* Headings */}

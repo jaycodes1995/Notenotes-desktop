@@ -109,9 +109,12 @@ import {
   toEditableTitleInputValue,
 } from '../utils/noteTitle';
 import {
+  expandQuickNoteFolders,
   filterQuickNoteCandidates,
+  formatFolderBreadcrumb,
   formatQuickNoteRelativeTime,
   getQuickNoteDisplayTitle,
+  getQuickNoteFolderHierarchy,
   QuickNoteSearchScope,
 } from '../utils/quickNoteSelection';
 
@@ -370,6 +373,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [openNoteId, setOpenNoteId] = useState<string | null>(null);
   const [openSearchQuery, setOpenSearchQuery] = useState<string>('');
   const [openSearchScope, setOpenSearchScope] = useState<QuickNoteSearchScope>('folder');
+  const [profilePickerPath, setProfilePickerPath] = useState<string | null>(null);
   const [isOpenPickerOpen, setIsOpenPickerOpen] = useState<boolean>(false);
   const [openPickerHighlightIdx, setOpenPickerHighlightIdx] = useState<number>(0);
   const [openSaveStatus, setOpenSaveStatus] = useState<OpenSaveStatus>('idle');
@@ -760,6 +764,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       setOpenNoteId(null);
       openNoteIdRef.current = null;
       setOpenSearchQuery('');
+      setProfilePickerPath(null);
       setOpenSaveStatus('idle');
       openLastFlushedBodyRef.current = '';
       openLastFlushedTitleRef.current = '';
@@ -964,6 +969,14 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     return effectiveNotes.find(n => !n.trash && !n.isTrashed && n.deletedAt == null && n.id === openNoteId) || null;
   }, [openNoteId, effectiveNotes]);
 
+  const expandedProfileFolders = useMemo(() => {
+    return expandQuickNoteFolders(allNotebooks, effectiveNotes);
+  }, [allNotebooks, effectiveNotes]);
+
+  const profileHierarchy = useMemo(() => {
+    return getQuickNoteFolderHierarchy(effectiveNotes, expandedProfileFolders, profilePickerPath);
+  }, [effectiveNotes, expandedProfileFolders, profilePickerPath]);
+
   const openCandidates = useMemo(() => {
     return filterQuickNoteCandidates(effectiveNotes, {
       selectedFolder: openBrowseFolder,
@@ -973,11 +986,17 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     });
   }, [effectiveNotes, openBrowseFolder, openSearchScope, openSearchQuery]);
 
+  const isHierarchicalProfileBrowse =
+    openSearchScope === 'profile' && !openSearchQuery.trim();
+  const navigableOpenNotes = isHierarchicalProfileBrowse
+    ? profileHierarchy.directNotes
+    : openCandidates;
+
   useEffect(() => {
     setOpenPickerHighlightIdx(prev =>
-      openCandidates.length === 0 ? 0 : Math.min(prev, openCandidates.length - 1)
+      navigableOpenNotes.length === 0 ? 0 : Math.min(prev, navigableOpenNotes.length - 1)
     );
-  }, [openCandidates.length]);
+  }, [navigableOpenNotes.length]);
 
   useEffect(() => {
     if (isOpenPickerOpen) {
@@ -1099,6 +1118,20 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [persistOpenNoteUpdates]
   );
 
+  const handleSwitchOpenBrowseDirectory = useCallback((targetFolder: string) => {
+    const clean = (targetFolder || '').trim();
+    setOpenBrowseFolder(clean);
+    setOpenSearchScope('folder');
+    setProfilePickerPath(null);
+    setOpenPickerHighlightIdx(0);
+    setIsOpenPickerOpen(true);
+    const browseLabel = `Browsing "${clean ? clean.split('/').pop() : 'Root / Inbox'}" (note not moved)`;
+    setStatusFeedback(browseLabel);
+    setTimeout(() => {
+      setStatusFeedback(prev => (prev === browseLabel ? null : prev));
+    }, 2500);
+  }, []);
+
   const handleSwitchCaptureMode = useCallback(
     async (nextMode: CaptureMode) => {
       const currentMode = captureModeRef.current;
@@ -1131,6 +1164,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         setCaptureMode('open');
         setOpenSearchQuery('');
         setOpenSearchScope('folder');
+        setProfilePickerPath(null);
         setOpenPickerHighlightIdx(0);
         setErrorFeedback(null);
 
@@ -2698,18 +2732,18 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                         if (e.key === 'ArrowDown') {
                           e.preventDefault();
                           setOpenPickerHighlightIdx(prev =>
-                            openCandidates.length === 0 ? 0 : (prev + 1) % openCandidates.length
+                            navigableOpenNotes.length === 0 ? 0 : (prev + 1) % navigableOpenNotes.length
                           );
                         } else if (e.key === 'ArrowUp') {
                           e.preventDefault();
                           setOpenPickerHighlightIdx(prev =>
-                            openCandidates.length === 0
+                            navigableOpenNotes.length === 0
                               ? 0
-                              : (prev - 1 + openCandidates.length) % openCandidates.length
+                              : (prev - 1 + navigableOpenNotes.length) % navigableOpenNotes.length
                           );
                         } else if (e.key === 'Enter') {
                           e.preventDefault();
-                          const pick = openCandidates[openPickerHighlightIdx] || openCandidates[0];
+                          const pick = navigableOpenNotes[openPickerHighlightIdx] || navigableOpenNotes[0];
                           if (pick) {
                             void handleSelectOpenNote(pick);
                           }
@@ -2759,6 +2793,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                       type="button"
                       onClick={() => {
                         setOpenSearchScope('profile');
+                        setProfilePickerPath(null);
                         setOpenPickerHighlightIdx(0);
                       }}
                       className={`px-1.5 py-0.5 rounded font-medium transition ${
@@ -2766,76 +2801,260 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                           ? 'bg-cyan-600 text-white'
                           : 'text-zinc-400 hover:text-white'
                       }`}
-                      title={`Search across all notes in ${activeProfile.name}`}
+                      title={`Browse folders & notes across ${activeProfile.name}`}
                     >
                       All Profile
                     </button>
                   </div>
                 </div>
 
-                <div className="max-h-36 overflow-y-auto space-y-0.5 pr-0.5">
-                  {openCandidates.length > 0 ? (
-                    openCandidates.map((candidate, idx) => {
-                      const isCurrent = candidate.id === openNoteId;
-                      const isHighlighted = idx === openPickerHighlightIdx;
-                      const displayTitle = getQuickNoteDisplayTitle(candidate);
-                      return (
+                {isHierarchicalProfileBrowse ? (
+                  <div className="space-y-1.5">
+                    {/* Hierarchical Breadcrumb Path inside All Profile */}
+                    <div className="flex items-center gap-1 text-[10px] text-zinc-400 overflow-x-auto px-1 py-0.5 border-b border-zinc-800/80">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfilePickerPath(null);
+                          setOpenPickerHighlightIdx(0);
+                        }}
+                        className={`px-1.5 py-0.5 rounded transition shrink-0 ${
+                          profilePickerPath === null
+                            ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                            : 'hover:bg-zinc-800 hover:text-white'
+                        }`}
+                      >
+                        All Folders
+                      </button>
+                      {profilePickerPath !== null && (
+                        <>
+                          <ChevronRight size={10} className="text-zinc-600 shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfilePickerPath('');
+                              setOpenPickerHighlightIdx(0);
+                            }}
+                            className={`px-1.5 py-0.5 rounded transition shrink-0 ${
+                              profilePickerPath === ''
+                                ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                                : 'hover:bg-zinc-800 hover:text-white'
+                            }`}
+                          >
+                            Root
+                          </button>
+                        </>
+                      )}
+                      {profilePickerPath &&
+                        profilePickerPath
+                          .split('/')
+                          .filter(Boolean)
+                          .map((seg, segIdx, segArr) => {
+                            const segPath = segArr.slice(0, segIdx + 1).join('/');
+                            const isLastSeg = segIdx === segArr.length - 1;
+                            return (
+                              <React.Fragment key={segPath}>
+                                <ChevronRight size={10} className="text-zinc-600 shrink-0" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setProfilePickerPath(segPath);
+                                    setOpenPickerHighlightIdx(0);
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded transition truncate max-w-[110px] shrink-0 ${
+                                    isLastSeg
+                                      ? 'bg-cyan-500/20 text-cyan-300 font-semibold'
+                                      : 'hover:bg-zinc-800 hover:text-white'
+                                  }`}
+                                  title={segPath}
+                                >
+                                  {seg}
+                                </button>
+                              </React.Fragment>
+                            );
+                          })}
+                    </div>
+
+                    <div className="max-h-44 overflow-y-auto space-y-0.5 pr-0.5">
+                      {/* Top-level Root / Inbox entry when browsing top-level folders */}
+                      {profilePickerPath === null &&
+                        (profileHierarchy.rootNoteCount > 0 || profileHierarchy.subfolders.length === 0) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setProfilePickerPath('');
+                              setOpenPickerHighlightIdx(0);
+                            }}
+                            className="w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 text-zinc-200 hover:bg-zinc-900 transition"
+                          >
+                            <span className="flex items-center gap-1.5 min-w-0">
+                              <Folder size={12} className="text-cyan-400 shrink-0" />
+                              <span className="truncate font-medium">Root / Inbox</span>
+                            </span>
+                            <span className="flex items-center gap-1.5 text-[10px] text-zinc-500 shrink-0">
+                              <span className="tabular-nums">
+                                {profileHierarchy.rootNoteCount}{' '}
+                                {profileHierarchy.rootNoteCount === 1 ? 'note' : 'notes'}
+                              </span>
+                              <ChevronRight size={12} />
+                            </span>
+                          </button>
+                        )}
+
+                      {/* Direct Parent / Subfolder Entries */}
+                      {profileHierarchy.subfolders.map(folderEntry => (
                         <button
-                          key={candidate.id}
+                          key={folderEntry.path}
                           type="button"
-                          role="option"
-                          aria-selected={isCurrent}
-                          onMouseEnter={() => setOpenPickerHighlightIdx(idx)}
-                          onClick={() => void handleSelectOpenNote(candidate)}
-                          className={`w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition ${
-                            isCurrent
-                              ? 'bg-cyan-600/25 border border-cyan-500/40 text-cyan-100'
-                              : isHighlighted
-                              ? 'bg-zinc-800 text-white'
-                              : 'text-zinc-300 hover:bg-zinc-900'
-                          }`}
+                          onClick={() => {
+                            setProfilePickerPath(folderEntry.path);
+                            setOpenPickerHighlightIdx(0);
+                          }}
+                          className="w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 text-zinc-200 hover:bg-zinc-900 transition"
                         >
                           <span className="flex items-center gap-1.5 min-w-0">
-                            <FileText
-                              size={12}
-                              className={isCurrent ? 'text-cyan-300 shrink-0' : 'text-zinc-500 shrink-0'}
-                            />
-                            <span className="truncate font-medium">{displayTitle}</span>
-                            {candidate.notebook &&
-                              (openSearchScope === 'profile' ||
-                                candidate.notebook !== openBrowseFolder) && (
-                                <span className="text-[10px] font-mono text-zinc-500 truncate shrink-0 max-w-[110px]">
-                                  {candidate.notebook}
-                                </span>
-                              )}
+                            <Folder size={12} className="text-cyan-400 shrink-0" />
+                            <span className="truncate font-medium">{folderEntry.name}</span>
                           </span>
-                          <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
-                            {formatQuickNoteRelativeTime(candidate.updatedAt)}
+                          <span className="flex items-center gap-1.5 text-[10px] text-zinc-500 shrink-0">
+                            {folderEntry.subfolderCount > 0 && (
+                              <span className="px-1 py-0.2 rounded bg-zinc-900 border border-zinc-800 text-zinc-400 tabular-nums">
+                                {folderEntry.subfolderCount}{' '}
+                                {folderEntry.subfolderCount === 1 ? 'folder' : 'folders'}
+                              </span>
+                            )}
+                            <span className="tabular-nums">
+                              {folderEntry.recursiveNoteCount}{' '}
+                              {folderEntry.recursiveNoteCount === 1 ? 'note' : 'notes'}
+                            </span>
+                            <ChevronRight size={12} />
                           </span>
                         </button>
-                      );
-                    })
-                  ) : (
-                    <div className="px-2 py-3 text-center space-y-1.5">
-                      <div className="text-[11px] text-zinc-500">
-                        {openSearchQuery
-                          ? `No matching notes found in ${
-                              openSearchScope === 'folder' ? 'this folder' : activeProfile.name
-                            }.`
-                          : `No notes in "${openBrowseFolder || 'Inbox (Root)'}".`}
-                      </div>
-                      {openSearchScope === 'folder' && (
-                        <button
-                          type="button"
-                          onClick={() => setOpenSearchScope('profile')}
-                          className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-cyan-300 text-[11px] font-medium transition"
-                        >
-                          Search all notes in {activeProfile.name}
-                        </button>
-                      )}
+                      ))}
+
+                      {/* Notes inside the drilled folder (never rendered as a flat list at top-level) */}
+                      {profilePickerPath !== null &&
+                        profileHierarchy.directNotes.map((candidate, idx) => {
+                          const isCurrent = candidate.id === openNoteId;
+                          const isHighlighted = idx === openPickerHighlightIdx;
+                          const displayTitle = getQuickNoteDisplayTitle(candidate);
+                          return (
+                            <button
+                              key={candidate.id}
+                              type="button"
+                              role="option"
+                              aria-selected={isCurrent}
+                              onMouseEnter={() => setOpenPickerHighlightIdx(idx)}
+                              onClick={() => void handleSelectOpenNote(candidate)}
+                              className={`w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition ${
+                                isCurrent
+                                  ? 'bg-cyan-600/25 border border-cyan-500/40 text-cyan-100'
+                                  : isHighlighted
+                                  ? 'bg-zinc-800 text-white'
+                                  : 'text-zinc-300 hover:bg-zinc-900'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <FileText
+                                  size={12}
+                                  className={isCurrent ? 'text-cyan-300 shrink-0' : 'text-zinc-500 shrink-0'}
+                                />
+                                <span className="truncate font-medium">{displayTitle}</span>
+                              </span>
+                              <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                                {formatQuickNoteRelativeTime(candidate.updatedAt)}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                      {profilePickerPath !== null &&
+                        profileHierarchy.subfolders.length === 0 &&
+                        profileHierarchy.directNotes.length === 0 && (
+                          <div className="px-2 py-3 text-center text-[11px] text-zinc-500">
+                            No notes inside &ldquo;{profilePickerPath ? profilePickerPath.split('/').pop() : 'Root / Inbox'}&rdquo;.
+                          </div>
+                        )}
                     </div>
-                  )}
-                </div>
+                  </div>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto space-y-0.5 pr-0.5">
+                    {openCandidates.length > 0 ? (
+                      openCandidates.map((candidate, idx) => {
+                        const isCurrent = candidate.id === openNoteId;
+                        const isHighlighted = idx === openPickerHighlightIdx;
+                        const displayTitle = getQuickNoteDisplayTitle(candidate);
+                        const showBreadcrumbHeader = openSearchScope === 'profile' && Boolean(openSearchQuery.trim());
+                        return (
+                          <button
+                            key={candidate.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isCurrent}
+                            onMouseEnter={() => setOpenPickerHighlightIdx(idx)}
+                            onClick={() => void handleSelectOpenNote(candidate)}
+                            className={`w-full text-left px-2 py-1.5 rounded-md text-xs transition ${
+                              isCurrent
+                                ? 'bg-cyan-600/25 border border-cyan-500/40 text-cyan-100'
+                                : isHighlighted
+                                ? 'bg-zinc-800 text-white'
+                                : 'text-zinc-300 hover:bg-zinc-900'
+                            }`}
+                          >
+                            {showBreadcrumbHeader && (
+                              <div className="flex items-center gap-1 text-[10px] font-mono text-cyan-300/80 truncate mb-0.5">
+                                <Folder size={10} className="shrink-0 text-cyan-400/80" />
+                                <span className="truncate">{formatFolderBreadcrumb(candidate.notebook)}</span>
+                              </div>
+                            )}
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <FileText
+                                  size={12}
+                                  className={isCurrent ? 'text-cyan-300 shrink-0' : 'text-zinc-500 shrink-0'}
+                                />
+                                <span className="truncate font-medium">{displayTitle}</span>
+                                {!showBreadcrumbHeader &&
+                                  candidate.notebook &&
+                                  candidate.notebook !== openBrowseFolder && (
+                                    <span className="text-[10px] font-mono text-zinc-500 truncate shrink-0 max-w-[110px]">
+                                      {candidate.notebook}
+                                    </span>
+                                  )}
+                              </span>
+                              <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                                {formatQuickNoteRelativeTime(candidate.updatedAt)}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <div className="px-2 py-3 text-center space-y-1.5">
+                        <div className="text-[11px] text-zinc-500">
+                          {openSearchQuery
+                            ? `No matching notes found in ${
+                                openSearchScope === 'folder' ? 'this folder' : activeProfile.name
+                              }.`
+                            : `No notes in "${openBrowseFolder || 'Inbox (Root)'}".`}
+                        </div>
+                        {openSearchScope === 'folder' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOpenSearchScope('profile');
+                              setProfilePickerPath(null);
+                              setOpenPickerHighlightIdx(0);
+                            }}
+                            className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-cyan-300 text-[11px] font-medium transition"
+                          >
+                            Browse all folders in {activeProfile.name}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -3152,13 +3371,15 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                   notebooks={allNotebooks}
                   currentNotebook={activeOpenNote.notebook || ''}
                   onSelectNotebook={targetFolder => void handleMoveOpenNoteToFolder(targetFolder)}
+                  onBrowseDirectory={handleSwitchOpenBrowseDirectory}
                   popoverPlacement="top"
                   popoverAlign="right"
-                  triggerPrefix="Saved in:"
+                  triggerPrefix="Move / Saved in:"
+                  triggerTitle="Switch directory or move this note"
                   emptyLabel="Root"
                   showParentInTrigger={false}
-                  maxTriggerWidthClass="max-w-[185px]"
-                  popoverAriaLabel="Move opened note to folder"
+                  maxTriggerWidthClass="max-w-[225px]"
+                  popoverAriaLabel="Switch directory or move opened note"
                   triggerClassName="px-2 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-cyan-500/50 text-[11px] text-zinc-200"
                 />
               </div>
