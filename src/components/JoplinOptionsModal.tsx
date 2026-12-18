@@ -184,7 +184,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [hwAccelRestartNeeded, setHwAccelRestartNeeded] = useState<boolean>(false);
   const [isSavingHwAccel, setIsSavingHwAccel] = useState<boolean>(false);
   const [tab, setTab] = useState<OptionsModalTab>(initialTab);
-  const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory | 'custom' | 'templates'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory | 'custom'>('all');
   const [isTemplateGuideOpen, setIsTemplateGuideOpen] = useState(true);
   const [search, setSearch] = useState('');
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
@@ -536,9 +536,9 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     setIsSnippetBuilderOpen(false);
   };
 
-  const isCustomOrTemplatesTab = categoryFilter === 'custom' || categoryFilter === 'templates';
+  const isCustomTab = categoryFilter === 'custom';
 
-  const filteredShortcuts = isCustomOrTemplatesTab
+  const filteredShortcuts = isCustomTab
     ? []
     : SHORTCUT_DEFINITIONS.filter(def => {
         if (categoryFilter !== 'all' && def.category !== categoryFilter) return false;
@@ -554,7 +554,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
         return true;
       });
 
-  const filteredCustomHotstrings = !isCustomOrTemplatesTab
+  const filteredCustomHotstrings = !isCustomTab
     ? []
     : customHotstrings.filter(item => {
         if (!search.trim()) return true;
@@ -1240,9 +1240,8 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     { id: 'markdown', label: 'Rich Markdown Tools' },
                     { id: 'note', label: 'Note Options' },
                     { id: 'app', label: 'Workspace' },
-                    { id: 'custom', label: `Custom Snippets (${customHotstrings.length})` },
-                    { id: 'templates', label: `Multi-Line Templates (${customHotstrings.length})` },
-                  ] as { id: 'all' | ShortcutCategory | 'custom' | 'templates'; label: string }[]).map(c => (
+                    { id: 'custom', label: `Custom Snippets & Templates (${customHotstrings.length})` },
+                  ] as { id: 'all' | ShortcutCategory | 'custom'; label: string }[]).map(c => (
                     <button
                       key={c.id}
                       type="button"
@@ -1276,59 +1275,57 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
               )}
 
               {/* Compact Guide + Builder + Custom Multi-Line Templates Tab */}
-              {isCustomOrTemplatesTab && (
+              {isCustomTab && (
                 <div className="space-y-3.5">
-                  {categoryFilter === 'templates' && (
-                    <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl overflow-hidden">
-                      <button
-                        type="button"
-                        onClick={() => setIsTemplateGuideOpen(prev => !prev)}
-                        className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-cyan-500/5 transition"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Info size={14} className="text-cyan-400 shrink-0" />
-                          <span className="font-semibold text-white text-xs">
-                            How to Use Multi-Line Hotstrings &amp; Hotkeys
-                          </span>
-                          {!isTemplateGuideOpen && (
-                            <span className="text-[11px] text-cyan-200/80 truncate hidden sm:inline">
-                              · Type <code className="font-mono text-emerald-300">;meet;</code> + Space/Enter ·{' '}
-                              <code className="font-mono text-emerald-300">{'{{DATE}}'}</code> /{' '}
-                              <code className="font-mono text-emerald-300">{'{{TIME}}'}</code>
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-cyan-300 shrink-0">
-                          {isTemplateGuideOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setIsTemplateGuideOpen(prev => !prev)}
+                      className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-cyan-500/5 transition"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Info size={14} className="text-cyan-400 shrink-0" />
+                        <span className="font-semibold text-white text-xs">
+                          How to Use Multi-Line Hotstrings &amp; Hotkeys
                         </span>
-                      </button>
+                        {!isTemplateGuideOpen && (
+                          <span className="text-[11px] text-cyan-200/80 truncate hidden sm:inline">
+                            · Type <code className="font-mono text-emerald-300">;meet;</code> + Space/Enter ·{' '}
+                            <code className="font-mono text-emerald-300">{'{{DATE}}'}</code> /{' '}
+                            <code className="font-mono text-emerald-300">{'{{TIME}}'}</code>
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-cyan-300 shrink-0">
+                        {isTemplateGuideOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                      </span>
+                    </button>
 
-                      {isTemplateGuideOpen && (
-                        <div className="px-3.5 pb-3 pt-1 border-t border-cyan-500/20 grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px] text-cyan-100/90">
-                          <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
-                            <div className="font-semibold text-white">1. Trigger a Template</div>
-                            <div className="text-zinc-300 leading-relaxed">
-                              Type a hotstring like <code className="font-mono text-emerald-300">;meet;</code> directly in the editor or Quick Note (expands as you finish or press Space/Enter).
-                            </div>
-                          </div>
-                          <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
-                            <div className="font-semibold text-white">2. Dynamic Placeholders</div>
-                            <div className="text-zinc-300 leading-relaxed">
-                              Use <code className="font-mono text-emerald-300">{'{{DATE}}'}</code>,{' '}
-                              <code className="font-mono text-emerald-300">{'{{TIME}}'}</code>, or{' '}
-                              <code className="font-mono text-emerald-300">{'{{DATETIME}}'}</code> to insert live timestamps automatically.
-                            </div>
-                          </div>
-                          <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
-                            <div className="font-semibold text-white">3. Edit or Pair with Hotkeys</div>
-                            <div className="text-zinc-300 leading-relaxed">
-                              Click <strong className="text-cyan-300">+ New Template</strong> or the pencil icon for multi-line blocks, or bind built-in actions to keyboard hotkeys in <strong className="text-white">All</strong>.
-                            </div>
+                    {isTemplateGuideOpen && (
+                      <div className="px-3.5 pb-3 pt-1 border-t border-cyan-500/20 grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px] text-cyan-100/90">
+                        <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
+                          <div className="font-semibold text-white">1. Trigger a Template</div>
+                          <div className="text-zinc-300 leading-relaxed">
+                            Type a hotstring like <code className="font-mono text-emerald-300">;meet;</code> directly in the editor or Quick Note (expands as you finish or press Space/Enter).
                           </div>
                         </div>
-                      )}
-                    </div>
-                  )}
+                        <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
+                          <div className="font-semibold text-white">2. Dynamic Placeholders</div>
+                          <div className="text-zinc-300 leading-relaxed">
+                            Use <code className="font-mono text-emerald-300">{'{{DATE}}'}</code>,{' '}
+                            <code className="font-mono text-emerald-300">{'{{TIME}}'}</code>, or{' '}
+                            <code className="font-mono text-emerald-300">{'{{DATETIME}}'}</code> to insert live timestamps automatically.
+                          </div>
+                        </div>
+                        <div className="bg-zinc-950/50 border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5">
+                          <div className="font-semibold text-white">3. Edit or Pair with Hotkeys</div>
+                          <div className="text-zinc-300 leading-relaxed">
+                            Click <strong className="text-cyan-300">+ New Template</strong> or the pencil icon for multi-line blocks, or bind built-in actions to keyboard hotkeys in <strong className="text-white">All</strong>.
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   {/* Collapsible Custom Text-Expansion Hotstring / Template Builder */}
                   <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl overflow-hidden">
@@ -1506,7 +1503,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
               )}
 
               {/* Built-in Hotkeys & Hotstrings Column Header + Rows */}
-              {!isCustomOrTemplatesTab && (
+              {!isCustomTab && (
                 <>
                   <div className="border border-zinc-800 rounded-xl divide-y divide-zinc-800/80 bg-zinc-950/60 overflow-hidden">
                     <div className="hidden md:grid grid-cols-[1fr_195px_185px] gap-3 px-4 py-2 bg-zinc-900/80 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
@@ -1521,10 +1518,10 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                         {search.trim() && customHotstrings.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => setCategoryFilter('templates')}
+                            onClick={() => setCategoryFilter('custom')}
                             className="text-xs text-cyan-400 hover:text-cyan-300 font-medium underline underline-offset-2"
                           >
-                            Search in Multi-Line Templates ({customHotstrings.length})
+                            Search in Custom Snippets &amp; Templates ({customHotstrings.length})
                           </button>
                         )}
                       </div>
@@ -1642,10 +1639,10 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setCategoryFilter('templates')}
+                      onClick={() => setCategoryFilter('custom')}
                       className="text-cyan-300 hover:text-white font-medium shrink-0 transition"
                     >
-                      Manage Multi-Line Templates ({customHotstrings.length}) →
+                      Manage Custom Snippets &amp; Templates ({customHotstrings.length}) →
                     </button>
                   </div>
                 </>
