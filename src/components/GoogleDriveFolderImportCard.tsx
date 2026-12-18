@@ -42,6 +42,13 @@ import {
   listDriveFolderContents,
 } from '../services/sync/adapters/googleDriveAdapter';
 import {
+  listAllDropboxFolders,
+  listDropboxFolderContents,
+} from '../services/sync/adapters/dropboxAdapter';
+import {
+  listOneDriveFolderContents,
+} from '../services/sync/adapters/oneDriveAdapter';
+import {
   GDRIVE_EXPIRED_MESSAGE,
   fetchGoogleDriveToken,
   getCurrentUser,
@@ -55,10 +62,26 @@ import {
   subscribeToDriveAuthChanges,
 } from '../services/auth/firebaseAuth';
 import {
+  DEFAULT_DROPBOX_APP_KEY,
+  getPersistedOAuthToken,
+  getValidDropboxAccessToken,
   getValidGoogleAccessToken,
   hasGoogleRefreshSession,
+  hydrateDropboxSessionFromSafeStorage,
   hydrateGoogleSessionFromSafeStorage,
+  signInWithDropbox,
 } from '../services/auth/directOAuth';
+
+type DriveImportProvider = 'gdrive' | 'dropbox' | 'onedrive';
+
+const PROVIDER_META: Record<
+  DriveImportProvider,
+  { label: string; rootId: string; rootLabel: string; hasShared: boolean }
+> = {
+  gdrive: { label: 'Google Drive', rootId: 'root', rootLabel: 'My Drive', hasShared: true },
+  dropbox: { label: 'Dropbox', rootId: '', rootLabel: 'Dropbox', hasShared: false },
+  onedrive: { label: 'OneDrive', rootId: 'root', rootLabel: 'My Drive', hasShared: true },
+};
 
 interface GoogleDriveFolderImportCardProps {
   isOpen: boolean;
@@ -82,6 +105,7 @@ interface GoogleDriveFolderImportCardProps {
   isSyncing: boolean;
   syncProgress: SyncProgress;
   driveSessionExpired?: boolean;
+  onOpenSyncSettings?: () => void;
 }
 
 export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardProps> = ({
@@ -96,9 +120,18 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   isSyncing,
   syncProgress,
   driveSessionExpired = false,
+  onOpenSyncSettings,
 }) => {
   const activeProfileId = activeProfile?.id;
   const activeProfileSlug = activeProfile?.slug || syncConfig?.profileSlug || 'main';
+  const [provider, setProvider] = useState<DriveImportProvider>('gdrive');
+  const [hasDropboxToken, setHasDropboxToken] = useState<boolean>(() =>
+    Boolean(syncConfig?.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId))
+  );
+  const [hasOneDriveToken, setHasOneDriveToken] = useState<boolean>(() =>
+    Boolean(syncConfig?.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId))
+  );
+  const [isProviderAuthBusy, setIsProviderAuthBusy] = useState<boolean>(false);
 
   const [currentUser, setCurrentUser] = useState<User | null>(getCurrentUser());
   const [hasGoogleSessionState, setHasGoogleSessionState] = useState<boolean>(() =>
@@ -155,11 +188,21 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
       setHasFullDriveToken(getGoogleDriveTokenScope(activeProfileId) === 'full');
       setIsTokenExpiredState(driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId));
       setHasGoogleSessionState(hasGoogleDriveSession(activeProfileId));
+      setHasDropboxToken(
+        Boolean(syncConfig?.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId))
+      );
+      setHasOneDriveToken(
+        Boolean(syncConfig?.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId))
+      );
     };
 
     if (isOpen) {
       syncLocalAuthState();
       void hydrateGoogleSessionFromSafeStorage(activeProfileId).then(hydrated => {
+        if (cancelled || !hydrated) return;
+        syncLocalAuthState();
+      });
+      void hydrateDropboxSessionFromSafeStorage(activeProfileId).then(hydrated => {
         if (cancelled || !hydrated) return;
         syncLocalAuthState();
       });
@@ -175,7 +218,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
       unsubAuth();
       unsubDrive();
     };
-  }, [isOpen, activeProfileId, driveSessionExpired]);
+  }, [isOpen, activeProfileId, driveSessionExpired, syncConfig?.dropboxAccessToken, syncConfig?.oneDriveAccessToken]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -194,8 +237,8 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
       return;
     }
 
-    const token = getGoogleDriveAccessToken('full', activeProfileId);
-    if (!token) {
+    if (provider === 'onedrive') {
+      // OneDrive uses live current-folder filtering without a full recursive index call
       return;
     }
 
@@ -203,7 +246,24 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
     const timer = window.setTimeout(async () => {
       setSearchingAllFolders(true);
       try {
-        const all = await listAllDriveFolders(token, '');
+        let all: DriveFolderSearchResult[] = [];
+        if (provider === 'gdrive') {
+          const token = getGoogleDriveAccessToken('full', activeProfileId);
+          if (!token) return;
+          all = await listAllDriveFolders(token, '');
+        } else {
+          const token = await getValidDropboxAccessToken({
+            profileId: activeProfileId,
+            clientId: syncConfig?.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+          }).catch(() => '');
+          const resolvedToken =
+            token || syncConfig?.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId);
+          if (!resolvedToken) return;
+          all = await listAllDropboxFolders(resolvedToken, {
+            profileId: activeProfileId,
+            clientId: syncConfig?.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+          });
+        }
         if (cancelled) return;
         setAllDriveFoldersCache(all);
         const latestQ = folderSearchQuery.trim().toLowerCase();
@@ -217,7 +277,9 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
       } catch (err) {
         if (!cancelled) {
           setDriveError(
-            err instanceof Error ? err.message : 'Could not search Google Drive folders.'
+            err instanceof Error
+              ? err.message
+              : `Could not search ${PROVIDER_META[provider].label} folders.`
           );
         }
       } finally {
@@ -231,7 +293,16 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [folderSearchQuery, allDriveFoldersCache, isOpen, activeProfileId, hasFullDriveToken]);
+  }, [
+    folderSearchQuery,
+    allDriveFoldersCache,
+    isOpen,
+    activeProfileId,
+    hasFullDriveToken,
+    provider,
+    syncConfig?.dropboxAccessToken,
+    syncConfig?.dropboxClientId,
+  ]);
 
   const currentFolder = folderStack[folderStack.length - 1];
   const folderFilterQ = folderSearchQuery.trim().toLowerCase();
@@ -299,21 +370,103 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
     return token;
   };
 
+  const resolveProviderToken = async (
+    targetProvider: DriveImportProvider,
+    forceConsent = false
+  ): Promise<string> => {
+    if (targetProvider === 'gdrive') {
+      return getFullDriveImportToken(forceConsent);
+    }
+    if (targetProvider === 'dropbox') {
+      const fresh = await getValidDropboxAccessToken({
+        profileId: activeProfileId,
+        clientId: syncConfig?.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+      }).catch(() => '');
+      const token =
+        fresh || syncConfig?.dropboxAccessToken?.trim() || getPersistedOAuthToken('dropbox', activeProfileId);
+      if (!token) {
+        throw new Error('Connect Dropbox first to browse and import folders.');
+      }
+      setHasDropboxToken(true);
+      return token;
+    }
+    const token =
+      syncConfig?.oneDriveAccessToken?.trim() || getPersistedOAuthToken('onedrive', activeProfileId);
+    if (!token) {
+      throw new Error('Connect OneDrive in Options → Sync & Backup to browse and import folders.');
+    }
+    setHasOneDriveToken(true);
+    return token;
+  };
+
+  const handleSwitchProvider = (nextProvider: DriveImportProvider) => {
+    if (nextProvider === provider) return;
+    const meta = PROVIDER_META[nextProvider];
+    setProvider(nextProvider);
+    setDriveFolders([]);
+    setDriveFiles([]);
+    setSelectedDriveFileIds(new Set());
+    setFolderStack([{ id: meta.rootId, name: meta.rootLabel }]);
+    setSelectedImportFolder({ id: meta.rootId, name: meta.rootLabel, path: meta.rootLabel });
+    setFolderSearchQuery('');
+    setAllDriveFoldersCache(null);
+    setFolderSearchResults(null);
+    setDriveError(null);
+    setImportSummary(null);
+    setImportDetails(null);
+  };
+
+  const handleConnectDropbox = async () => {
+    setDriveError(null);
+    setIsProviderAuthBusy(true);
+    try {
+      const res = await signInWithDropbox({
+        clientId: syncConfig?.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+        profileId: activeProfileId,
+      });
+      setHasDropboxToken(true);
+      if (syncConfig && onUpdateSyncConfig) {
+        onUpdateSyncConfig({
+          ...syncConfig,
+          dropboxAccessToken: res.accessToken,
+        });
+      }
+      await handleBrowseDriveFolders('', [{ id: '', name: 'Dropbox' }], false, res.accessToken, 'dropbox');
+    } catch (err) {
+      setDriveError(err instanceof Error ? err.message : 'Dropbox sign-in failed.');
+    } finally {
+      setIsProviderAuthBusy(false);
+    }
+  };
+
   const handleBrowseDriveFolders = async (
-    targetFolderId = 'root',
+    targetFolderId?: string,
     newStack?: { id: string; name: string }[],
     forceConsent = false,
-    explicitToken?: string
+    explicitToken?: string,
+    explicitProvider?: DriveImportProvider
   ) => {
+    const activeProvider = explicitProvider || provider;
+    const meta = PROVIDER_META[activeProvider];
+    const resolvedTarget = targetFolderId !== undefined ? targetFolderId : meta.rootId;
+
     setDriveError(null);
     setLoadingFolders(true);
     setFolderSearchResults(null);
-    if (targetFolderId === 'root' || forceConsent) {
+    if (resolvedTarget === meta.rootId || forceConsent) {
       setAllDriveFoldersCache(null);
     }
     try {
-      const token = explicitToken || (await getFullDriveImportToken(forceConsent));
-      const contents = await listDriveFolderContents(token, targetFolderId);
+      const token = explicitToken || (await resolveProviderToken(activeProvider, forceConsent));
+      const contents =
+        activeProvider === 'gdrive'
+          ? await listDriveFolderContents(token, resolvedTarget)
+          : activeProvider === 'dropbox'
+          ? await listDropboxFolderContents(token, resolvedTarget, {
+              profileId: activeProfileId,
+              clientId: syncConfig?.dropboxClientId || DEFAULT_DROPBOX_APP_KEY,
+            })
+          : await listOneDriveFolderContents(token, resolvedTarget);
       setDriveFolders(contents.folders);
       setDriveFiles(contents.files);
       setSelectedDriveFileIds(new Set());
@@ -322,13 +475,15 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
         setFolderStack(newStack);
       }
       const activeTail = activeStack[activeStack.length - 1] || {
-        id: targetFolderId,
-        name: 'My Drive',
+        id: resolvedTarget,
+        name: meta.rootLabel,
       };
       const fullPath = activeStack.map(s => s.name).join(' / ');
       setSelectedImportFolder({ id: activeTail.id, name: activeTail.name, path: fullPath });
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Could not load Google Drive folders.');
+      setDriveError(
+        err instanceof Error ? err.message : `Could not load ${meta.label} folders.`
+      );
     } finally {
       setLoadingFolders(false);
     }
@@ -396,7 +551,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
 
   const handleEnterFolder = (folder: DriveFolder) => {
     const nextStack = [...folderStack, { id: folder.id, name: folder.name }];
-    if (syncConfig && onUpdateSyncConfig) {
+    if (provider === 'gdrive' && syncConfig && onUpdateSyncConfig) {
       onUpdateSyncConfig({
         ...syncConfig,
         gdriveFolderId: folder.id,
@@ -409,7 +564,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   const handleSelectFolderRow = (folder: { id: string; name: string }, explicitPath?: string) => {
     const path = explicitPath || [...folderStack.map(s => s.name), folder.name].join(' / ');
     setSelectedImportFolder({ id: folder.id, name: folder.name, path });
-    if (syncConfig && onUpdateSyncConfig) {
+    if (provider === 'gdrive' && syncConfig && onUpdateSyncConfig) {
       onUpdateSyncConfig({
         ...syncConfig,
         gdriveFolderId: folder.id === 'root' ? undefined : folder.id,
@@ -421,7 +576,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   const handleJumpBreadcrumb = (idx: number) => {
     const nextStack = folderStack.slice(0, idx + 1);
     const target = nextStack[nextStack.length - 1];
-    if (syncConfig && onUpdateSyncConfig) {
+    if (provider === 'gdrive' && syncConfig && onUpdateSyncConfig) {
       onUpdateSyncConfig({
         ...syncConfig,
         gdriveFolderId: target.id === 'root' || target.id === '__shared__' ? undefined : target.id,
@@ -437,12 +592,13 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
   };
 
   const handleOpenSearchResult = (res: DriveFolderSearchResult) => {
-    const isShared = res.path.startsWith('Shared');
+    const meta = PROVIDER_META[provider];
+    const isShared = provider !== 'dropbox' && res.path.startsWith('Shared');
     const rootEntry = isShared
       ? { id: '__shared__', name: 'Shared with me' }
-      : { id: 'root', name: 'My Drive' };
+      : { id: meta.rootId, name: meta.rootLabel };
     const nextStack = [rootEntry, { id: res.id, name: res.name }];
-    if (syncConfig && onUpdateSyncConfig) {
+    if (provider === 'gdrive' && syncConfig && onUpdateSyncConfig) {
       onUpdateSyncConfig({
         ...syncConfig,
         gdriveFolderId: res.id,
@@ -471,27 +627,35 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
 
   const handleScanAndImport = async () => {
     if (!onImportCloudDirectory) return;
+    const meta = PROVIDER_META[provider];
     setDriveError(null);
     setImportSummary(null);
     setImportDetails(null);
     setHasRunInSession(true);
     try {
-      const token = await getFullDriveImportToken(false);
+      const token = await resolveProviderToken(provider, false);
       const destNotebook =
         destinationMode === 'custom' && customDestNotebook.trim()
           ? customDestNotebook.trim()
           : undefined;
-      const scanId = selectedImportFolder.id || 'root';
-      const scanName = selectedImportFolder.name || 'My Drive';
-      const res = await onImportCloudDirectory('gdrive', scanId, scanName, token, destNotebook);
+      const scanId =
+        provider === 'dropbox'
+          ? selectedImportFolder.id || ''
+          : selectedImportFolder.id === '__shared__'
+          ? 'root'
+          : selectedImportFolder.id || 'root';
+      const scanName = selectedImportFolder.name || meta.rootLabel;
+      const res = await onImportCloudDirectory(provider, scanId, scanName, token, destNotebook);
       setImportDetails(res);
       setImportSummary(
-        `Google Drive "${scanName}" import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
+        `${meta.label} "${scanName}" import complete: ${res.scannedSubfoldersCount} subfolder(s) scanned, ${res.importedCount} imported, ${res.updatedCount} updated, ${res.skippedItems.length} skipped${
           res.removedDuplicatesCount > 0 ? `, ${res.removedDuplicatesCount} duplicate(s) cleaned` : ''
         }${res.failedCount > 0 ? `, ${res.failedCount} failed` : ''}.`
       );
     } catch (err) {
-      setDriveError(err instanceof Error ? err.message : 'Failed to scan Google Drive folder.');
+      setDriveError(
+        err instanceof Error ? err.message : `Failed to scan ${meta.label} folder.`
+      );
     }
   };
 
@@ -533,38 +697,124 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
 
   return (
     <div className="space-y-4 text-xs text-zinc-300">
-      {!currentUser && !hasGoogleSessionState && !hasFullDriveToken && !hasDriveToken && (
+      {/* Drive Source Switcher: Google Drive | Dropbox | OneDrive */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          role="tablist"
+          aria-label="Drive Importer source"
+          className="inline-flex items-center gap-1 p-1 bg-zinc-900 border border-zinc-800 rounded-xl"
+        >
+          {(['gdrive', 'dropbox', 'onedrive'] as DriveImportProvider[]).map(p => {
+            const active = provider === p;
+            const connected =
+              p === 'gdrive'
+                ? Boolean(currentUser || hasGoogleSessionState || hasFullDriveToken || hasDriveToken)
+                : p === 'dropbox'
+                ? hasDropboxToken
+                : hasOneDriveToken;
+            return (
+              <button
+                key={p}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleSwitchProvider(p)}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition ${
+                  active
+                    ? 'bg-cyan-600 text-white shadow-sm font-semibold'
+                    : 'text-zinc-400 hover:text-white hover:bg-zinc-800/70'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    connected ? 'bg-emerald-400' : 'bg-zinc-600'
+                  }`}
+                />
+                <span>{PROVIDER_META[p].label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Friendly Connect Prompts Per Selected Drive */}
+      {provider === 'gdrive' &&
+        !currentUser &&
+        !hasGoogleSessionState &&
+        !hasFullDriveToken &&
+        !hasDriveToken && (
+          <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-zinc-300 flex items-center gap-2">
+              <UserCheck size={15} className="text-cyan-400" />
+              Sign in with Google to browse and import folders from Google Drive.
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleGoogleSignIn('full')}
+              disabled={isGoogleAuthBusy}
+              className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              <UserCheck size={13} /> Sign in with Google
+            </button>
+          </div>
+        )}
+
+      {provider === 'gdrive' &&
+        (currentUser || hasGoogleSessionState) &&
+        isTokenExpiredState &&
+        !hasFullDriveToken && (
+          <div className="bg-amber-950/35 p-3.5 rounded-xl border border-amber-500/40 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-amber-200 flex items-center gap-2">
+              <AlertCircle size={15} className="text-amber-400 shrink-0" />
+              {GDRIVE_EXPIRED_MESSAGE}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleRefreshDriveSession()}
+              disabled={isGoogleAuthBusy}
+              className="bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              <RefreshCw size={12} className={isGoogleAuthBusy ? 'animate-spin' : ''} />
+              Reconnect Google Drive
+            </button>
+          </div>
+        )}
+
+      {provider === 'dropbox' && !hasDropboxToken && (
         <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
           <span className="text-zinc-300 flex items-center gap-2">
             <UserCheck size={15} className="text-cyan-400" />
-            Sign in with Google to browse and import folders from Google Drive.
+            Dropbox is not linked yet. Connect your account to browse and import folders.
           </span>
-          <button
-            type="button"
-            onClick={() => void handleGoogleSignIn('full')}
-            disabled={isGoogleAuthBusy}
-            className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-          >
-            <UserCheck size={13} /> Sign in with Google
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleConnectDropbox()}
+              disabled={isProviderAuthBusy}
+              className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              <UserCheck size={13} />
+              {isProviderAuthBusy ? 'Connecting...' : 'Connect Dropbox'}
+            </button>
+          </div>
         </div>
       )}
 
-      {(currentUser || hasGoogleSessionState) && isTokenExpiredState && !hasFullDriveToken && (
-        <div className="bg-amber-950/35 p-3.5 rounded-xl border border-amber-500/40 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-amber-200 flex items-center gap-2">
-            <AlertCircle size={15} className="text-amber-400 shrink-0" />
-            {GDRIVE_EXPIRED_MESSAGE}
+      {provider === 'onedrive' && !hasOneDriveToken && (
+        <div className="bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-800 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-zinc-300 flex items-center gap-2">
+            <UserCheck size={15} className="text-cyan-400" />
+            OneDrive is not linked yet. Connect it in <strong className="text-white">Options &rarr; Sync &amp; Backup</strong> to browse folders.
           </span>
-          <button
-            type="button"
-            onClick={() => void handleRefreshDriveSession()}
-            disabled={isGoogleAuthBusy}
-            className="bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-          >
-            <RefreshCw size={12} className={isGoogleAuthBusy ? 'animate-spin' : ''} />
-            Reconnect Google Drive
-          </button>
+          {onOpenSyncSettings && (
+            <button
+              type="button"
+              onClick={onOpenSyncSettings}
+              className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+            >
+              Open Sync &amp; Backup
+            </button>
+          )}
         </div>
       )}
 
@@ -572,30 +822,41 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <span className="font-semibold text-white flex items-center gap-1.5 text-sm">
-              <FolderSearch size={15} className="text-cyan-400" /> Import Any Google Drive Folder or .md Files
+              <FolderSearch size={15} className="text-cyan-400" /> Drive Importer &mdash; {PROVIDER_META[provider].label}
             </span>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Browse <strong className="text-zinc-200">My Drive</strong> or{' '}
-              <strong className="text-zinc-200">Shared with me</strong>, filter folders as you type,
-              or select specific <code className="text-cyan-300">.md</code> files to import.
+              Browse <strong className="text-zinc-200">{PROVIDER_META[provider].rootLabel}</strong>
+              {PROVIDER_META[provider].hasShared && (
+                <>
+                  {' '}or <strong className="text-zinc-200">Shared with me</strong>
+                </>
+              )}
+              , filter folders as you type, or select <code className="text-cyan-300">.md</code> files to import.
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {(currentUser || hasGoogleSessionState) && !hasDriveToken && !hasFullDriveToken && (
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignIn('full')}
-                disabled={isGoogleAuthBusy}
-                className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-                title="Grant read/browse access to all folders in Google Drive"
-              >
-                <FolderSearch size={12} /> Authorize Full Drive
-              </button>
-            )}
+            {provider === 'gdrive' &&
+              (currentUser || hasGoogleSessionState) &&
+              !hasDriveToken &&
+              !hasFullDriveToken && (
+                <button
+                  type="button"
+                  onClick={() => void handleGoogleSignIn('full')}
+                  disabled={isGoogleAuthBusy}
+                  className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  title="Grant read/browse access to all folders in Google Drive"
+                >
+                  <FolderSearch size={12} /> Authorize Full Drive
+                </button>
+              )}
             <button
               type="button"
               onClick={() =>
-                void handleBrowseDriveFolders(currentFolder.id, folderStack, !hasFullDriveToken)
+                void handleBrowseDriveFolders(
+                  currentFolder.id,
+                  folderStack,
+                  provider === 'gdrive' && !hasFullDriveToken
+                )
               }
               disabled={loadingFolders}
               className="bg-zinc-800 hover:bg-zinc-700 text-white px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition"
@@ -611,33 +872,39 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
           <button
             type="button"
             onClick={() =>
-              void handleBrowseDriveFolders('root', [{ id: 'root', name: 'My Drive' }], !hasFullDriveToken)
-            }
-            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition ${
-              folderStack[0]?.id === 'root' && !folderSearchResults
-                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
-                : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
-            }`}
-          >
-            <HardDrive size={12} /> My Drive
-          </button>
-          <button
-            type="button"
-            onClick={() =>
               void handleBrowseDriveFolders(
-                '__shared__',
-                [{ id: '__shared__', name: 'Shared with me' }],
-                !hasFullDriveToken
+                PROVIDER_META[provider].rootId,
+                [{ id: PROVIDER_META[provider].rootId, name: PROVIDER_META[provider].rootLabel }],
+                provider === 'gdrive' && !hasFullDriveToken
               )
             }
             className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition ${
-              folderStack[0]?.id === '__shared__' && !folderSearchResults
+              folderStack[0]?.id === PROVIDER_META[provider].rootId && !folderSearchResults
                 ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
                 : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
             }`}
           >
-            <Users size={12} /> Shared with me
+            <HardDrive size={12} /> {PROVIDER_META[provider].rootLabel}
           </button>
+          {PROVIDER_META[provider].hasShared && (
+            <button
+              type="button"
+              onClick={() =>
+                void handleBrowseDriveFolders(
+                  '__shared__',
+                  [{ id: '__shared__', name: 'Shared with me' }],
+                  provider === 'gdrive' && !hasFullDriveToken
+                )
+              }
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition ${
+                folderStack[0]?.id === '__shared__' && !folderSearchResults
+                  ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+              }`}
+            >
+              <Users size={12} /> Shared with me
+            </button>
+          )}
           <div className="relative flex-1 min-w-[190px]">
             <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-500" />
             <input
@@ -926,7 +1193,7 @@ export const GoogleDriveFolderImportCard: React.FC<GoogleDriveFolderImportCardPr
             Selected folder: <strong className="text-cyan-300">{selectedImportFolder.path}</strong>
           </span>
           <div className="flex flex-wrap items-center gap-2">
-            {selectedDriveFileIds.size > 0 && onImportSpecificDriveFiles && (
+            {provider === 'gdrive' && selectedDriveFileIds.size > 0 && onImportSpecificDriveFiles && (
               <button
                 type="button"
                 onClick={() => void handleImportSelectedFiles()}

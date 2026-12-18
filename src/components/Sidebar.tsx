@@ -32,6 +32,7 @@ import {
   Cloud,
   Settings,
   MoreVertical,
+  HelpCircle,
 } from 'lucide-react';
 import {
   AppThemePreset,
@@ -93,6 +94,7 @@ interface SidebarProps {
   onMoveNotesToFolder?: (noteIds: string[], targetNotebook: string) => Promise<number> | void;
   onMoveFolder?: (folderId: string, targetParentId: string | null) => Promise<void> | void;
   onOpenFolderMover?: (folderPath: string) => void;
+  onOpenGuide?: () => void;
 }
 
 interface NotebookTreeNode {
@@ -242,6 +244,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onMoveNotesToFolder,
   onMoveFolder,
   onOpenFolderMover,
+  onOpenGuide,
 }) => {
   const [expandedNotebooks, setExpandedNotebooks] = useState<Set<string>>(() =>
     getNotebookAncestorChain(selectedNotebook || lastNotebookPath)
@@ -510,6 +513,17 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             )}
             <span className={`w-2 h-2 rounded-full ${syncDotClass} absolute top-1.5 right-1.5`} />
           </button>
+          {onOpenGuide && (
+            <button
+              type="button"
+              onClick={onOpenGuide}
+              className="p-2 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-cyan-300 transition"
+              title="Guide — Shortcuts, Hotstrings & Tips (Local-only)"
+              aria-label="Open NoteNotes Guide"
+            >
+              <HelpCircle size={19} />
+            </button>
+          )}
           <button
             type="button"
             onClick={() => onOpenOptionsModal('options')}
@@ -1362,46 +1376,61 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => onOpenOptionsModal('options')}
-          className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition ${
-            syncPaused
-              ? 'bg-amber-500/10 hover:bg-amber-500/20 text-zinc-100 border border-amber-500/30'
-              : 'bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 border border-transparent hover:border-zinc-700/80'
-          }`}
-          title={`Options, Sync & Import (${shortcuts['app.openOptions'] || 'Ctrl+,'}) · ${syncDotTitle}`}
-          aria-label="Open NoteNotes Options"
-        >
-          <span className="flex items-center gap-2 min-w-0">
-            <Sliders size={14} className="text-cyan-400 shrink-0" />
-            <span className="font-medium truncate">Options</span>
-          </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => onOpenOptionsModal('options')}
+            className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium transition ${
+              syncPaused
+                ? 'bg-amber-500/10 hover:bg-amber-500/20 text-zinc-100 border border-amber-500/30'
+                : 'bg-zinc-800/70 hover:bg-zinc-800 text-zinc-200 border border-transparent hover:border-zinc-700/80'
+            }`}
+            title={`Options, Sync & Import (${shortcuts['app.openOptions'] || 'Ctrl+,'}) · ${syncDotTitle}`}
+            aria-label="Open NoteNotes Options"
+          >
+            <span className="flex items-center gap-2 min-w-0">
+              <Sliders size={14} className="text-cyan-400 shrink-0" />
+              <span className="font-medium truncate">Options</span>
+            </span>
 
-          <span className="flex items-center gap-1.5 shrink-0">
-            {!syncPaused && (
-              <AutoSyncCountdown
-                compact
-                nextAutoSyncAt={nextAutoSyncAt}
-                intervalMinutes={normalizeSyncIntervalMinutes(
-                  syncConfig?.syncIntervalMinutes,
-                  syncConfig?.autoSync
-                )}
-                syncPaused={syncPaused}
-                isConfigured={isSyncTargetConfigured(syncConfig, activeProfile?.id)}
-                syncMode={getEffectiveSyncMode(syncConfig)}
-              />
-            )}
-            {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
-              <RefreshCw size={12} className="animate-spin text-cyan-400 shrink-0" />
-            ) : (
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`}
-                title={syncDotTitle}
-              />
-            )}
-          </span>
-        </button>
+            <span className="flex items-center gap-1.5 shrink-0">
+              {!syncPaused && (
+                <AutoSyncCountdown
+                  compact
+                  nextAutoSyncAt={nextAutoSyncAt}
+                  intervalMinutes={normalizeSyncIntervalMinutes(
+                    syncConfig?.syncIntervalMinutes,
+                    syncConfig?.autoSync
+                  )}
+                  syncPaused={syncPaused}
+                  isConfigured={isSyncTargetConfigured(syncConfig, activeProfile?.id)}
+                  syncMode={getEffectiveSyncMode(syncConfig)}
+                />
+              )}
+              {isSyncing || driveBackupStatus?.state === 'backing-up' ? (
+                <RefreshCw size={12} className="animate-spin text-cyan-400 shrink-0" />
+              ) : (
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${syncDotClass}`}
+                  title={syncDotTitle}
+                />
+              )}
+            </span>
+          </button>
+
+          {onOpenGuide && (
+            <button
+              type="button"
+              onClick={onOpenGuide}
+              className="px-2.5 py-2 rounded-lg text-xs font-medium bg-zinc-800/70 hover:bg-zinc-800 text-zinc-300 hover:text-cyan-300 border border-transparent hover:border-zinc-700/80 flex items-center gap-1 transition shrink-0"
+              title="Open NoteNotes Interactive Guide (Local-only · Never synced)"
+              aria-label="Open NoteNotes Guide"
+            >
+              <HelpCircle size={13} className="text-cyan-400 shrink-0" />
+              <span>Guide</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Folder Context Menu (⋮ or right-click) */}

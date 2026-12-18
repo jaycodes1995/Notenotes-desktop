@@ -30,6 +30,7 @@ export default function App() {
     lineIndex: number;
     nonce: number;
   } | null>(null);
+  const [isGuideModalOpen, setIsGuideModalOpen] = useState(false);
 
   const {
     setIsSidebarOpen,
@@ -108,6 +109,7 @@ export default function App() {
         onMoveNotesToFolder={handleMoveNotesToFolder}
         onMoveFolder={vault.moveFolder}
         onOpenFolderMover={openFolderMover}
+        onOpenGuide={() => setIsGuideModalOpen(true)}
       />
       {vault.isSidebarOpen && (
         <ResizeHandle
@@ -192,6 +194,8 @@ export default function App() {
         onCloseFolderMover={closeFolderMover}
         onRunPluginEditorAction={handleRunPluginAction}
         onRunPluginNoteTransformer={handleRunPluginTransformer}
+        isGuideModalOpen={isGuideModalOpen}
+        onCloseGuideModal={() => setIsGuideModalOpen(false)}
       />
     </div>
   );

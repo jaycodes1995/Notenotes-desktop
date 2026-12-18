@@ -1539,6 +1539,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
               onImportSpecificDriveFiles={onImportSpecificDriveFiles}
               notebooks={notebooks}
               driveSessionExpired={driveSessionExpired}
+              onOpenSyncSettings={() => handleSelectTab('sync')}
             />
           )}
 

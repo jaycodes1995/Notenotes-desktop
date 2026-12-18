@@ -1,8 +1,12 @@
-import { Note, SyncConfig, SyncProgress } from '../../../types/note';
+import { DriveFolder, Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
 import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
-import { CloudImportResult } from './googleDriveAdapter';
+import {
+  CloudImportResult,
+  DriveBrowseFile,
+  DriveFolderSearchResult,
+} from './googleDriveAdapter';
 import {
   getActiveProfileId,
   listProfiles,
@@ -232,6 +236,176 @@ async function listFolder(config: SyncConfig, folderPath: string): Promise<Dropb
   }
 
   return entries;
+}
+
+export async function listDropboxFolderContents(
+  token: string,
+  folderPath = '',
+  refreshOptions?: { profileId?: string; clientId?: string }
+): Promise<{ folders: DriveFolder[]; files: DriveBrowseFile[] }> {
+  const normalizedPath = normalizeDropboxPath(folderPath);
+  let activeToken = token.trim();
+  const profileId = refreshOptions?.profileId || getActiveProfileId();
+  const clientId = refreshOptions?.clientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
+
+  const dropboxFetch = async (
+    url: string,
+    makeInit: (tok: string) => RequestInit
+  ): Promise<Response> => {
+    if (!activeToken) {
+      const fresh = await ensureFreshDropboxAccessToken(profileId, clientId, false);
+      if (fresh) activeToken = fresh;
+    }
+    let res = await fetch(url, makeInit(activeToken));
+    if (res.status === 401) {
+      const refreshed = await ensureFreshDropboxAccessToken(profileId, clientId, true).catch(
+        () => null
+      );
+      if (refreshed) {
+        activeToken = refreshed;
+        res = await fetch(url, makeInit(activeToken));
+      }
+    }
+    return res;
+  };
+
+  const entries: DropboxEntry[] = [];
+  let res = await dropboxFetch('https://api.dropboxapi.com/2/files/list_folder', tok => ({
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tok}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ path: normalizedPath, recursive: false }),
+  }));
+
+  if (res.status === 409) {
+    const errBody = await res.text().catch(() => '');
+    if (isDropboxNotFound409(res.status, errBody)) {
+      return { folders: [], files: [] };
+    }
+    throw new Error(`Dropbox folder lookup failed (409): ${errBody}`);
+  }
+  if (!res.ok) {
+    throw new Error(`Dropbox API error (${res.status}): ${await res.text().catch(() => '')}`);
+  }
+
+  let data = await res.json();
+  entries.push(...(data.entries || []));
+
+  while (data.has_more && data.cursor) {
+    res = await dropboxFetch('https://api.dropboxapi.com/2/files/list_folder/continue', tok => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ cursor: data.cursor }),
+    }));
+    if (!res.ok) {
+      throw new Error(`Dropbox list_folder/continue failed (${res.status})`);
+    }
+    data = await res.json();
+    entries.push(...(data.entries || []));
+  }
+
+  const folders: DriveFolder[] = [];
+  const files: DriveBrowseFile[] = [];
+
+  for (const entry of entries) {
+    if (entry['.tag'] === 'folder') {
+      const displayPath = entry.path_display || entry.path_lower || `/${entry.name}`;
+      folders.push({ id: displayPath, name: entry.name });
+    } else if (entry['.tag'] === 'file' && entry.name.toLowerCase().endsWith('.md')) {
+      const displayPath = entry.path_display || entry.path_lower || `/${entry.name}`;
+      files.push({
+        id: displayPath,
+        name: entry.name,
+        mimeType: 'text/markdown',
+        modifiedTime: entry.server_modified,
+      });
+    }
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  return { folders, files };
+}
+
+export async function listAllDropboxFolders(
+  token: string,
+  refreshOptions?: { profileId?: string; clientId?: string }
+): Promise<DriveFolderSearchResult[]> {
+  let activeToken = token.trim();
+  const profileId = refreshOptions?.profileId || getActiveProfileId();
+  const clientId = refreshOptions?.clientId?.trim() || DEFAULT_DROPBOX_APP_KEY;
+
+  const dropboxFetch = async (
+    url: string,
+    makeInit: (tok: string) => RequestInit
+  ): Promise<Response> => {
+    if (!activeToken) {
+      const fresh = await ensureFreshDropboxAccessToken(profileId, clientId, false);
+      if (fresh) activeToken = fresh;
+    }
+    let res = await fetch(url, makeInit(activeToken));
+    if (res.status === 401) {
+      const refreshed = await ensureFreshDropboxAccessToken(profileId, clientId, true).catch(
+        () => null
+      );
+      if (refreshed) {
+        activeToken = refreshed;
+        res = await fetch(url, makeInit(activeToken));
+      }
+    }
+    return res;
+  };
+
+  const results: DriveFolderSearchResult[] = [];
+  let res = await dropboxFetch('https://api.dropboxapi.com/2/files/list_folder', tok => ({
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tok}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ path: '', recursive: true, limit: 1000 }),
+  }));
+  if (!res.ok) {
+    throw new Error(`Dropbox folder search failed (${res.status})`);
+  }
+
+  let data = await res.json();
+  const processEntries = (list: DropboxEntry[]) => {
+    for (const entry of list) {
+      if (entry['.tag'] === 'folder') {
+        const displayPath = entry.path_display || entry.path_lower || `/${entry.name}`;
+        results.push({
+          id: displayPath,
+          name: entry.name,
+          path: `Dropbox${displayPath.replace(/\//g, ' / ')}`,
+        });
+      }
+    }
+  };
+  processEntries(data.entries || []);
+
+  let pages = 0;
+  while (data.has_more && data.cursor && pages < 5) {
+    pages++;
+    res = await dropboxFetch('https://api.dropboxapi.com/2/files/list_folder/continue', tok => ({
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tok}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ cursor: data.cursor }),
+    }));
+    if (!res.ok) break;
+    data = await res.json();
+    processEntries(data.entries || []);
+  }
+
+  return results.sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export async function scanDropboxFolderForImport(

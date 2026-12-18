@@ -1,7 +1,7 @@
-import { Note, SyncConfig, SyncProgress } from '../../../types/note';
+import { DriveFolder, Note, SyncConfig, SyncProgress } from '../../../types/note';
 import { RemoteFile, SyncTargetAdapter } from '../types';
 import { parseMarkdownToNote } from '../markdownParser';
-import { CloudImportResult } from './googleDriveAdapter';
+import { CloudImportResult, DriveBrowseFile } from './googleDriveAdapter';
 import { resolveProfileRemoteBasePath } from '../../profileManager';
 import { isTrashedRemotePath, isTrashedRemotePayload } from '../syncManager';
 
@@ -11,6 +11,65 @@ interface GraphDriveItem {
   folder?: Record<string, unknown>;
   lastModifiedDateTime?: string;
   '@microsoft.graph.downloadUrl'?: string;
+}
+
+export async function listOneDriveFolderContents(
+  token: string,
+  folderPathOrId = 'root'
+): Promise<{ folders: DriveFolder[]; files: DriveBrowseFile[] }> {
+  const cleanTarget = folderPathOrId.trim();
+  const url =
+    !cleanTarget || cleanTarget === 'root'
+      ? 'https://graph.microsoft.com/v1.0/me/drive/root/children?$select=id,name,folder,lastModifiedDateTime,parentReference'
+      : cleanTarget === '__shared__'
+      ? 'https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$select=id,name,folder,lastModifiedDateTime,remoteItem'
+      : `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeGraphPath(cleanTarget)}:/children?$select=id,name,folder,lastModifiedDateTime,parentReference`;
+
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    throw new Error(`OneDrive API error (${res.status}): ${await res.text().catch(() => '')}`);
+  }
+
+  const data = (await res.json()) as {
+    value?: Array<
+      GraphDriveItem & {
+        parentReference?: { path?: string };
+        remoteItem?: { id: string; name: string; folder?: Record<string, unknown> };
+      }
+    >;
+  };
+  const items = data.value || [];
+  const folders: DriveFolder[] = [];
+  const files: DriveBrowseFile[] = [];
+
+  for (const item of items) {
+    const isSharedFolder = Boolean(item.remoteItem?.folder);
+    if (item.folder || isSharedFolder) {
+      const parentPath = (item.parentReference?.path || '').replace(/^\/drive\/root:?/, '').replace(/^\/+/, '');
+      const fullPath =
+        cleanTarget === '__shared__'
+          ? item.name
+          : parentPath
+          ? `${parentPath}/${item.name}`
+          : cleanTarget && cleanTarget !== 'root'
+          ? `${cleanTarget}/${item.name}`
+          : item.name;
+      folders.push({ id: fullPath, name: item.name });
+    } else if (item.name.toLowerCase().endsWith('.md')) {
+      files.push({
+        id: item.id,
+        name: item.name,
+        mimeType: 'text/markdown',
+        modifiedTime: item.lastModifiedDateTime,
+      });
+    }
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => a.name.localeCompare(b.name));
+  return { folders, files };
 }
 
 export async function scanOneDriveFolderForImport(

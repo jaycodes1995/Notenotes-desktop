@@ -26,6 +26,7 @@ import { ProfileSwitcherModal } from './ProfileSwitcherModal';
 import { QuickNoteMiniWindow } from './QuickNoteMiniWindow';
 import { NoteMoverModal } from './NoteMoverModal';
 import { FolderMoverModal } from './FolderMoverModal';
+import { GuideModal } from './GuideModal';
 
 interface WorkspaceOverlaysProps {
   vault: ReturnType<typeof useNotesVault>;
@@ -43,6 +44,8 @@ interface WorkspaceOverlaysProps {
   onCloseFolderMover?: () => void;
   onRunPluginEditorAction?: (actionKey: string) => void;
   onRunPluginNoteTransformer?: (transformerKey: string, mode: 'apply' | 'export') => void;
+  isGuideModalOpen?: boolean;
+  onCloseGuideModal?: () => void;
 }
 
 export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
@@ -61,6 +64,8 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   onCloseFolderMover,
   onRunPluginEditorAction,
   onRunPluginNoteTransformer,
+  isGuideModalOpen = false,
+  onCloseGuideModal,
 }) => {
   const appUpdater = useAppUpdater();
   const [pinUnlockInput, setPinUnlockInput] = useState('');
@@ -236,6 +241,19 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         activeTheme={vault.editorPrefs.theme || 'dark'}
         onCreateNotebook={vault.createNotebook}
         onMoveFolder={vault.moveFolder}
+      />
+      <GuideModal
+        isOpen={isGuideModalOpen}
+        onClose={() => onCloseGuideModal?.()}
+        shortcuts={vault.shortcuts}
+        hotstrings={vault.hotstrings}
+        customHotstrings={vault.customHotstrings}
+        activeProfileName={vault.activeProfile.name}
+        activeProfileSlug={vault.activeProfile.slug || vault.activeProfile.id}
+        profileCount={vault.profiles.length}
+        onOpenOptionsModal={vault.openOptionsModal}
+        onOpenProfileModal={() => vault.setIsProfileModalOpen(true)}
+        onOpenQuickNote={onOpenQuickNote}
       />
 
       {appUpdater.isPromptVisible &&

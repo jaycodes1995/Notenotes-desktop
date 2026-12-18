@@ -69,6 +69,7 @@ interface ImportAppsModalProps {
   ) => Promise<CloudDirectoryImportSummary>;
   notebooks?: string[];
   driveSessionExpired?: boolean;
+  onOpenSyncSettings?: () => void;
 }
 
 const APP_PRESETS: {
@@ -198,6 +199,7 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
   onImportSpecificDriveFiles,
   notebooks = [],
   driveSessionExpired = false,
+  onOpenSyncSettings,
 }) => {
   const [importSourceMode, setImportSourceMode] = useState<'local' | 'gdrive'>('local');
   const [selectedApp, setSelectedApp] = useState<ImportSourceApp>('auto');
@@ -435,7 +437,7 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
         )}
       </div>
 
-      {/* Import Source Toggle: Local Files/Archives vs Google Drive Folder Import */}
+      {/* Import Source Toggle: Local Files/Archives vs Drive Importer */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div className="inline-flex items-center gap-1 p-1 bg-zinc-900/90 border border-zinc-800 rounded-xl">
           <button
@@ -458,7 +460,7 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
                 : 'font-medium text-zinc-400 hover:text-white'
             }`}
           >
-            <FolderSearch size={13} /> Google Drive Folder Import
+            <FolderSearch size={13} /> Drive Importer
           </button>
         </div>
       </div>
@@ -476,6 +478,7 @@ export const ImportAppsModal: React.FC<ImportAppsModalProps> = ({
           isSyncing={isSyncing}
           syncProgress={syncProgress}
           driveSessionExpired={driveSessionExpired}
+          onOpenSyncSettings={onOpenSyncSettings}
         />
       ) : (
         /* Universal Importer */
