@@ -94,6 +94,7 @@ import {
   handleSmartTabIndent,
 } from '../services/editor/markdownKeymapHelpers';
 import { MarkdownPreview } from './MarkdownPreview';
+import { FolderBreadcrumbPicker } from './FolderBreadcrumbPicker';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 import { convertClipboardToMarkdown } from '../utils/htmlToMarkdown';
 import {
@@ -359,6 +360,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [selectedFolder, setSelectedFolder] = useState<string>(
     () => propSelectedNotebook || propActiveNote?.notebook || ''
   );
+  const [openBrowseFolder, setOpenBrowseFolder] = useState<string>(
+    () => propSelectedNotebook || propActiveNote?.notebook || ''
+  );
   const [extraNotebooks, setExtraNotebooks] = useState<string[]>([]);
   const [isCreatingSubfolder, setIsCreatingSubfolder] = useState<boolean>(false);
   const [newSubfolderName, setNewSubfolderName] = useState<string>('');
@@ -485,24 +489,31 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [allNotebooks]
   );
 
+  const activeTopBarFolder = captureMode === 'open' ? openBrowseFolder : selectedFolder;
+
   const breadcrumbItems = useMemo(() => {
     const items: { label: string; path: string }[] = [{ label: 'Root / Inbox', path: '' }];
-    const parts = selectedFolder ? selectedFolder.split('/').map(s => s.trim()).filter(Boolean) : [];
+    const parts = activeTopBarFolder ? activeTopBarFolder.split('/').map(s => s.trim()).filter(Boolean) : [];
     let acc = '';
     for (const part of parts) {
       acc = acc ? `${acc}/${part}` : part;
       items.push({ label: part, path: acc });
     }
     return items;
-  }, [selectedFolder]);
+  }, [activeTopBarFolder]);
 
   const handleCreateSubfolder = useCallback(async () => {
     const cleanName = newSubfolderName.trim().replace(/\//g, '');
     if (!cleanName) return;
-    const targetPath = activeBreadcrumbPath !== null ? activeBreadcrumbPath : selectedFolder;
+    const baseFolder = captureModeRef.current === 'open' ? openBrowseFolder : selectedFolder;
+    const targetPath = activeBreadcrumbPath !== null ? activeBreadcrumbPath : baseFolder;
     const nextPath = targetPath ? `${targetPath}/${cleanName}` : cleanName;
     setExtraNotebooks(prev => (prev.includes(nextPath) ? prev : [...prev, nextPath]));
-    setSelectedFolder(nextPath);
+    if (captureModeRef.current === 'open') {
+      setOpenBrowseFolder(nextPath);
+    } else {
+      setSelectedFolder(nextPath);
+    }
     setIsCreatingSubfolder(false);
     setNewSubfolderName('');
     setActiveBreadcrumbPath(nextPath);
@@ -516,7 +527,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     } catch (err) {
       console.warn('Could not persist new Quick Note subfolder:', err);
     }
-  }, [newSubfolderName, activeBreadcrumbPath, selectedFolder, effectiveProfileId, onExternalNotebookCreated]);
+  }, [newSubfolderName, activeBreadcrumbPath, openBrowseFolder, selectedFolder, effectiveProfileId, onExternalNotebookCreated]);
 
   const quickNoteRootRef = useRef<HTMLDivElement | null>(null);
   const cmViewRef = useRef<EditorView | null>(null);
@@ -544,6 +555,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   onUpdateNoteRef.current = onUpdateNote;
   const titleInputRef = useRef<string>(titleInput);
   titleInputRef.current = titleInput;
+  const selectedFolderRef = useRef<string>(selectedFolder);
+  selectedFolderRef.current = selectedFolder;
   const openBodySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openTitleSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const openLastFlushedBodyRef = useRef<string>('');
@@ -597,6 +610,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           const activeFromCache = data.notes.find(n => !n.trash && n.id === data.activeNoteId);
           if (activeFromCache?.notebook) {
             setSelectedFolder(activeFromCache.notebook);
+            setOpenBrowseFolder(activeFromCache.notebook);
           }
           initializedFolderRef.current = true;
         }
@@ -737,6 +751,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       setProfilesList(listProfiles());
       setTargetProfileId(nextProfileId);
       setSelectedFolder('');
+      setOpenBrowseFolder('');
       setActiveBreadcrumbPath(null);
       setIsCreatingSubfolder(false);
       setNewSubfolderName('');
@@ -881,6 +896,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         hasManualProfileSwitchRef.current = false;
         setTargetProfileId(cleanId);
         setSelectedFolder('');
+        setOpenBrowseFolder('');
         setActiveBreadcrumbPath(null);
       }
     });
@@ -895,6 +911,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           hasManualProfileSwitchRef.current = false;
           setTargetProfileId(cleanId);
           setSelectedFolder('');
+          setOpenBrowseFolder('');
           setActiveBreadcrumbPath(null);
         }
       }
@@ -949,12 +966,12 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
   const openCandidates = useMemo(() => {
     return filterQuickNoteCandidates(effectiveNotes, {
-      selectedFolder,
+      selectedFolder: openBrowseFolder,
       scope: openSearchScope,
       query: openSearchQuery,
       limit: 60,
     });
-  }, [effectiveNotes, selectedFolder, openSearchScope, openSearchQuery]);
+  }, [effectiveNotes, openBrowseFolder, openSearchScope, openSearchQuery]);
 
   useEffect(() => {
     setOpenPickerHighlightIdx(prev =>
@@ -1062,6 +1079,26 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [loadNoteIntoEditor]
   );
 
+  const handleMoveOpenNoteToFolder = useCallback(
+    async (targetFolder: string) => {
+      const currentId = openNoteIdRef.current;
+      if (!currentId) return;
+      const currentNote = effectiveNotesRef.current.find(n => n.id === currentId);
+      if (!currentNote) return;
+      const currentNb = (currentNote.notebook || '').trim();
+      const nextNb = (targetFolder || '').trim();
+      if (currentNb === nextNb) return;
+
+      await persistOpenNoteUpdates(currentId, { notebook: nextNb });
+      const destText = `Moved note to "${nextNb ? nextNb.split('/').pop() : 'Root / Inbox'}"`;
+      setStatusFeedback(destText);
+      setTimeout(() => {
+        setStatusFeedback(prev => (prev === destText ? null : prev));
+      }, 2500);
+    },
+    [persistOpenNoteUpdates]
+  );
+
   const handleSwitchCaptureMode = useCallback(
     async (nextMode: CaptureMode) => {
       const currentMode = captureModeRef.current;
@@ -1071,6 +1108,8 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         }
         return;
       }
+
+      setActiveBreadcrumbPath(null);
 
       if (currentMode !== 'open' && nextMode === 'open') {
         if (viewModeRef.current === 'edit' && cmViewRef.current) {
@@ -1104,6 +1143,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           loadNoteIntoEditor(existingOpen);
           setIsOpenPickerOpen(false);
         } else {
+          setOpenBrowseFolder(selectedFolderRef.current);
           setOpenNoteId(null);
           openNoteIdRef.current = null;
           setOpenSaveStatus('idle');
@@ -2310,11 +2350,11 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] text-zinc-300 font-medium overflow-x-auto min-w-0">
               <Folder size={13} className="text-cyan-400 shrink-0" />
-              <span className="text-zinc-400">
-                {captureMode === 'open' ? 'Folder:' : 'Destination:'}
+              <span className="text-zinc-400 shrink-0">
+                {captureMode === 'open' ? 'Browse:' : 'Save to Folder:'}
               </span>
               <span className="text-cyan-300 font-mono truncate">
-                {selectedFolder ? selectedFolder.replace(/\//g, ' › ') : 'Inbox (Root)'}
+                {activeTopBarFolder ? activeTopBarFolder.replace(/\//g, ' › ') : 'Inbox (Root)'}
               </span>
             </div>
             <button
@@ -2330,7 +2370,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           {isCreatingSubfolder && activeBreadcrumbPath === null && (
             <div className="bg-zinc-950 border border-cyan-500/40 rounded-lg p-2 space-y-2">
               <div className="text-[11px] text-zinc-300 font-medium">
-                Create Subfolder inside <code className="text-cyan-300">{selectedFolder || 'Root'}</code> ({activeProfile.name}):
+                Create Subfolder inside <code className="text-cyan-300">{activeTopBarFolder || 'Root'}</code> ({activeProfile.name}):
               </div>
               <div className="flex items-center gap-1.5">
                 <input
@@ -2383,7 +2423,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                       type="button"
                       onClick={() => setActiveBreadcrumbPath(activeBreadcrumbPath === item.path ? null : item.path)}
                       className={`px-2 py-1 rounded text-xs font-mono transition flex items-center gap-1 shrink-0 ${
-                        selectedFolder === item.path
+                        activeTopBarFolder === item.path
                           ? 'bg-cyan-500/20 text-cyan-300 font-semibold border border-cyan-500/40'
                           : 'bg-zinc-950 hover:bg-zinc-800 text-zinc-200 border border-zinc-800'
                       }`}
@@ -2416,32 +2456,51 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setSelectedFolder(activeBreadcrumbPath);
-                      setActiveBreadcrumbPath(null);
+                      if (captureMode === 'open') {
+                        setOpenBrowseFolder(activeBreadcrumbPath);
+                        setOpenSearchScope('folder');
+                        setOpenPickerHighlightIdx(0);
+                        setIsOpenPickerOpen(true);
+                        setActiveBreadcrumbPath(null);
+                      } else {
+                        setSelectedFolder(activeBreadcrumbPath);
+                        setActiveBreadcrumbPath(null);
+                      }
                     }}
                     className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition flex items-center gap-1.5 ${
-                      selectedFolder === activeBreadcrumbPath
+                      activeTopBarFolder === activeBreadcrumbPath
                         ? 'bg-cyan-600 text-white font-semibold'
                         : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200'
                     }`}
                   >
                     <Folder size={13} className="text-cyan-400 shrink-0" />
-                    <span className="truncate">Save directly in &ldquo;{activeBreadcrumbPath.split('/').pop() || 'Root'}&rdquo;</span>
+                    <span className="truncate">
+                      {captureMode === 'open'
+                        ? `Browse notes in \u201C${activeBreadcrumbPath.split('/').pop() || 'Root'}\u201D`
+                        : `Save directly in \u201C${activeBreadcrumbPath.split('/').pop() || 'Root'}\u201D`}
+                    </span>
                   </button>
 
                   {getDirectChildren(activeBreadcrumbPath).map(childPath => {
                     const folderName = childPath.split('/').pop() || childPath;
-                    const isSelected = selectedFolder === childPath || selectedFolder.startsWith(`${childPath}/`);
+                    const isSelected = activeTopBarFolder === childPath || activeTopBarFolder.startsWith(`${childPath}/`);
                     return (
                       <button
                         key={childPath}
                         type="button"
                         onClick={() => {
-                          setSelectedFolder(childPath);
-                          setActiveBreadcrumbPath(childPath);
+                          if (captureMode === 'open') {
+                            setOpenBrowseFolder(childPath);
+                            setOpenSearchScope('folder');
+                            setOpenPickerHighlightIdx(0);
+                            setActiveBreadcrumbPath(childPath);
+                          } else {
+                            setSelectedFolder(childPath);
+                            setActiveBreadcrumbPath(childPath);
+                          }
                         }}
                         className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition flex items-center justify-between gap-2 ${
-                          selectedFolder === childPath
+                          activeTopBarFolder === childPath
                             ? 'bg-cyan-600 text-white font-semibold'
                             : isSelected
                             ? 'bg-cyan-500/15 text-cyan-200'
@@ -2459,7 +2518,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
                   {getDirectChildren(activeBreadcrumbPath).length === 0 && (
                     <div className="text-[11px] text-zinc-500 px-2.5 py-1.5 italic">
-                      No subfolders here. Click above to save directly.
+                      {captureMode === 'open'
+                        ? 'No subfolders here. Click above to browse notes here.'
+                        : 'No subfolders here. Click above to save directly.'}
                     </div>
                   )}
                 </div>
@@ -2660,7 +2721,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                       }}
                       placeholder={
                         openSearchScope === 'folder'
-                          ? `Search in ${selectedFolder ? selectedFolder.split('/').pop() : 'Inbox (Root)'}…`
+                          ? `Search in ${openBrowseFolder ? openBrowseFolder.split('/').pop() : 'Inbox (Root)'}…`
                           : `Search all notes in ${activeProfile.name}…`
                       }
                       aria-label="Search existing notes"
@@ -2742,7 +2803,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                             <span className="truncate font-medium">{displayTitle}</span>
                             {candidate.notebook &&
                               (openSearchScope === 'profile' ||
-                                candidate.notebook !== selectedFolder) && (
+                                candidate.notebook !== openBrowseFolder) && (
                                 <span className="text-[10px] font-mono text-zinc-500 truncate shrink-0 max-w-[110px]">
                                   {candidate.notebook}
                                 </span>
@@ -2761,7 +2822,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                           ? `No matching notes found in ${
                               openSearchScope === 'folder' ? 'this folder' : activeProfile.name
                             }.`
-                          : `No notes in "${selectedFolder || 'Inbox (Root)'}".`}
+                          : `No notes in "${openBrowseFolder || 'Inbox (Root)'}".`}
                       </div>
                       {openSearchScope === 'folder' && (
                         <button
@@ -3075,29 +3136,41 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         )}
       </div>
 
-      {/* Exact target folder confirmation badge */}
-      <div className="px-3 py-1 bg-zinc-950/70 border-t border-zinc-800 text-[11px] text-zinc-400 flex items-center justify-between gap-2 shrink-0">
+      {/* Exact target folder confirmation badge / explicit destination picker */}
+      <div className="px-3 py-1 bg-zinc-950/70 border-t border-zinc-800 text-[11px] text-zinc-400 flex items-center justify-between gap-2 shrink-0 relative">
         {captureMode === 'open' ? (
-          <span className="truncate">
-            {activeOpenNote ? (
-              <>
+          activeOpenNote ? (
+            <>
+              <span className="truncate min-w-0 flex-1">
                 Editing:{' '}
                 <strong className="text-cyan-300 font-medium">
-                  {getQuickNoteDisplayTitle(activeOpenNote)}
-                </strong>{' '}
-                <span className="text-zinc-500 text-[10px]">
-                  ({activeOpenNote.notebook || 'Root / Inbox'})
-                </span>
-              </>
-            ) : (
-              <span>
-                Browsing:{' '}
-                <strong className="text-cyan-300 font-mono">
-                  {selectedFolder ? selectedFolder.split('/').pop() : 'Root / Inbox'}
+                  &lsquo;{getQuickNoteDisplayTitle(activeOpenNote)}&rsquo;
                 </strong>
               </span>
-            )}
-          </span>
+              <div className="shrink-0">
+                <FolderBreadcrumbPicker
+                  notebooks={allNotebooks}
+                  currentNotebook={activeOpenNote.notebook || ''}
+                  onSelectNotebook={targetFolder => void handleMoveOpenNoteToFolder(targetFolder)}
+                  popoverPlacement="top"
+                  popoverAlign="right"
+                  triggerPrefix="Saved in:"
+                  emptyLabel="Root"
+                  showParentInTrigger={false}
+                  maxTriggerWidthClass="max-w-[185px]"
+                  popoverAriaLabel="Move opened note to folder"
+                  triggerClassName="px-2 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700/80 hover:border-cyan-500/50 text-[11px] text-zinc-200"
+                />
+              </div>
+            </>
+          ) : (
+            <span className="truncate">
+              Browsing:{' '}
+              <strong className="text-cyan-300 font-mono">
+                {openBrowseFolder ? openBrowseFolder.split('/').pop() : 'Root / Inbox'}
+              </strong>
+            </span>
+          )
         ) : (
           <span className="truncate">
             Saving to:{' '}

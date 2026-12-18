@@ -15,6 +15,14 @@ interface FolderBreadcrumbPickerProps {
   currentNotebook: string;
   onSelectNotebook: (targetPath: string) => void;
   disabled?: boolean;
+  popoverPlacement?: 'bottom' | 'top';
+  popoverAlign?: 'left' | 'right';
+  triggerPrefix?: string;
+  emptyLabel?: string;
+  triggerClassName?: string;
+  maxTriggerWidthClass?: string;
+  showParentInTrigger?: boolean;
+  popoverAriaLabel?: string;
 }
 
 function normalizeFolderPath(raw: string): string {
@@ -42,6 +50,14 @@ export const FolderBreadcrumbPicker: React.FC<FolderBreadcrumbPickerProps> = ({
   currentNotebook,
   onSelectNotebook,
   disabled = false,
+  popoverPlacement = 'bottom',
+  popoverAlign = 'left',
+  triggerPrefix,
+  emptyLabel = 'All Notes (Root)',
+  triggerClassName,
+  maxTriggerWidthClass = 'max-w-[260px]',
+  showParentInTrigger = true,
+  popoverAriaLabel = 'Choose folder',
 }) => {
   const normalizedCurrent = useMemo(() => normalizeFolderPath(currentNotebook || ''), [currentNotebook]);
   const [isOpen, setIsOpen] = useState(false);
@@ -112,15 +128,16 @@ export const FolderBreadcrumbPicker: React.FC<FolderBreadcrumbPickerProps> = ({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
         setIsOpen(false);
       }
     };
     document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keydown', handleKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [isOpen]);
 
@@ -170,11 +187,14 @@ export const FolderBreadcrumbPicker: React.FC<FolderBreadcrumbPickerProps> = ({
   };
 
   // Compact trigger label: Root, or leaf folder name with subtle parent indicator if nested
-  const triggerLeaf = normalizedCurrent ? getLeafName(normalizedCurrent) : 'All Notes (Root)';
-  const isNested = normalizedCurrent.includes('/');
+  const triggerLeaf = normalizedCurrent ? getLeafName(normalizedCurrent) : emptyLabel;
+  const isNested = showParentInTrigger && normalizedCurrent.includes('/');
   const triggerParentLeaf = isNested ? getLeafName(getParentPath(normalizedCurrent)) : '';
 
   const isAlreadyAtBrowsePath = normalizedCurrent === browsePath;
+  const popoverPositionClass = `${
+    popoverAlign === 'right' ? 'right-0' : 'left-0'
+  } ${popoverPlacement === 'top' ? 'bottom-full mb-1.5' : 'top-full mt-1.5'}`;
 
   return (
     <div ref={containerRef} className="relative flex items-center min-w-0">
@@ -182,33 +202,38 @@ export const FolderBreadcrumbPicker: React.FC<FolderBreadcrumbPickerProps> = ({
         type="button"
         disabled={disabled}
         onClick={() => setIsOpen(prev => !prev)}
-        className={`flex items-center gap-1.5 text-zinc-300 hover:text-white focus:outline-none cursor-pointer min-w-0 max-w-[260px] transition ${
-          disabled ? 'opacity-60 cursor-not-allowed' : ''
-        }`}
+        className={`flex items-center gap-1.5 focus:outline-none cursor-pointer min-w-0 ${maxTriggerWidthClass} transition ${
+          triggerClassName || 'text-zinc-300 hover:text-white'
+        } ${disabled ? 'opacity-60 cursor-not-allowed' : ''}`}
         title={
           normalizedCurrent
-            ? `Folder: ${normalizedCurrent.split('/').join(' › ')} (click to change)`
-            : 'Folder: Root / All Notes (click to move)'
+            ? `Saved in: ${normalizedCurrent.split('/').join(' › ')} (click to change folder)`
+            : 'Saved in: Root / Inbox (click to move note)'
         }
         aria-haspopup="dialog"
         aria-expanded={isOpen}
       >
         <Folder size={12} className="text-cyan-400 shrink-0" />
+        {triggerPrefix && (
+          <span className="text-zinc-400 font-normal shrink-0">{triggerPrefix}</span>
+        )}
         {isNested && (
           <span className="text-zinc-500 truncate max-w-[85px] shrink">{triggerParentLeaf} ›</span>
         )}
         <span className="truncate font-medium">{triggerLeaf}</span>
         <ChevronDown
           size={12}
-          className={`text-zinc-500 shrink-0 transition-transform ${isOpen ? 'rotate-180 text-cyan-400' : ''}`}
+          className={`text-zinc-500 shrink-0 transition-transform ${
+            isOpen ? 'rotate-180 text-cyan-400' : ''
+          }`}
         />
       </button>
 
       {isOpen && (
         <div
           role="dialog"
-          aria-label="Choose folder"
-          className="absolute left-0 top-full mt-1.5 w-[320px] max-w-[calc(100vw-2rem)] bg-zinc-950 border border-zinc-700/90 rounded-xl shadow-2xl z-50 overflow-hidden"
+          aria-label={popoverAriaLabel}
+          className={`absolute ${popoverPositionClass} w-[320px] max-w-[calc(100vw-2rem)] bg-zinc-950 border border-zinc-700/90 rounded-xl shadow-2xl z-50 overflow-hidden`}
         >
           {/* Clickable Breadcrumb Trail */}
           <div className="flex items-center justify-between gap-1.5 px-2.5 py-2 bg-zinc-900/90 border-b border-zinc-800">
@@ -287,7 +312,7 @@ export const FolderBreadcrumbPicker: React.FC<FolderBreadcrumbPickerProps> = ({
           </div>
 
           {/* Content Area: Global Filter Results OR Direct Children of Current Breadcrumb Level */}
-          <div className="max-h-64 overflow-y-auto p-1.5 space-y-1">
+          <div className={`${popoverPlacement === 'top' ? 'max-h-44' : 'max-h-64'} overflow-y-auto p-1.5 space-y-1`}>
             {trimmedQuery ? (
               filteredGlobalFolders.length > 0 ? (
                 filteredGlobalFolders.map(item => {
