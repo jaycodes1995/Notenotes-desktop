@@ -73,13 +73,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('quick-note:focus', listener);
     return () => ipcRenderer.removeListener('quick-note:focus', listener);
   },
+  updater: {
+    check: () => ipcRenderer.invoke('updater:check'),
+    download: () => ipcRenderer.invoke('updater:download'),
+    install: () => ipcRenderer.invoke('updater:install'),
+    onStatus: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('updater:status', listener);
+      return () => ipcRenderer.removeListener('updater:status', listener);
+    },
+  },
   checkDesktopUpdate: () => ipcRenderer.invoke('updater:check'),
   downloadDesktopUpdate: () => ipcRenderer.invoke('updater:download'),
-  quitAndInstallUpdate: () => ipcRenderer.invoke('updater:quit-and-install'),
+  quitAndInstallUpdate: () => ipcRenderer.invoke('updater:install'),
   onUpdaterEvent: (callback) => {
+    if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => callback(payload);
-    ipcRenderer.on('updater:event', listener);
-    return () => ipcRenderer.removeListener('updater:event', listener);
+    ipcRenderer.on('updater:status', listener);
+    return () => ipcRenderer.removeListener('updater:status', listener);
   },
   getPluginsDirectory: () => ipcRenderer.invoke('plugins:get-directory'),
   openPluginsDirectory: () => ipcRenderer.invoke('plugins:open-directory'),

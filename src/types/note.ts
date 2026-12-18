@@ -311,4 +311,4 @@ export interface CloudDirectoryImportSummary {
   skippedItems: ImportSkippedItem[];
 }
 
-export type OptionsModalTab = 'options' | 'hotkeys' | 'plugins' | 'sync' | 'import';
+export type OptionsModalTab = 'options' | 'hotkeys' | 'plugins' | 'sync' | 'import' | 'about';

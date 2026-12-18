@@ -6,6 +6,27 @@ export interface ReleaseAssetLink {
   sizeBytes: number;
 }
 
+export type UpdaterStatusKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error'
+  | 'preview';
+
+export interface UpdaterStatusPayload {
+  status: UpdaterStatusKind;
+  version?: string;
+  releaseDate?: string;
+  releaseNotes?: string;
+  percent?: number;
+  transferred?: number;
+  total?: number;
+  message?: string;
+}
+
 export interface AvailableAppUpdate {
   mode: 'electron-updater' | 'github-release';
   version: string;
@@ -20,29 +41,41 @@ export interface AvailableAppUpdate {
 }
 
 export type UpdateCheckResult =
+  | { status: 'preview'; message: string }
   | { status: 'unconfigured'; message: string }
   | { status: 'up-to-date'; message: string }
   | { status: 'available'; update: AvailableAppUpdate }
   | { status: 'error'; message: string };
 
-const DEFAULT_GITHUB_REPO = 'jaycodes1995/Notenotes-desktop';
+export const DEFAULT_GITHUB_REPO = 'jaycodes1995/Notenotes-desktop';
+export const PREVIEW_MODE_MESSAGE = 'Preview mode — updates disabled';
 const GITHUB_REPO_STORAGE_KEY = 'notenotes_github_repo';
 const AUTO_CHECK_STORAGE_KEY = 'notenotes_auto_check_updates';
+
+interface ElectronUpdaterCheckResponse {
+  supported?: boolean;
+  status?: string;
+  updateInfo?: { version: string; releaseDate?: string; releaseNotes?: string } | null;
+  error?: string;
+  message?: string;
+}
+
+interface ElectronUpdaterApi {
+  check?: () => Promise<ElectronUpdaterCheckResponse>;
+  download?: () => Promise<{ ok: boolean; error?: string }>;
+  install?: () => Promise<{ ok: boolean; error?: string }>;
+  onStatus?: (callback: (payload: UpdaterStatusPayload) => void) => () => void;
+}
 
 interface ElectronUpdaterBridge {
   isElectron?: boolean;
   openExternal?: (url: string) => Promise<void>;
   getAppVersion?: () => Promise<string>;
-  checkDesktopUpdate?: () => Promise<{
-    supported: boolean;
-    updateInfo?: { version: string; releaseDate?: string; releaseNotes?: string } | null;
-    error?: string;
-  }>;
+  updater?: ElectronUpdaterApi;
+  checkDesktopUpdate?: () => Promise<ElectronUpdaterCheckResponse>;
   downloadDesktopUpdate?: () => Promise<{ ok: boolean; error?: string }>;
   quitAndInstallUpdate?: () => Promise<{ ok: boolean; error?: string }>;
-  onUpdaterEvent?: (
-    callback: (payload: { type: string; version?: string; percent?: number; message?: string }) => void
-  ) => () => void;
+  onUpdaterEvent?: (callback: (payload: UpdaterStatusPayload) => void) => () => void;
 }
 
 function getElectronBridge(): ElectronUpdaterBridge | undefined {
@@ -55,11 +88,115 @@ export function isElectronEnvironment(): boolean {
   return Boolean(getElectronBridge()?.isElectron);
 }
 
+export function isNativeUpdaterAvailable(): boolean {
+  return Boolean(getElectronBridge()?.updater?.check || getElectronBridge()?.checkDesktopUpdate);
+}
+
 export function getCurrentAppVersion(): string {
   if (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) {
     return __APP_VERSION__.replace(/^v/i, '');
   }
-  return '1.0.1';
+  return '2.1.0';
+}
+
+export async function resolveAppVersion(): Promise<string> {
+  const bridge = getElectronBridge();
+  if (bridge?.getAppVersion) {
+    try {
+      const electronVer = await bridge.getAppVersion();
+      if (electronVer) return electronVer.replace(/^v/i, '');
+    } catch {
+      // Keep Vite build version fallback
+    }
+  }
+  return getCurrentAppVersion();
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const bridge = getElectronBridge();
+  if (bridge?.openExternal) {
+    await bridge.openExternal(url);
+    return;
+  }
+  const link = document.createElement('a');
+  link.href = url;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.click();
+}
+
+export function formatUpdaterBytes(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return '0 MB';
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function stripHtmlReleaseNotes(raw?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|li|h[1-6]|div)>/gi, '\n')
+    .replace(/<li[^>]*>/gi, '• ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function subscribeToUpdaterStatus(
+  callback: (payload: UpdaterStatusPayload) => void
+): () => void {
+  const onStatus = getElectronBridge()?.updater?.onStatus || getElectronBridge()?.onUpdaterEvent;
+  if (!onStatus) {
+    return () => {};
+  }
+  try {
+    return onStatus(callback);
+  } catch {
+    return () => {};
+  }
+}
+
+export async function startDesktopUpdateDownload(): Promise<{ ok: boolean; error?: string }> {
+  const downloadFn =
+    getElectronBridge()?.updater?.download || getElectronBridge()?.downloadDesktopUpdate;
+  if (!downloadFn) {
+    return { ok: false, error: PREVIEW_MODE_MESSAGE };
+  }
+  try {
+    const res = await downloadFn();
+    return res ?? { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to download update.',
+    };
+  }
+}
+
+export async function installDesktopUpdateAndRestart(): Promise<{ ok: boolean; error?: string }> {
+  const installFn =
+    getElectronBridge()?.updater?.install || getElectronBridge()?.quitAndInstallUpdate;
+  if (!installFn) {
+    return { ok: false, error: PREVIEW_MODE_MESSAGE };
+  }
+  try {
+    const res = await installFn();
+    return res ?? { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to install update and restart.',
+    };
+  }
 }
 
 export function normalizeGithubRepo(raw: string): string {
@@ -80,7 +217,8 @@ export function normalizeGithubRepo(raw: string): string {
 
 export function getConfiguredGithubRepo(): string {
   try {
-    const saved = typeof window !== 'undefined' ? window.localStorage.getItem(GITHUB_REPO_STORAGE_KEY) : null;
+    const saved =
+      typeof window !== 'undefined' ? window.localStorage.getItem(GITHUB_REPO_STORAGE_KEY) : null;
     if (saved) {
       const normalized = normalizeGithubRepo(saved);
       if (normalized) return normalized;
@@ -154,216 +292,104 @@ export function compareSemver(remote: string, current: string): number {
   return 0;
 }
 
-async function checkGithubReleaseApi(repo: string, currentVersion: string): Promise<UpdateCheckResult> {
-  const normalized = normalizeGithubRepo(repo);
-  if (!normalized) {
-    return {
-      status: 'unconfigured',
-      message: 'Enter your GitHub repository (owner/repo) below to check GitHub Releases for updates.',
-    };
-  }
-
-  const res = await fetch(`https://api.github.com/repos/${normalized}/releases/latest`, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-    },
-  });
-
-  if (res.status === 404) {
-    return {
-      status: 'up-to-date',
-      message: `No published GitHub releases found yet for ${normalized}. Push an update to main or tag v1.0.2 to publish a release.`,
-    };
-  }
-
-  if (res.status === 403 || res.status === 429) {
-    return {
-      status: 'error',
-      message: 'GitHub API rate limit reached. Please try again in a few minutes.',
-    };
-  }
-
-  if (!res.ok) {
-    return {
-      status: 'error',
-      message: `GitHub returned HTTP ${res.status} while checking ${normalized} releases.`,
-    };
-  }
-
-  const data = (await res.json()) as {
-    tag_name?: string;
-    name?: string;
-    published_at?: string;
-    body?: string;
-    html_url?: string;
-    assets?: Array<{
-      name?: string;
-      browser_download_url?: string;
-      size?: number;
-    }>;
-  };
-
-  const remoteVersion = (data.tag_name || data.name || '').replace(/^v/i, '').trim();
-  if (!remoteVersion) {
-    return {
-      status: 'error',
-      message: `Latest release on ${normalized} does not have a valid version tag.`,
-    };
-  }
-
-  if (compareSemver(remoteVersion, currentVersion) <= 0) {
-    return {
-      status: 'up-to-date',
-      message: `You are running the latest version (v${currentVersion}) synced with ${normalized}.`,
-    };
-  }
-
-  const installerAssets: ReleaseAssetLink[] = (data.assets || [])
-    .filter(
-      (a): a is { name: string; browser_download_url: string; size?: number } =>
-        Boolean(a.name && a.browser_download_url) &&
-        /\.(exe|msi|appimage|dmg|deb|zip|tar\.gz)$/i.test(a.name || '')
-    )
-    .map((a) => ({
-      name: a.name,
-      url: a.browser_download_url,
-      sizeBytes: a.size || 0,
-    }));
-
-  const fallbackUrl = installerAssets[0]?.url || data.html_url || `https://github.com/${normalized}/releases/latest`;
-
-  return {
-    status: 'available',
-    update: {
-      mode: 'github-release',
-      version: remoteVersion,
-      currentVersion,
-      date: data.published_at,
-      body: data.body,
-      releaseUrl: data.html_url || `https://github.com/${normalized}/releases/latest`,
-      installerAssets,
-      downloadAndInstall: async (onProgress) => {
-        onProgress?.(100);
-        const bridge = getElectronBridge();
-        if (bridge?.openExternal) {
-          await bridge.openExternal(fallbackUrl);
-          return;
-        }
-        const link = document.createElement('a');
-        link.href = fallbackUrl;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.click();
-      },
-      relaunchApp: async () => {
-        window.location.reload();
-      },
-      close: async () => {},
-    },
-  };
-}
-
 /**
- * Checks GitHub Releases API for newer NoteNotes desktop installer builds.
+ * Checks for updates via the packaged Electron auto-updater bridge.
+ * In browser / AI Studio preview or unpackaged dev mode, safely returns a preview status.
  */
 export async function checkForUpdates(options?: { githubRepo?: string }): Promise<UpdateCheckResult> {
-  const configuredRepo = options?.githubRepo !== undefined ? normalizeGithubRepo(options.githubRepo) : getConfiguredGithubRepo();
-  let currentVersion = getCurrentAppVersion();
-  const bridge = getElectronBridge();
-  if (bridge?.getAppVersion) {
-    try {
-      const electronVer = await bridge.getAppVersion();
-      if (electronVer) currentVersion = electronVer.replace(/^v/i, '');
-    } catch {
-      // Keep Vite build version fallback
-    }
-  }
+  const configuredRepo =
+    options?.githubRepo !== undefined
+      ? normalizeGithubRepo(options.githubRepo)
+      : getConfiguredGithubRepo();
+  const currentVersion = await resolveAppVersion();
+  const checkFn = getElectronBridge()?.updater?.check || getElectronBridge()?.checkDesktopUpdate;
 
-  if (bridge?.checkDesktopUpdate) {
-    try {
-      const desktopRes = await bridge.checkDesktopUpdate();
-      if (desktopRes?.supported) {
-        if (desktopRes.error) {
-          // Fall through to GitHub Release check if native check failed transiently
-        } else if (
-          desktopRes.updateInfo?.version &&
-          compareSemver(desktopRes.updateInfo.version, currentVersion) > 0
-        ) {
-          const remoteVersion = desktopRes.updateInfo.version.replace(/^v/i, '').trim();
-          const releaseUrl = configuredRepo
-            ? `https://github.com/${configuredRepo}/releases/latest`
-            : undefined;
-          return {
-            status: 'available',
-            update: {
-              mode: 'electron-updater',
-              version: remoteVersion,
-              currentVersion,
-              date: desktopRes.updateInfo.releaseDate,
-              body: desktopRes.updateInfo.releaseNotes,
-              releaseUrl,
-              downloadAndInstall: async (onProgress) => {
-                let unsub: (() => void) | undefined;
-                if (bridge.onUpdaterEvent) {
-                  unsub = bridge.onUpdaterEvent((evt) => {
-                    if (evt.type === 'download-progress') {
-                      onProgress?.(typeof evt.percent === 'number' ? evt.percent : null);
-                    } else if (evt.type === 'update-downloaded') {
-                      onProgress?.(100);
-                    }
-                  });
-                }
-                try {
-                  const dl = await bridge.downloadDesktopUpdate?.();
-                  if (dl && !dl.ok) {
-                    throw new Error(dl.error || 'Failed to download desktop update.');
-                  }
-                  onProgress?.(100);
-                } finally {
-                  unsub?.();
-                }
-              },
-              relaunchApp: async () => {
-                const res = await bridge.quitAndInstallUpdate?.();
-                if (res && !res.ok) {
-                  throw new Error(res.error || 'Failed to restart and install update.');
-                }
-              },
-              close: async () => {},
-            },
-          };
-        } else {
-          return {
-            status: 'up-to-date',
-            message: configuredRepo
-              ? `You are running the latest version (v${currentVersion}) synced with ${configuredRepo}.`
-              : `You are running the latest version (v${currentVersion}).`,
-          };
-        }
-      }
-    } catch {
-      // Fall back to GitHub Releases API check cleanly
-    }
+  if (!checkFn) {
+    return {
+      status: 'preview',
+      message: PREVIEW_MODE_MESSAGE,
+    };
   }
 
   try {
-    return await checkGithubReleaseApi(configuredRepo, currentVersion);
+    const desktopRes = await checkFn();
+    if (!desktopRes || desktopRes.supported === false || desktopRes.status === 'preview') {
+      return {
+        status: 'preview',
+        message: desktopRes?.message || PREVIEW_MODE_MESSAGE,
+      };
+    }
+
+    if (desktopRes.error || desktopRes.status === 'error') {
+      return {
+        status: 'error',
+        message: desktopRes.error || desktopRes.message || 'Unable to check for updates right now.',
+      };
+    }
+
+    if (
+      desktopRes.updateInfo?.version &&
+      compareSemver(desktopRes.updateInfo.version, currentVersion) > 0
+    ) {
+      const remoteVersion = desktopRes.updateInfo.version.replace(/^v/i, '').trim();
+      const releaseUrl = `https://github.com/${configuredRepo || DEFAULT_GITHUB_REPO}/releases/latest`;
+      return {
+        status: 'available',
+        update: {
+          mode: 'electron-updater',
+          version: remoteVersion,
+          currentVersion,
+          date: desktopRes.updateInfo.releaseDate,
+          body: desktopRes.updateInfo.releaseNotes,
+          releaseUrl,
+          downloadAndInstall: async (onProgress) => {
+            const unsub = subscribeToUpdaterStatus((evt) => {
+              if (evt.status === 'downloading') {
+                onProgress?.(typeof evt.percent === 'number' ? evt.percent : null);
+              } else if (evt.status === 'downloaded') {
+                onProgress?.(100);
+              }
+            });
+            try {
+              const dl = await startDesktopUpdateDownload();
+              if (!dl.ok) {
+                throw new Error(dl.error || 'Failed to download desktop update.');
+              }
+              onProgress?.(100);
+            } finally {
+              unsub();
+            }
+          },
+          relaunchApp: async () => {
+            const res = await installDesktopUpdateAndRestart();
+            if (!res.ok) {
+              throw new Error(res.error || 'Failed to restart and install update.');
+            }
+          },
+          close: async () => {},
+        },
+      };
+    }
+
+    return {
+      status: 'up-to-date',
+      message: `You are running the latest version (v${currentVersion}).`,
+    };
   } catch (err) {
     return {
       status: 'error',
-      message: err instanceof Error ? err.message : 'Unable to reach GitHub Releases API.',
+      message: err instanceof Error ? err.message : 'Unable to check for updates right now.',
     };
   }
 }
 
 /**
- * Runs asynchronously in the background after boot without blocking startup (<400ms).
- * Silently ignores offline/network errors.
+ * Silent background helper kept for callers that invoke it on mount.
+ * Packaged Electron performs the authoritative startup check ~5s after ready.
  */
 export async function checkForUpdatesSilent(): Promise<AvailableAppUpdate | null> {
   if (!isAutoUpdateCheckEnabled()) return null;
-  if (!getConfiguredGithubRepo()) return null;
-
+  if (!isNativeUpdaterAvailable()) return null;
   try {
     const res = await checkForUpdates();
     return res.status === 'available' ? res.update : null;

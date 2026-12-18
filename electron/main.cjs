@@ -923,6 +923,7 @@ function createMainWindow(options = {}) {
       } catch {
         // Ignore send errors
       }
+      scheduleStartupUpdateCheck();
     }
   });
 
@@ -2388,59 +2389,134 @@ ipcMain.handle('set-auto-start', (_event, enabled) => {
   return { enabled: getAutoStartEnabled() };
 });
 
-function sendUpdaterEvent(payload) {
+let hasScheduledStartupUpdateCheck = false;
+let startupUpdateCheckTimer = null;
+let isAutoUpdaterConfigured = false;
+
+function normalizeUpdaterReleaseNotes(rawNotes) {
+  if (typeof rawNotes === 'string') {
+    return rawNotes.trim();
+  }
+  if (Array.isArray(rawNotes)) {
+    return rawNotes
+      .map((entry) => {
+        if (typeof entry === 'string') return entry.trim();
+        if (entry && typeof entry === 'object' && typeof entry.note === 'string') {
+          return entry.note.trim();
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n\n');
+  }
+  return '';
+}
+
+function formatUpdaterErrorMessage(err) {
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('err_internet_disconnected') ||
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('network error') ||
+    lower.includes('offline')
+  ) {
+    return 'Unable to reach GitHub Releases. Please check your internet connection.';
+  }
+  if (
+    lower.includes('404') ||
+    lower.includes('cannot find latest.yml') ||
+    lower.includes('no published versions') ||
+    lower.includes('release not found')
+  ) {
+    return 'No published update release was found yet on GitHub.';
+  }
+  return raw || 'Unable to check for updates right now.';
+}
+
+function sendUpdaterStatus(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
-      mainWindow.webContents.send('updater:event', payload);
+      mainWindow.webContents.send('updater:status', payload);
     } catch {
-      // Ignore send errors
+      // Ignore send errors during teardown
     }
   }
 }
 
+function scheduleStartupUpdateCheck() {
+  if (hasScheduledStartupUpdateCheck) return;
+  if (!autoUpdater || !app.isPackaged) return;
+  hasScheduledStartupUpdateCheck = true;
+
+  startupUpdateCheckTimer = setTimeout(() => {
+    startupUpdateCheckTimer = null;
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    autoUpdater.checkForUpdates().catch((err) => {
+      sendUpdaterStatus({
+        status: 'error',
+        message: formatUpdaterErrorMessage(err),
+      });
+    });
+  }, 5000);
+}
+
 function setupAutoUpdater() {
-  if (!autoUpdater) return;
+  if (!autoUpdater || isAutoUpdaterConfigured) return;
+  isAutoUpdaterConfigured = true;
   autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
+  autoUpdater.autoInstallOnAppQuit = false;
+
+  if (!app.isPackaged) {
+    return;
+  }
 
   autoUpdater.on('checking-for-update', () => {
-    sendUpdaterEvent({ type: 'checking-for-update' });
+    sendUpdaterStatus({ status: 'checking' });
   });
 
   autoUpdater.on('update-available', (info) => {
-    sendUpdaterEvent({
-      type: 'update-available',
+    sendUpdaterStatus({
+      status: 'available',
       version: info?.version || '',
       releaseDate: info?.releaseDate || '',
-      releaseNotes: typeof info?.releaseNotes === 'string' ? info.releaseNotes : '',
+      releaseNotes: normalizeUpdaterReleaseNotes(info?.releaseNotes),
     });
   });
 
   autoUpdater.on('update-not-available', (info) => {
-    sendUpdaterEvent({
-      type: 'update-not-available',
+    sendUpdaterStatus({
+      status: 'not-available',
       version: info?.version || app.getVersion(),
     });
   });
 
   autoUpdater.on('download-progress', (progress) => {
-    sendUpdaterEvent({
-      type: 'download-progress',
-      percent: typeof progress?.percent === 'number' ? Math.round(progress.percent) : 0,
+    sendUpdaterStatus({
+      status: 'downloading',
+      percent:
+        typeof progress?.percent === 'number'
+          ? Math.max(0, Math.min(100, Math.round(progress.percent)))
+          : 0,
+      transferred: typeof progress?.transferred === 'number' ? progress.transferred : 0,
+      total: typeof progress?.total === 'number' ? progress.total : 0,
     });
   });
 
   autoUpdater.on('update-downloaded', (info) => {
-    sendUpdaterEvent({
-      type: 'update-downloaded',
+    sendUpdaterStatus({
+      status: 'downloaded',
       version: info?.version || '',
     });
   });
 
   autoUpdater.on('error', (err) => {
-    sendUpdaterEvent({
-      type: 'error',
-      message: err instanceof Error ? err.message : String(err || 'Auto-updater error'),
+    sendUpdaterStatus({
+      status: 'error',
+      message: formatUpdaterErrorMessage(err),
     });
   });
 }
@@ -2463,19 +2539,23 @@ function quitAndInstallDesktopUpdate() {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Failed to quit and install update.',
+        error: formatUpdaterErrorMessage(err),
       };
     }
   }
   return {
     ok: false,
-    error: 'In-app auto-updater is only available in packaged desktop builds.',
+    error: 'Preview mode — updates disabled',
   };
 }
 
 ipcMain.handle('updater:check', async () => {
   if (!autoUpdater || !app.isPackaged) {
-    return { supported: false };
+    return {
+      supported: false,
+      status: 'preview',
+      message: 'Preview mode — updates disabled',
+    };
   }
   try {
     const result = await autoUpdater.checkForUpdates();
@@ -2486,31 +2566,41 @@ ipcMain.handle('updater:check', async () => {
         ? {
             version: info.version || '',
             releaseDate: info.releaseDate || '',
-            releaseNotes: typeof info.releaseNotes === 'string' ? info.releaseNotes : '',
+            releaseNotes: normalizeUpdaterReleaseNotes(info.releaseNotes),
           }
         : null,
     };
   } catch (err) {
+    const message = formatUpdaterErrorMessage(err);
+    sendUpdaterStatus({ status: 'error', message });
     return {
       supported: true,
-      error: err instanceof Error ? err.message : 'Failed to check for updates.',
+      status: 'error',
+      error: message,
+      message,
     };
   }
 });
 
 ipcMain.handle('updater:download', async () => {
   if (!autoUpdater || !app.isPackaged) {
-    return { ok: false, error: 'In-app auto-updater is only available in packaged desktop builds.' };
+    return { ok: false, error: 'Preview mode — updates disabled' };
   }
   try {
     await autoUpdater.downloadUpdate();
     return { ok: true };
   } catch (err) {
+    const message = formatUpdaterErrorMessage(err);
+    sendUpdaterStatus({ status: 'error', message });
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Failed to download update.',
+      error: message,
     };
   }
+});
+
+ipcMain.handle('updater:install', () => {
+  return quitAndInstallDesktopUpdate();
 });
 
 ipcMain.handle('updater:quit-and-install', () => {
@@ -2771,6 +2861,10 @@ if (hasSingleInstanceLock) {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (startupUpdateCheckTimer) {
+    clearTimeout(startupUpdateCheckTimer);
+    startupUpdateCheckTimer = null;
+  }
   saveAppStateToDisk();
 });
 

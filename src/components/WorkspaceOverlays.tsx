@@ -13,7 +13,8 @@ import {
 } from 'lucide-react';
 import { useNotesVault } from '../hooks/useNotesVault';
 import { VaultProfile } from '../types/note';
-import { AvailableAppUpdate, checkForUpdatesSilent } from '../lib/updater';
+import { formatUpdaterBytes } from '../lib/updater';
+import { useAppUpdater } from '../hooks/useAppUpdater';
 import { verifyProfilePin } from '../services/profileManager';
 import { CommandPalette } from './CommandPalette';
 import { TaskAggregatorModal } from './TaskAggregatorModal';
@@ -61,12 +62,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
   onRunPluginEditorAction,
   onRunPluginNoteTransformer,
 }) => {
-  const [startupUpdate, setStartupUpdate] = useState<AvailableAppUpdate | null>(null);
-  const [showUpdatePrompt, setShowUpdatePrompt] = useState(false);
-  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
-  const [updateDownloadPercent, setUpdateDownloadPercent] = useState<number | null>(null);
-  const [isUpdateDownloaded, setIsUpdateDownloaded] = useState(false);
-  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
+  const appUpdater = useAppUpdater();
   const [pinUnlockInput, setPinUnlockInput] = useState('');
   const [pinUnlockError, setPinUnlockError] = useState<string | null>(null);
 
@@ -74,19 +70,6 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
     setPinUnlockInput('');
     setPinUnlockError(null);
   }, [pinUnlockProfile]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void checkForUpdatesSilent().then(update => {
-      if (!cancelled && update) {
-        setStartupUpdate(update);
-        setShowUpdatePrompt(true);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const handleConfirmQuickPinUnlock = useCallback(
     async (e: React.FormEvent) => {
@@ -165,7 +148,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         customHotstrings={vault.customHotstrings}
         onUpdateCustomHotstrings={vault.updateCustomHotstrings}
         onCleanDuplicatesNow={() => vault.cleanVaultDuplicates({ showEmptyToast: true })}
-        startupUpdate={startupUpdate}
+        appUpdater={appUpdater}
         onOpenQuickNote={onOpenQuickNote}
         activeProfile={vault.activeProfile}
         syncConfig={vault.syncConfig}
@@ -255,110 +238,145 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onMoveFolder={vault.moveFolder}
       />
 
-      {startupUpdate && showUpdatePrompt && (
-        <div
-          role="dialog"
-          aria-label="Desktop update available"
-          className="fixed bottom-4 left-4 z-[60] max-w-sm bg-zinc-900/95 border border-cyan-500/40 text-zinc-100 p-3.5 rounded-xl shadow-2xl space-y-2.5 text-xs backdrop-blur-sm"
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-start gap-2">
-              <Download size={15} className="text-cyan-400 shrink-0 mt-0.5" />
-              <div>
-                <div className="font-semibold text-white">
-                  NoteNotes v{startupUpdate.version} Available
+      {appUpdater.isPromptVisible &&
+        (appUpdater.status === 'available' ||
+          appUpdater.status === 'downloading' ||
+          appUpdater.status === 'downloaded' ||
+          appUpdater.status === 'error') && (
+          <div
+            role="dialog"
+            aria-label="Desktop update notification"
+            className="fixed bottom-4 left-4 z-[60] w-[360px] max-w-[calc(100vw-2rem)] bg-zinc-900/95 border border-cyan-500/40 text-zinc-100 p-4 rounded-xl shadow-2xl space-y-3 text-xs backdrop-blur-sm"
+          >
+            <div className="flex items-start justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <div
+                  className={`p-1.5 rounded-lg shrink-0 mt-0.5 border ${
+                    appUpdater.status === 'downloaded'
+                      ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                      : appUpdater.status === 'error'
+                      ? 'bg-red-500/15 border-red-500/30 text-red-400'
+                      : 'bg-cyan-500/15 border-cyan-500/30 text-cyan-400'
+                  }`}
+                >
+                  {appUpdater.status === 'downloaded' ? (
+                    <CheckCircle2 size={15} />
+                  ) : appUpdater.status === 'error' ? (
+                    <AlertTriangle size={15} />
+                  ) : (
+                    <Download size={15} />
+                  )}
                 </div>
-                <div className="text-zinc-400">
-                  {isUpdateDownloaded
-                    ? 'Update downloaded and ready — restarting to install.'
-                    : isDownloadingUpdate
-                    ? `Downloading update${updateDownloadPercent !== null ? ` (${updateDownloadPercent}%)` : '...'}`
-                    : `New GitHub release found (current: v${startupUpdate.currentVersion}).`}
+                <div className="min-w-0 space-y-1">
+                  <div className="font-semibold text-white leading-snug">
+                    {appUpdater.status === 'downloaded'
+                      ? 'Update ready — Restart now to install?'
+                      : appUpdater.status === 'downloading'
+                      ? `Downloading NoteNotes${
+                          appUpdater.availableVersion ? ` v${appUpdater.availableVersion}` : ''
+                        }...`
+                      : appUpdater.status === 'error'
+                      ? 'Update Error'
+                      : `NoteNotes v${appUpdater.availableVersion || 'new'} is available!`}
+                  </div>
+                  <div className="text-zinc-400 leading-snug">
+                    {appUpdater.status === 'downloaded'
+                      ? appUpdater.availableVersion
+                        ? `Version v${appUpdater.availableVersion} has been downloaded and is ready to install.`
+                        : 'The latest update has been downloaded and is ready to install.'
+                      : appUpdater.status === 'downloading'
+                      ? appUpdater.total > 0
+                        ? `${appUpdater.percent}% · ${formatUpdaterBytes(appUpdater.transferred)} / ${formatUpdaterBytes(appUpdater.total)}`
+                        : `${appUpdater.percent}% downloaded`
+                      : appUpdater.status === 'error'
+                      ? appUpdater.message || 'Unable to download or install update.'
+                      : `Current version: v${appUpdater.currentVersion}. Choose when to download and install.`}
+                  </div>
                 </div>
-                {updateInstallError && (
-                  <div className="text-red-400 text-[11px] mt-1">{updateInstallError}</div>
-                )}
               </div>
+              <button
+                type="button"
+                onClick={appUpdater.dismissPrompt}
+                className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
+                aria-label="Dismiss update notification"
+              >
+                <X size={13} />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowUpdatePrompt(false)}
-              className="p-1 hover:bg-zinc-800 rounded text-zinc-400 hover:text-white shrink-0"
-              aria-label="Dismiss update notification"
-            >
-              <X size={13} />
-            </button>
-          </div>
-          <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowUpdatePrompt(false)}
-              className="px-2.5 py-1.5 rounded-lg text-zinc-400 hover:bg-zinc-800 transition"
-            >
-              Later
-            </button>
-            {startupUpdate.mode === 'electron-updater' ? (
-              isUpdateDownloaded ? (
+
+            {appUpdater.status === 'available' && appUpdater.releaseNotes && (
+              <div className="bg-zinc-950/75 border border-zinc-800 rounded-lg p-2.5 text-[11px] text-zinc-300 whitespace-pre-wrap max-h-24 overflow-y-auto leading-relaxed">
+                {appUpdater.releaseNotes}
+              </div>
+            )}
+
+            {appUpdater.status === 'downloading' && (
+              <div className="space-y-1.5">
+                <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-cyan-500 transition-all duration-150"
+                    style={{ width: `${Math.max(0, Math.min(100, appUpdater.percent))}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+                  <span>{appUpdater.percent}%</span>
+                  <span>
+                    {appUpdater.total > 0
+                      ? `${formatUpdaterBytes(appUpdater.transferred)} / ${formatUpdaterBytes(appUpdater.total)}`
+                      : 'Downloading...'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={appUpdater.dismissPrompt}
+                className="px-3 py-1.5 rounded-lg text-zinc-300 hover:bg-zinc-800 font-medium transition"
+              >
+                Later
+              </button>
+              {appUpdater.status === 'downloaded' ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setUpdateInstallError(null);
-                    void startupUpdate.relaunchApp().catch(err => {
-                      setUpdateInstallError(
-                        err instanceof Error ? err.message : 'Failed to restart and install update.'
-                      );
-                    });
-                  }}
-                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  onClick={() => void appUpdater.installAndRestart()}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
                 >
                   <RefreshCw size={12} />
-                  Restart &amp; Install
+                  Install &amp; Restart
+                </button>
+              ) : appUpdater.status === 'downloading' ? (
+                <button
+                  type="button"
+                  disabled
+                  className="bg-cyan-600/50 text-white/80 px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 cursor-not-allowed"
+                >
+                  <RefreshCw size={12} className="animate-spin" />
+                  Downloading {appUpdater.percent}%
+                </button>
+              ) : appUpdater.status === 'error' ? (
+                <button
+                  type="button"
+                  onClick={() => void appUpdater.checkNow()}
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
+                >
+                  <RefreshCw size={12} />
+                  Retry
                 </button>
               ) : (
                 <button
                   type="button"
-                  disabled={isDownloadingUpdate}
-                  onClick={() => {
-                    setIsDownloadingUpdate(true);
-                    setUpdateDownloadPercent(0);
-                    setUpdateInstallError(null);
-                    void startupUpdate
-                      .downloadAndInstall(pct => setUpdateDownloadPercent(pct))
-                      .then(async () => {
-                        setIsUpdateDownloaded(true);
-                        setIsDownloadingUpdate(false);
-                        await startupUpdate.relaunchApp();
-                      })
-                      .catch(err => {
-                        setIsDownloadingUpdate(false);
-                        setUpdateInstallError(
-                          err instanceof Error ? err.message : 'Update download failed.'
-                        );
-                      });
-                  }}
-                  className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
+                  onClick={() => void appUpdater.downloadUpdate()}
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white px-3.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 transition"
                 >
                   <Download size={12} />
-                  {isDownloadingUpdate
-                    ? `Downloading${updateDownloadPercent !== null ? ` ${updateDownloadPercent}%` : '...'}`
-                    : 'Install & Relaunch'}
+                  Download &amp; Install
                 </button>
-              )
-            ) : (
-              <a
-                href={startupUpdate.installerAssets?.[0]?.url || startupUpdate.releaseUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => setShowUpdatePrompt(false)}
-                className="bg-cyan-600 hover:bg-cyan-500 text-white px-3 py-1.5 rounded-lg font-medium flex items-center gap-1.5 transition"
-              >
-                <Download size={12} />
-                Download Update
-              </a>
-            )}
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       {vault.driveSessionExpired && (
         <div

@@ -24,17 +24,16 @@ import {
   ChevronUp,
   Pencil,
   Puzzle,
+  Info,
 } from 'lucide-react';
 import {
-  AvailableAppUpdate,
-  checkForUpdates,
-  getConfiguredGithubRepo,
+  DEFAULT_GITHUB_REPO,
+  formatUpdaterBytes,
   getCurrentAppVersion,
-  isAutoUpdateCheckEnabled,
   isElectronEnvironment,
-  setAutoUpdateCheckEnabled,
-  setConfiguredGithubRepo,
+  openExternalUrl,
 } from '../lib/updater';
+import { AppUpdaterState } from '../hooks/useAppUpdater';
 import {
   CloudDirectoryImportSummary,
   CustomHotstring,
@@ -99,7 +98,7 @@ interface JoplinOptionsModalProps {
   customHotstrings: CustomHotstring[];
   onUpdateCustomHotstrings: (next: CustomHotstring[]) => void;
   onCleanDuplicatesNow?: () => Promise<{ removedCount: number; trashedCount: number; deletedCount: number }>;
-  startupUpdate?: AvailableAppUpdate | null;
+  appUpdater?: AppUpdaterState;
   onOpenQuickNote?: () => void;
   // Unified Sync & Import Props
   activeProfile?: VaultProfile;
@@ -155,7 +154,7 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   customHotstrings,
   onUpdateCustomHotstrings,
   onCleanDuplicatesNow,
-  startupUpdate = null,
+  appUpdater,
   onOpenQuickNote,
   activeProfile,
   syncConfig,
@@ -188,13 +187,6 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   const [conflictMsg, setConflictMsg] = useState<string | null>(null);
   const [isCleaningDups, setIsCleaningDups] = useState(false);
   const [cleanResultMsg, setCleanResultMsg] = useState<string | null>(null);
-  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
-  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
-  const [updateDownloadPercent, setUpdateDownloadPercent] = useState<number | null>(null);
-  const [isUpdateDownloaded, setIsUpdateDownloaded] = useState(false);
-  const [pendingUpdate, setPendingUpdate] = useState<AvailableAppUpdate | null>(startupUpdate);
-  const [githubRepoInput, setGithubRepoInput] = useState<string>(() => getConfiguredGithubRepo());
-  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() => isAutoUpdateCheckEnabled());
   const [trayBehavior, setTrayBehavior] = useState<TrayBehaviorSettings>(() => getTrayBehaviorSettings());
   const [autoStartAtLogin, setAutoStartAtLogin] = useState<boolean>(false);
   const [isUpdatingAutoStart, setIsUpdatingAutoStart] = useState<boolean>(false);
@@ -203,19 +195,9 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     tone: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
-  const [updateStatusMsg, setUpdateStatusMsg] = useState<{
-    tone: 'info' | 'success' | 'error';
-    text: string;
-  } | null>(null);
 
   const electronBridge = getElectronDesktopBridge();
   const isDesktopApp = isElectronEnvironment() && Boolean(electronBridge?.setAutoStart);
-
-  useEffect(() => {
-    if (startupUpdate) {
-      setPendingUpdate(startupUpdate);
-    }
-  }, [startupUpdate]);
 
   // New / edit custom snippet form state
   const [isSnippetBuilderOpen, setIsSnippetBuilderOpen] = useState(false);
@@ -600,6 +582,23 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
               }`}
             >
               <Archive size={13} /> Import &amp; Export
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('about')}
+              className={`px-3 py-1.5 text-xs rounded-lg flex items-center gap-1.5 transition whitespace-nowrap shrink-0 ${
+                tab === 'about'
+                  ? 'bg-sky-500 text-zinc-950 font-semibold shadow-sm'
+                  : 'font-medium text-zinc-400 hover:text-white'
+              }`}
+            >
+              <Info size={13} />
+              <span>About / Updates</span>
+              {appUpdater?.status === 'downloaded' ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+              ) : appUpdater?.status === 'available' || appUpdater?.status === 'downloading' ? (
+                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+              ) : null}
             </button>
           </div>
 
@@ -1127,248 +1126,6 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                 )}
               </div>
 
-              {/* GitHub & Desktop App Auto-Updater */}
-              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <div className="font-semibold text-white text-sm flex items-center gap-2">
-                      <GitBranch size={15} className="text-cyan-400" />
-                      <span>GitHub &amp; Desktop Auto-Updater</span>
-                      <span className="text-[11px] font-mono font-normal px-2 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-300">
-                        v{getCurrentAppVersion()}
-                      </span>
-                    </div>
-                    <div className="text-zinc-500 mt-0.5">
-                      Checks your GitHub repository releases whenever you push an update and installs desktop builds in-place.
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isCheckingUpdate}
-                    onClick={async () => {
-                      const savedRepo = setConfiguredGithubRepo(githubRepoInput);
-                      setGithubRepoInput(savedRepo);
-                      setIsCheckingUpdate(true);
-                      setUpdateStatusMsg(null);
-                      try {
-                        const res = await checkForUpdates({ githubRepo: savedRepo });
-                        if (res.status === 'available') {
-                          setPendingUpdate(res.update);
-                          setUpdateStatusMsg({
-                            tone: 'info',
-                            text: `Update v${res.update.version} is available (current: v${res.update.currentVersion}).`,
-                          });
-                        } else if (res.status === 'up-to-date') {
-                          setPendingUpdate(null);
-                          setUpdateStatusMsg({ tone: 'success', text: res.message });
-                        } else if (res.status === 'unconfigured') {
-                          setPendingUpdate(null);
-                          setUpdateStatusMsg({ tone: 'info', text: res.message });
-                        } else {
-                          setUpdateStatusMsg({ tone: 'error', text: res.message });
-                        }
-                      } finally {
-                        setIsCheckingUpdate(false);
-                      }
-                    }}
-                    className="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0"
-                  >
-                    <RefreshCw size={13} className={isCheckingUpdate ? 'animate-spin' : ''} />
-                    {isCheckingUpdate ? 'Checking GitHub...' : 'Check for Updates'}
-                  </button>
-                </div>
-
-                {/* GitHub Repository Input + Startup Check Toggle */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-zinc-800/70">
-                  <div className="space-y-1">
-                    <label className="text-[11px] font-medium text-zinc-300 block">
-                      GitHub Repository (<span className="font-mono text-zinc-400">owner/repo</span>)
-                    </label>
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        placeholder="e.g. username/notenotes"
-                        value={githubRepoInput}
-                        onChange={(e) => setGithubRepoInput(e.target.value)}
-                        onBlur={() => {
-                          const saved = setConfiguredGithubRepo(githubRepoInput);
-                          if (saved) setGithubRepoInput(saved);
-                        }}
-                        className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-cyan-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const saved = setConfiguredGithubRepo(githubRepoInput);
-                          setGithubRepoInput(saved);
-                          setUpdateStatusMsg(
-                            saved
-                              ? { tone: 'success', text: `Saved GitHub repo: ${saved}` }
-                              : { tone: 'info', text: 'Cleared GitHub repository.' }
-                          );
-                        }}
-                        className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium transition"
-                      >
-                        Save
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-3 bg-zinc-900/50 border border-zinc-800/80 rounded-lg px-3 py-2">
-                    <div>
-                      <div className="font-medium text-zinc-200 text-xs">Auto-Check on Startup</div>
-                      <div className="text-[11px] text-zinc-500">
-                        Check GitHub Releases silently in the background
-                      </div>
-                    </div>
-                    <ToggleSwitch
-                      checked={autoCheckUpdates}
-                      onChange={(next) => {
-                        setAutoCheckUpdates(next);
-                        setAutoUpdateCheckEnabled(next);
-                      }}
-                      ariaLabel="Auto-Check on Startup"
-                    />
-                  </div>
-                </div>
-
-                {updateStatusMsg && (
-                  <div
-                    className={`px-3 py-2 rounded-lg text-xs border flex items-center gap-2 ${
-                      updateStatusMsg.tone === 'success'
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                        : updateStatusMsg.tone === 'error'
-                        ? 'bg-red-500/10 border-red-500/30 text-red-300'
-                        : 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
-                    }`}
-                  >
-                    {updateStatusMsg.tone === 'success' ? (
-                      <CheckCircle2 size={14} className="shrink-0" />
-                    ) : updateStatusMsg.tone === 'error' ? (
-                      <AlertTriangle size={14} className="shrink-0" />
-                    ) : (
-                      <Download size={14} className="shrink-0" />
-                    )}
-                    <span>{updateStatusMsg.text}</span>
-                  </div>
-                )}
-
-                {pendingUpdate && (
-                  <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3.5 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-white">
-                          NoteNotes v{pendingUpdate.version} is available
-                        </div>
-                        <div className="text-[11px] text-cyan-200/80">
-                          Current version: v{pendingUpdate.currentVersion}
-                          {pendingUpdate.date ? ` · Released ${new Date(pendingUpdate.date).toLocaleDateString()}` : ''}
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        {pendingUpdate.mode === 'electron-updater' ? (
-                          isUpdateDownloaded ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void pendingUpdate.relaunchApp().catch(err => {
-                                  setUpdateStatusMsg({
-                                    tone: 'error',
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Failed to restart and install update.',
-                                  });
-                                });
-                              }}
-                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                            >
-                              <RefreshCw size={12} /> Restart &amp; Install
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={isDownloadingUpdate}
-                              onClick={async () => {
-                                setIsDownloadingUpdate(true);
-                                setUpdateDownloadPercent(0);
-                                setUpdateStatusMsg(null);
-                                try {
-                                  await pendingUpdate.downloadAndInstall(pct =>
-                                    setUpdateDownloadPercent(pct)
-                                  );
-                                  setIsUpdateDownloaded(true);
-                                  setIsDownloadingUpdate(false);
-                                  setUpdateStatusMsg({
-                                    tone: 'success',
-                                    text: `Update v${pendingUpdate.version} downloaded — restarting NoteNotes to install.`,
-                                  });
-                                  await pendingUpdate.relaunchApp();
-                                } catch (err) {
-                                  setIsDownloadingUpdate(false);
-                                  setUpdateStatusMsg({
-                                    tone: 'error',
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Failed to download desktop update.',
-                                  });
-                                }
-                              }}
-                              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                            >
-                              <Download size={12} />
-                              {isDownloadingUpdate
-                                ? `Downloading${updateDownloadPercent !== null ? ` ${updateDownloadPercent}%` : '...'}`
-                                : 'Install & Relaunch'}
-                            </button>
-                          )
-                        ) : pendingUpdate.installerAssets && pendingUpdate.installerAssets.length > 0 ? (
-                          pendingUpdate.installerAssets.slice(0, 2).map((asset) => (
-                            <a
-                              key={asset.name}
-                              href={asset.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                            >
-                              <Download size={12} /> {asset.name}
-                            </a>
-                          ))
-                        ) : pendingUpdate.releaseUrl ? (
-                          <a
-                            href={pendingUpdate.releaseUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-                          >
-                            <ExternalLink size={12} /> Open Release on GitHub
-                          </a>
-                        ) : null}
-                      </div>
-                    </div>
-                    {pendingUpdate.body && (
-                      <pre className="text-[11px] font-mono text-zinc-300 bg-zinc-950/70 border border-zinc-800 rounded-lg p-2.5 whitespace-pre-wrap max-h-28 overflow-y-auto">
-                        {pendingUpdate.body}
-                      </pre>
-                    )}
-                  </div>
-                )}
-
-                <details className="text-[11px] text-zinc-400 pt-1">
-                  <summary className="cursor-pointer hover:text-zinc-200 font-medium">
-                    How Windows Electron GitHub Releases work ({isElectronEnvironment() ? 'Electron Desktop Ready' : 'CI Workflow Included'})
-                  </summary>
-                  <div className="mt-2 space-y-1.5 bg-zinc-900/60 border border-zinc-800 rounded-lg p-3 leading-relaxed">
-                    <div>
-                      1. Every push to a feature branch runs <code className="text-zinc-200">.github/workflows/release-windows.yml</code> and uploads the Windows NSIS <code className="text-cyan-300">.exe</code> installer as a workflow artifact.
-                    </div>
-                    <div>
-                      2. Every push to <code className="text-cyan-300">main</code>, a <code className="text-cyan-300">v*</code> tag, or manual workflow dispatch builds and publishes the Windows NSIS <code className="text-cyan-300">.exe</code> installer directly to GitHub Releases.
-                    </div>
-                  </div>
-                </details>
-              </div>
             </div>
           )}
 
@@ -1783,6 +1540,223 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
               notebooks={notebooks}
               driveSessionExpired={driveSessionExpired}
             />
+          )}
+
+          {tab === 'about' && (
+            <div className="space-y-4 text-xs text-zinc-300">
+              {/* App Identity Card */}
+              <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5">
+                  <div className="w-12 h-12 rounded-xl bg-slate-900 border border-cyan-500/40 flex items-center justify-center shadow-lg shrink-0">
+                    <span className="text-xl font-bold tracking-tight bg-gradient-to-b from-sky-400 to-cyan-500 bg-clip-text text-transparent">
+                      N
+                    </span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base font-bold text-white">NoteNotes Desktop</h3>
+                      <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-700 text-cyan-300">
+                        v{appUpdater?.currentVersion || getCurrentAppVersion()}
+                      </span>
+                    </div>
+                    <p className="text-zinc-400">
+                      Open-source, local-first Markdown workspace synced safely via GitHub Releases.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openExternalUrl(`https://github.com/${DEFAULT_GITHUB_REPO}/releases`)
+                  }
+                  className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition shrink-0"
+                >
+                  <ExternalLink size={13} />
+                  <span>GitHub Releases</span>
+                </button>
+              </div>
+
+              {/* Updates & Live Status Card */}
+              <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-white text-sm flex items-center gap-2">
+                      <GitBranch size={15} className="text-cyan-400" />
+                      <span>Software Updates</span>
+                    </div>
+                    <div className="text-zinc-400">
+                      Checks <code className="text-zinc-300">{DEFAULT_GITHUB_REPO}</code> on GitHub Releases and always asks before downloading or installing.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={
+                      appUpdater?.status === 'checking' || appUpdater?.status === 'downloading'
+                    }
+                    onClick={() => void appUpdater?.checkNow()}
+                    className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 disabled:opacity-55 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition shrink-0"
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={appUpdater?.status === 'checking' ? 'animate-spin' : ''}
+                    />
+                    {appUpdater?.status === 'checking' ? 'Checking...' : 'Check for Updates'}
+                  </button>
+                </div>
+
+                {/* Live Status Row */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-zinc-800/80">
+                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-lg px-3.5 py-2.5 flex items-center justify-between">
+                    <span className="text-zinc-400">Current Version</span>
+                    <span className="font-mono font-semibold text-white">
+                      v{appUpdater?.currentVersion || getCurrentAppVersion()}
+                    </span>
+                  </div>
+                  <div className="bg-zinc-900/60 border border-zinc-800 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <span className="text-zinc-400">Status</span>
+                    <span
+                      className={`font-semibold text-right ${
+                        appUpdater?.status === 'downloaded' ||
+                        appUpdater?.status === 'not-available'
+                          ? 'text-emerald-400'
+                          : appUpdater?.status === 'available' ||
+                            appUpdater?.status === 'downloading' ||
+                            appUpdater?.status === 'checking'
+                          ? 'text-cyan-300'
+                          : appUpdater?.status === 'error'
+                          ? 'text-red-400'
+                          : 'text-zinc-300'
+                      }`}
+                    >
+                      {appUpdater?.status === 'not-available'
+                        ? 'Up to date'
+                        : appUpdater?.status === 'available'
+                        ? 'Update available'
+                        : appUpdater?.status === 'downloading'
+                        ? 'Downloading...'
+                        : appUpdater?.status === 'downloaded'
+                        ? 'Ready to restart'
+                        : appUpdater?.status === 'checking'
+                        ? 'Checking...'
+                        : appUpdater?.status === 'preview'
+                        ? 'Preview mode — updates disabled'
+                        : appUpdater?.status === 'error'
+                        ? 'Check failed'
+                        : 'Ready'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Preview / Error / Up-to-date Callout */}
+                {appUpdater?.status === 'preview' && (
+                  <div className="bg-zinc-900/80 border border-zinc-700/80 text-zinc-300 px-3.5 py-2.5 rounded-lg flex items-center gap-2">
+                    <Info size={14} className="text-cyan-400 shrink-0" />
+                    <span>Preview mode — updates disabled</span>
+                  </div>
+                )}
+
+                {appUpdater?.status === 'not-available' && (
+                  <div className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 px-3.5 py-2.5 rounded-lg flex items-center gap-2">
+                    <CheckCircle2 size={14} className="shrink-0" />
+                    <span>
+                      You are up to date on NoteNotes v{appUpdater.currentVersion}.
+                      {appUpdater.lastCheckedAt
+                        ? ` Checked at ${new Date(appUpdater.lastCheckedAt).toLocaleTimeString()}.`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+
+                {appUpdater?.status === 'error' && appUpdater.message && (
+                  <div className="bg-red-500/10 border border-red-500/30 text-red-300 px-3.5 py-2.5 rounded-lg flex items-center gap-2">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span>{appUpdater.message}</span>
+                  </div>
+                )}
+
+                {/* Actionable Update Card */}
+                {(appUpdater?.status === 'available' ||
+                  appUpdater?.status === 'downloading' ||
+                  appUpdater?.status === 'downloaded') && (
+                  <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-white text-sm">
+                          {appUpdater.status === 'downloaded'
+                            ? 'Update ready — Restart now to install?'
+                            : appUpdater.status === 'downloading'
+                            ? `Downloading NoteNotes${
+                                appUpdater.availableVersion ? ` v${appUpdater.availableVersion}` : ''
+                              }...`
+                            : `NoteNotes v${appUpdater.availableVersion || 'new'} is available!`}
+                        </div>
+                        <div className="text-[11px] text-cyan-200/80">
+                          Current version: v{appUpdater.currentVersion}
+                          {appUpdater.releaseDate
+                            ? ` · Released ${new Date(appUpdater.releaseDate).toLocaleDateString()}`
+                            : ''}
+                        </div>
+                      </div>
+                      {appUpdater.status === 'downloaded' ? (
+                        <button
+                          type="button"
+                          onClick={() => void appUpdater.installAndRestart()}
+                          className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                        >
+                          <RefreshCw size={13} /> Install &amp; Restart
+                        </button>
+                      ) : appUpdater.status === 'downloading' ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="px-3.5 py-2 bg-cyan-600/50 text-white/80 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-not-allowed"
+                        >
+                          <RefreshCw size={13} className="animate-spin" />
+                          Downloading {appUpdater.percent}%
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void appUpdater.downloadUpdate()}
+                          className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                        >
+                          <Download size={13} /> Download &amp; Install
+                        </button>
+                      )}
+                    </div>
+
+                    {appUpdater.status === 'downloading' && (
+                      <div className="space-y-1.5">
+                        <div className="w-full h-2 bg-zinc-900 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-cyan-500 transition-all duration-150"
+                            style={{ width: `${Math.max(0, Math.min(100, appUpdater.percent))}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-zinc-300 font-mono">
+                          <span>{appUpdater.percent}%</span>
+                          <span>
+                            {appUpdater.total > 0
+                              ? `${formatUpdaterBytes(appUpdater.transferred)} / ${formatUpdaterBytes(appUpdater.total)}`
+                              : 'Downloading...'}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {appUpdater.releaseNotes && (
+                      <div className="text-[11px] text-zinc-200 bg-zinc-950/75 border border-zinc-800 rounded-lg p-3 whitespace-pre-wrap max-h-36 overflow-y-auto leading-relaxed">
+                        {appUpdater.releaseNotes}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-zinc-800/70 text-[11px] text-zinc-500 leading-relaxed">
+                  Packaged desktop builds check silently once 5 seconds after startup. Downloads and restarts only happen when you approve them.
+                </div>
+              </div>
+            </div>
           )}
         </div>
       </div>
