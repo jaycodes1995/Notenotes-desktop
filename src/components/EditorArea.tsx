@@ -150,7 +150,7 @@ const NoteListItem = React.memo<NoteListItemProps>(({
       }}
       onClick={e => onCardClick(note.id, e)}
       onContextMenu={e => onCardContextMenu(note.id, e)}
-      className={`${hidePreviewSnippet ? 'px-3 py-2' : 'p-3'} cursor-pointer transition group select-none ${
+      className={`nn-note-card ${hidePreviewSnippet ? 'px-3 py-2' : 'p-3 transition'} cursor-pointer group select-none ${
         isMultiSelected
           ? 'bg-cyan-500/15 ring-1 ring-inset ring-cyan-500/45'
           : isActive
@@ -193,7 +193,7 @@ const NoteListItem = React.memo<NoteListItemProps>(({
             {note.title || DEFAULT_UNTITLED_NOTE_TITLE}
           </span>
         </div>
-        <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition shrink-0">
+        <div className={`flex items-center gap-1 opacity-0 group-hover:opacity-100 shrink-0${hidePreviewSnippet ? '' : ' transition'}`}>
           {note.trash ? (
             <>
               <button
@@ -257,15 +257,13 @@ const NoteListItem = React.memo<NoteListItemProps>(({
             <Folder size={10} className="shrink-0 text-cyan-400" />
             <span className="truncate">{nestedSubfolderLabel}</span>
           </span>
-        ) : !hidePreviewSnippet ? (
+        ) : (
           <span
             className="bg-zinc-800 px-1.5 py-0.5 rounded text-zinc-400 truncate max-w-[130px]"
             title={note.notebook || 'All Notes'}
           >
             {note.notebook || 'All Notes'}
           </span>
-        ) : (
-          <span />
         )}
         <span className="flex items-center gap-2 shrink-0 tabular-nums">
           {!hidePreviewSnippet && <span>{wordCount}w</span>}

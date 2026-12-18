@@ -55,7 +55,7 @@ export const Inspector: React.FC<InspectorProps> = React.memo(({
       return () => clearTimeout(timer);
     }
 
-    const IDLE_STOP_MS = 1000;
+    const IDLE_STOP_MS = 1500;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const scheduleIdleCheck = () => {
       const elapsed = Date.now() - getLastEditorActivityAt();

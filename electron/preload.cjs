@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   importLocalFolder: () => ipcRenderer.invoke('dialog:import-local-folder'),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   getAppVersion: () => ipcRenderer.invoke('app:get-version'),
+  getPerfSettings: () => ipcRenderer.invoke('perf:get-settings'),
+  setDisableHardwareAcceleration: (disabled) =>
+    ipcRenderer.invoke('perf:set-hardware-acceleration', Boolean(disabled)),
+  relaunchApp: () => ipcRenderer.invoke('app:relaunch'),
   getTraySettings: () => ipcRenderer.invoke('tray:get-settings'),
   setTraySettings: (settings) => ipcRenderer.invoke('tray:set-settings', settings),
   getAutoStart: () => ipcRenderer.invoke('get-auto-start'),

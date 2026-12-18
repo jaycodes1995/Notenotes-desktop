@@ -71,6 +71,38 @@ if (!hasSingleInstanceLock) {
   app.quit();
 }
 
+function getPerfSettingsFilePath() {
+  return path.join(app.getPath('userData'), 'notenotes-perf-settings.json');
+}
+
+function loadPerfSettingsSync() {
+  try {
+    const filePath = getPerfSettingsFilePath();
+    if (!fsSync.existsSync(filePath)) return { disableHardwareAcceleration: false };
+    const parsed = JSON.parse(fsSync.readFileSync(filePath, 'utf8'));
+    return {
+      disableHardwareAcceleration: Boolean(parsed && parsed.disableHardwareAcceleration),
+    };
+  } catch {
+    return { disableHardwareAcceleration: false };
+  }
+}
+
+function savePerfSettingsSync(next) {
+  try {
+    const filePath = getPerfSettingsFilePath();
+    fsSync.mkdirSync(path.dirname(filePath), { recursive: true });
+    fsSync.writeFileSync(filePath, JSON.stringify(next, null, 2), 'utf8');
+  } catch {
+    // Ignore write errors
+  }
+}
+
+let perfSettings = loadPerfSettingsSync();
+if (perfSettings.disableHardwareAcceleration) {
+  app.disableHardwareAcceleration();
+}
+
 function getTraySettingsFilePath() {
   return path.join(app.getPath('userData'), 'notenotes-tray-settings.json');
 }
@@ -2226,6 +2258,33 @@ ipcMain.handle('dialog:import-local-folder', async () => {
 });
 
 ipcMain.handle('app:get-version', () => app.getVersion());
+
+ipcMain.handle('perf:get-settings', () => ({
+  disableHardwareAcceleration: Boolean(perfSettings.disableHardwareAcceleration),
+}));
+
+ipcMain.handle('perf:set-hardware-acceleration', (_event, disabled) => {
+  const nextDisabled = Boolean(disabled);
+  perfSettings = { ...perfSettings, disableHardwareAcceleration: nextDisabled };
+  savePerfSettingsSync(perfSettings);
+  return {
+    ok: true,
+    disableHardwareAcceleration: nextDisabled,
+    restartRequired: true,
+  };
+});
+
+ipcMain.handle('app:relaunch', () => {
+  isQuitting = true;
+  try {
+    saveAppStateToDisk();
+  } catch {
+    // Best-effort state flush before relaunch
+  }
+  app.relaunch();
+  app.exit(0);
+  return { ok: true };
+});
 
 ipcMain.handle('tray:get-settings', () => ({ ...traySettings }));
 

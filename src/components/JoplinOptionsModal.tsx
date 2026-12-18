@@ -180,6 +180,9 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
   onImportFiles,
 }) => {
   const [lowPerformanceMode, setLowPerformanceMode] = useLowPerformanceMode();
+  const [disableHwAccel, setDisableHwAccel] = useState<boolean>(false);
+  const [hwAccelRestartNeeded, setHwAccelRestartNeeded] = useState<boolean>(false);
+  const [isSavingHwAccel, setIsSavingHwAccel] = useState<boolean>(false);
   const [tab, setTab] = useState<OptionsModalTab>(initialTab);
   const [categoryFilter, setCategoryFilter] = useState<'all' | ShortcutCategory | 'custom'>('all');
   const [search, setSearch] = useState('');
@@ -198,6 +201,19 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
 
   const electronBridge = getElectronDesktopBridge();
   const isDesktopApp = isElectronEnvironment() && Boolean(electronBridge?.setAutoStart);
+  const perfBridge =
+    typeof window !== 'undefined'
+      ? (window as Window & {
+          electronAPI?: {
+            getPerfSettings?: () => Promise<{ disableHardwareAcceleration?: boolean }>;
+            setDisableHardwareAcceleration?: (
+              disabled: boolean
+            ) => Promise<{ ok?: boolean; disableHardwareAcceleration?: boolean; restartRequired?: boolean }>;
+            relaunchApp?: () => Promise<{ ok?: boolean }>;
+          };
+        }).electronAPI
+      : undefined;
+  const hasHwAccelBridge = isElectronEnvironment() && Boolean(perfBridge?.setDisableHardwareAcceleration);
 
   // New / edit custom snippet form state
   const [isSnippetBuilderOpen, setIsSnippetBuilderOpen] = useState(false);
@@ -246,6 +262,28 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
     };
   }, [isOpen]);
 
+  useEffect(() => {
+    let active = true;
+    if (!isOpen || !isElectronEnvironment() || !perfBridge?.getPerfSettings) {
+      return () => {
+        active = false;
+      };
+    }
+    perfBridge
+      .getPerfSettings()
+      .then(res => {
+        if (active && typeof res?.disableHardwareAcceleration === 'boolean') {
+          setDisableHwAccel(res.disableHardwareAcceleration);
+        }
+      })
+      .catch(() => {
+        // Keep safe default (false) if bridge call fails
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, perfBridge]);
+
   const handleToggleAutoStart = async (next: boolean) => {
     const bridge = getElectronDesktopBridge();
     if (!isElectronEnvironment() || !bridge?.setAutoStart) return;
@@ -261,6 +299,33 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
       setAutoStartAtLogin(prev);
     } finally {
       setIsUpdatingAutoStart(false);
+    }
+  };
+
+  const handleToggleHwAccel = async (next: boolean) => {
+    if (!isElectronEnvironment() || !perfBridge?.setDisableHardwareAcceleration) return;
+    const prev = disableHwAccel;
+    setDisableHwAccel(next);
+    setIsSavingHwAccel(true);
+    try {
+      const res = await perfBridge.setDisableHardwareAcceleration(next);
+      if (typeof res?.disableHardwareAcceleration === 'boolean') {
+        setDisableHwAccel(res.disableHardwareAcceleration);
+      }
+      setHwAccelRestartNeeded(true);
+    } catch {
+      setDisableHwAccel(prev);
+    } finally {
+      setIsSavingHwAccel(false);
+    }
+  };
+
+  const handleRelaunchApp = async () => {
+    if (!isElectronEnvironment() || !perfBridge?.relaunchApp) return;
+    try {
+      await perfBridge.relaunchApp();
+    } catch {
+      // Ignore relaunch failure
     }
   };
 
@@ -783,20 +848,55 @@ export const JoplinOptionsModal: React.FC<JoplinOptionsModalProps> = ({
                   );
                 })}
 
-                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-zinc-800/70">
-                  <div>
-                    <div className="font-medium text-zinc-200">
-                      Low-Performance Mode (Lightweight Rendering)
+                <div className="pt-2.5 border-t border-zinc-800/70 space-y-2.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="font-medium text-zinc-200">
+                        Low-Performance Mode (Lightweight Rendering)
+                      </div>
+                      <div className="text-zinc-500">
+                        Strips backdrop blur, shadows, glow effects, and UI animations; slims note cards to title + folder/date badges; pauses live word-count/TOC stats while typing (updates after ~1.5s idle or note switch); and pauses auto-sync countdown UI ticks when hidden or idle (manual Push always works).
+                      </div>
                     </div>
-                    <div className="text-zinc-500">
-                      Disables backdrop blur, shadows, and UI animations, hides note card snippets, and pauses live Inspector stats while typing
-                    </div>
+                    <ToggleSwitch
+                      checked={lowPerformanceMode}
+                      onChange={setLowPerformanceMode}
+                      ariaLabel="Low-Performance Mode (Lightweight Rendering)"
+                    />
                   </div>
-                  <ToggleSwitch
-                    checked={lowPerformanceMode}
-                    onChange={setLowPerformanceMode}
-                    ariaLabel="Low-Performance Mode (Lightweight Rendering)"
-                  />
+                  <div className="text-[11px] text-zinc-400/90 bg-zinc-900/70 border border-zinc-800/80 rounded-lg px-3 py-2 leading-relaxed">
+                    Note: Low-Performance Mode cuts CPU/GPU rendering and background churn for smoother scrolling and typing on older laptops and touchscreen PCs, while Chromium&apos;s base RAM footprint stays steady in the desktop app.
+                  </div>
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-zinc-800/50">
+                    <div className="min-w-0">
+                      <div className="font-medium text-zinc-200">
+                        Disable Hardware Acceleration (Requires Restart)
+                      </div>
+                      <div className="text-zinc-500">
+                        {hasHwAccelBridge
+                          ? 'Recommended only for older Windows graphics drivers that flicker or stutter with GPU compositing.'
+                          : 'Desktop app only — disable GPU compositing on older Windows graphics drivers in NoteNotes Desktop.'}
+                      </div>
+                      {hwAccelRestartNeeded && hasHwAccelBridge && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-amber-300">
+                          <span>Restart NoteNotes to apply the hardware acceleration change.</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleRelaunchApp()}
+                            className="px-2 py-0.5 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 rounded font-medium"
+                          >
+                            Restart Now
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    <ToggleSwitch
+                      checked={disableHwAccel}
+                      onChange={next => void handleToggleHwAccel(next)}
+                      disabled={!hasHwAccelBridge || isSavingHwAccel}
+                      ariaLabel="Disable Hardware Acceleration (Requires Restart)"
+                    />
+                  </div>
                 </div>
               </div>
 
