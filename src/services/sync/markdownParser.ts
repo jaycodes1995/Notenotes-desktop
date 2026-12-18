@@ -1,4 +1,5 @@
 import { Note } from '../../types/note';
+import { isDefaultUntitledTitle, resolveFallbackNoteTitle } from '../../utils/noteTitle';
 
 function hashString(str: string): number {
   let hash = 0;
@@ -104,10 +105,14 @@ export function parseMarkdownToNote(
     }
   }
 
+  const resolvedTitle = isDefaultUntitledTitle(title, isTodo)
+    ? resolveFallbackNoteTitle(title, { isTodo, content })
+    : title;
+
   const seed = options?.uniqueSeed || `${fallbackTitle}::${notebook}`;
   const hashSuffix = Math.abs(hashString(seed)).toString(36);
   const maxSlugLen = Math.max(8, 62 - sourcePrefix.length - hashSuffix.length);
-  const safeIdBase = `${notebook}_${title}`
+  const safeIdBase = `${notebook}_${resolvedTitle}`
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .slice(0, maxSlugLen);
@@ -115,7 +120,7 @@ export function parseMarkdownToNote(
 
   return {
     id,
-    title,
+    title: resolvedTitle,
     content,
     notebook,
     tags,

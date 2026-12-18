@@ -25,6 +25,8 @@ import {
   deleteProfileImageDb,
 } from './storage/imageStore';
 import { setBackgroundSyncPaused } from './sync/syncGuardrails';
+import { computeNoteContentHash } from './duplicateScanner';
+import { isDefaultUntitledTitle, resolveFallbackNoteTitle } from '../utils/noteTitle';
 
 const LEGACY_DEFAULT_DB_NAME = 'notenotes_desktop_db';
 const LEGACY_QUICK_CACHE_KEY = 'notenotes_quick_cache_v1';
@@ -439,6 +441,84 @@ export async function saveNoteToProfile(
     );
 
     return { savedNote: note, allNotes, customNotebooks };
+  } finally {
+    closeProfileDatabase(db);
+  }
+}
+
+export async function updateNoteInProfile(
+  profileId: string,
+  noteId: string,
+  updates: Partial<Note>
+): Promise<{ savedNote: Note | null; allNotes: Note[]; customNotebooks: string[] }> {
+  const db = await openProfileDatabase(profileId);
+  try {
+    const existing = await db.get('notes', noteId);
+    if (!existing) {
+      return { savedNote: null, allNotes: [], customNotebooks: [] };
+    }
+
+    const now = Date.now();
+    const contentChanged =
+      typeof updates.content === 'string' && updates.content !== existing.content;
+    const shouldApplyAutoTitle =
+      typeof updates.content === 'string' &&
+      updates.title === undefined &&
+      isDefaultUntitledTitle(existing.title, existing.isTodo);
+    const autoDerivedTitle = shouldApplyAutoTitle
+      ? resolveFallbackNoteTitle(existing.title, {
+          isTodo: existing.isTodo,
+          previousTitle: existing.title,
+          content: updates.content,
+        })
+      : undefined;
+    const didAutoDeriveTitle =
+      typeof autoDerivedTitle === 'string' && autoDerivedTitle !== existing.title;
+
+    const nextContent =
+      typeof updates.content === 'string' ? updates.content : existing.content;
+    const nextContentHash = contentChanged
+      ? await computeNoteContentHash(nextContent)
+      : updates.contentHash ?? existing.contentHash;
+
+    const updated: Note = {
+      ...existing,
+      ...updates,
+      ...(didAutoDeriveTitle ? { title: autoDerivedTitle } : {}),
+      contentHash: nextContentHash,
+      createdAt: existing.createdAt || existing.updatedAt,
+      updatedAt: now,
+      rev: (existing.rev || 1) + 1,
+    };
+
+    await db.put('notes', updated);
+
+    const existingRaw = await db.get('config', 'customNotebooks');
+    let customNotebooks = Array.isArray(existingRaw)
+      ? existingRaw.filter((x): x is string => typeof x === 'string')
+      : [];
+
+    if (updated.notebook && !customNotebooks.includes(updated.notebook)) {
+      customNotebooks = expandProfileNotebookPaths([...customNotebooks, updated.notebook]);
+      const cfgTx = db.transaction('config', 'readwrite');
+      await cfgTx.store.put(customNotebooks, 'customNotebooks');
+      await cfgTx.done;
+    }
+
+    const allNotes = await db.getAll('notes');
+    const existingCache = readProfileQuickCache(profileId);
+    writeProfileQuickCache(profileId, {
+      ...(existingCache || {}),
+      notes: allNotes,
+      customNotebooks,
+      activeNoteId: existingCache?.activeNoteId || updated.id,
+    });
+    updateProfileNoteCount(
+      profileId,
+      allNotes.filter(n => !n.trash && !n.isTrashed && n.deletedAt == null).length
+    );
+
+    return { savedNote: updated, allNotes, customNotebooks };
   } finally {
     closeProfileDatabase(db);
   }

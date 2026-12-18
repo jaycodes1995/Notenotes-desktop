@@ -5,6 +5,19 @@ import {
   getCachedImageObjectUrl,
   resolveImageUrl,
 } from '../storage/imageStore';
+import {
+  applyTableCellShiftEnter,
+  decodeTableCellToEditable,
+  encodeEditableToTableCellMarkdown,
+  getEditableCellSelectionOffsets,
+  normalizeActiveEditableCellDOM,
+  readEditableCellText,
+  renderTableCellMarkdownDOM,
+  restoreEditableCellSelectionOffsets,
+  serializeTableCellValue,
+  setEditableCellText,
+  toggleTableCellTaskLine,
+} from './tableCellMarkdown';
 
 export type TableAlign = 'left' | 'center' | 'right';
 
@@ -80,7 +93,7 @@ function parseAlignments(sepLine: string, colCount: number): TableAlign[] {
 }
 
 function escapeTableCell(value: string): string {
-  return value.replace(/\r?\n/g, ' ').replace(/(?<!\\)\|/g, '\\|').trim();
+  return serializeTableCellValue(value);
 }
 
 export function serializeGfmTable(
@@ -209,67 +222,18 @@ function getHeaderPlaceholderLabel(cell: HTMLElement, colIndex: number): string 
 }
 
 function clearEmptyContentEditableNodes(cell: HTMLElement) {
-  if ((cell.textContent || '') === '' && cell.childNodes.length > 0) {
+  if (cell.dataset.rendered === 'true') return;
+  if (readEditableCellText(cell) === '' && cell.childNodes.length > 0) {
     cell.replaceChildren();
   }
 }
 
 function getCellSelectionOffsets(cell: HTMLElement): { start: number; end: number } | null {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return null;
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0) return null;
-  const range = sel.getRangeAt(0);
-  if (!cell.contains(range.startContainer) || !cell.contains(range.endContainer)) {
-    return null;
-  }
-  const preStart = document.createRange();
-  preStart.selectNodeContents(cell);
-  preStart.setEnd(range.startContainer, range.startOffset);
-  const start = preStart.toString().length;
-
-  const preEnd = document.createRange();
-  preEnd.selectNodeContents(cell);
-  preEnd.setEnd(range.endContainer, range.endOffset);
-  const end = preEnd.toString().length;
-  return { start, end };
+  return getEditableCellSelectionOffsets(cell);
 }
 
 function restoreCellSelectionOffsets(cell: HTMLElement, start: number, end: number) {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const sel = window.getSelection();
-  if (!sel) return;
-
-  const totalLen = (cell.textContent || '').length;
-  const targetStart = Math.max(0, Math.min(start, totalLen));
-  const targetEnd = Math.max(targetStart, Math.min(end, totalLen));
-
-  const findNodeAtOffset = (offset: number): { node: Node; offset: number } => {
-    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
-    let remaining = offset;
-    let lastText: Node | null = null;
-    let current = walker.nextNode();
-    while (current) {
-      lastText = current;
-      const len = current.nodeValue ? current.nodeValue.length : 0;
-      if (remaining <= len) {
-        return { node: current, offset: remaining };
-      }
-      remaining -= len;
-      current = walker.nextNode();
-    }
-    if (lastText) {
-      return { node: lastText, offset: lastText.nodeValue ? lastText.nodeValue.length : 0 };
-    }
-    return { node: cell, offset: 0 };
-  };
-
-  const startPos = findNodeAtOffset(targetStart);
-  const endPos = findNodeAtOffset(targetEnd);
-  const range = document.createRange();
-  range.setStart(startPos.node, startPos.offset);
-  range.setEnd(endPos.node, endPos.offset);
-  sel.removeAllRanges();
-  sel.addRange(range);
+  restoreEditableCellSelectionOffsets(cell, start, end);
 }
 
 interface TableWidgetCtx {
@@ -341,11 +305,11 @@ class InteractiveTableWidget extends WidgetType {
       typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     if (!activeEl || !dom.contains(activeEl)) return;
     const cell = activeEl.closest<HTMLElement>('[data-nn-row][data-nn-col]');
-    if (!cell || !dom.contains(cell)) return;
+    if (!cell || !dom.contains(cell) || cell.dataset.rendered === 'true') return;
     const r = Number(cell.getAttribute('data-nn-row'));
     const c = Number(cell.getAttribute('data-nn-col'));
     if (!Number.isFinite(r) || !Number.isFinite(c)) return;
-    const cleanVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
+    const cleanVal = encodeEditableToTableCellMarkdown(readEditableCellText(cell));
     if (r === -1 && c >= 0 && c < ctx.headers.length) {
       if (cleanVal.trim().length > 0) {
         ctx.customEditedHeaderCols.add(c);
@@ -502,35 +466,142 @@ class InteractiveTableWidget extends WidgetType {
     });
   }
 
+  private renderUnfocusedCellDisplay(
+    dom: HTMLElement,
+    ctx: TableWidgetCtx,
+    editable: HTMLElement,
+    row: number,
+    col: number,
+    rawCellValue: string,
+    isHeader: boolean
+  ) {
+    let displayMarkdown = rawCellValue;
+    if (isHeader) {
+      const placeholderHint = ctx.headerPlaceholders[col] || getDefaultHeaderLabel(col);
+      const headerState = ctx.customEditedHeaderCols.has(col)
+        ? { domText: rawCellValue, placeholder: placeholderHint, isDefault: false }
+        : getHeaderCellRenderState(rawCellValue, col, placeholderHint);
+      ctx.headerPlaceholders[col] = headerState.placeholder;
+      editable.setAttribute('data-placeholder', headerState.placeholder);
+      displayMarkdown = headerState.domText;
+    }
+
+    const readOnlyFlag = ctx.view.state.readOnly ? 'true' : 'false';
+    if (
+      editable.dataset.rawCellValue === displayMarkdown &&
+      editable.dataset.renderedReadonly === readOnlyFlag &&
+      (displayMarkdown === ''
+        ? editable.dataset.rendered !== 'true' && editable.childNodes.length === 0
+        : editable.dataset.rendered === 'true')
+    ) {
+      return;
+    }
+
+    editable.dataset.rawCellValue = displayMarkdown;
+    editable.dataset.renderedReadonly = readOnlyFlag;
+
+    if (!displayMarkdown) {
+      delete editable.dataset.rendered;
+      editable.replaceChildren();
+      return;
+    }
+
+    renderTableCellMarkdownDOM(editable, displayMarkdown, {
+      readOnly: ctx.view.state.readOnly,
+      onToggleCheckbox: lineIndex => {
+        this.handleToggleCellCheckbox(dom, ctx, row, col, lineIndex);
+      },
+    });
+  }
+
+  private enterCellEditMode(
+    editable: HTMLElement,
+    ctx: TableWidgetCtx,
+    row: number,
+    col: number,
+    placeCaretAtEnd = false
+  ) {
+    const isHeader = row === -1;
+    let rawCellValue = isHeader ? (ctx.headers[col] ?? '') : (ctx.rows[row]?.[col] ?? '');
+    if (
+      isHeader &&
+      !ctx.customEditedHeaderCols.has(col) &&
+      isDefaultHeaderLabel(rawCellValue)
+    ) {
+      rawCellValue = '';
+      editable.dataset.placeholderPristine = 'true';
+    } else {
+      delete editable.dataset.placeholderPristine;
+    }
+
+    const editableText = decodeTableCellToEditable(rawCellValue);
+    setEditableCellText(editable, editableText);
+    if (placeCaretAtEnd) {
+      restoreEditableCellSelectionOffsets(editable, editableText.length, editableText.length);
+    }
+  }
+
+  private handleToggleCellCheckbox(
+    dom: HTMLElement,
+    ctx: TableWidgetCtx,
+    row: number,
+    col: number,
+    lineIndex: number
+  ) {
+    if (ctx.view.state.readOnly || ctx.destroyed) return;
+    if (ctx.pendingCommit) {
+      this.flushPendingTableCommit(dom, ctx);
+    }
+    const isHeader = row === -1;
+    const currentVal = isHeader ? (ctx.headers[col] ?? '') : (ctx.rows[row]?.[col] ?? '');
+    const nextVal = toggleTableCellTaskLine(currentVal, lineIndex);
+    if (nextVal === currentVal) return;
+
+    if (isHeader && col >= 0 && col < ctx.headers.length) {
+      ctx.customEditedHeaderCols.add(col);
+      ctx.headers[col] = nextVal;
+    } else if (!isHeader && ctx.rows[row] && col >= 0 && col < ctx.headers.length) {
+      ctx.rows[row][col] = nextVal;
+    } else {
+      return;
+    }
+
+    const cellEl = dom.querySelector<HTMLElement>(
+      `[data-nn-row="${row}"][data-nn-col="${col}"]`
+    );
+    if (cellEl && document.activeElement !== cellEl) {
+      this.renderUnfocusedCellDisplay(dom, ctx, cellEl, row, col, nextVal, isHeader);
+    }
+    this.commitTable(dom, ctx, ctx.headers, ctx.alignments, ctx.rows);
+  }
+
   private focusCell(dom: HTMLElement, row: number, col: number, placeAtEnd = true) {
     const target = dom.querySelector<HTMLElement>(
       `[data-nn-row="${row}"][data-nn-col="${col}"]`
     );
     if (!target) return;
     const ctx = this.getCtx(dom);
+    if (ctx && target.dataset.rendered === 'true') {
+      this.enterCellEditMode(target, ctx, row, col, false);
+    }
+    const currentText = readEditableCellText(target);
     if (
       row === -1 &&
       !ctx?.customEditedHeaderCols.has(col) &&
-      isDefaultHeaderLabel(target.textContent || '')
+      isDefaultHeaderLabel(currentText)
     ) {
-      if ((target.textContent || '').length > 0 || target.childNodes.length > 0) {
+      if (currentText.length > 0 || target.childNodes.length > 0) {
         target.replaceChildren();
       }
       target.dataset.placeholderPristine = 'true';
     }
     target.focus();
-    if (row === -1 && (target.textContent || '').length === 0) {
+    const afterText = readEditableCellText(target);
+    if (row === -1 && afterText.length === 0) {
       return;
     }
     if (placeAtEnd && typeof window !== 'undefined' && typeof document !== 'undefined') {
-      const sel = window.getSelection();
-      if (sel) {
-        const range = document.createRange();
-        range.selectNodeContents(target);
-        range.collapse(false);
-        sel.removeAllRanges();
-        sel.addRange(range);
-      }
+      restoreEditableCellSelectionOffsets(target, afterText.length, afterText.length);
     }
   }
 
@@ -579,17 +650,8 @@ class InteractiveTableWidget extends WidgetType {
     editable.setAttribute('data-nn-col', String(col));
     editable.style.textAlign = align;
 
-    let initialDisplayValue = value;
-    if (isHeader) {
-      const placeholderHint = ctx.headerPlaceholders[col] || getDefaultHeaderLabel(col);
-      const headerState = ctx.customEditedHeaderCols.has(col)
-        ? { domText: value, placeholder: placeholderHint, isDefault: false }
-        : getHeaderCellRenderState(value, col, placeholderHint);
-      ctx.headerPlaceholders[col] = headerState.placeholder;
-      editable.setAttribute('data-placeholder', headerState.placeholder);
-      initialDisplayValue = headerState.domText;
-    }
-    editable.textContent = initialDisplayValue;
+    this.renderUnfocusedCellDisplay(dom, ctx, editable, row, col, value, isHeader);
+    const initialDisplayValue = editable.dataset.rawCellValue ?? '';
 
     const previewStrip = document.createElement('div');
     previewStrip.className = 'cm-nn-cell-images';
@@ -614,12 +676,17 @@ class InteractiveTableWidget extends WidgetType {
       ctx.activeCol = col;
       dom.setAttribute('data-focused', 'true');
       this.updateToolbarState(ctx);
+      if (editable.dataset.rendered === 'true') {
+        this.enterCellEditMode(editable, ctx, row, col, true);
+        return;
+      }
+      const curText = readEditableCellText(editable);
       if (
         isHeader &&
         !ctx.customEditedHeaderCols.has(col) &&
-        isDefaultHeaderLabel(editable.textContent || '')
+        isDefaultHeaderLabel(curText)
       ) {
-        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+        if (curText.length > 0 || editable.childNodes.length > 0) {
           editable.replaceChildren();
         }
         editable.dataset.placeholderPristine = 'true';
@@ -635,44 +702,49 @@ class InteractiveTableWidget extends WidgetType {
     editable.addEventListener('blur', () => {
       ctx.isComposing = false;
       delete editable.dataset.placeholderPristine;
-      if (isHeader) {
-        clearEmptyContentEditableNodes(editable);
-        const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
-        if (cleanVal.trim().length === 0) {
-          editable.replaceChildren();
-          ctx.customEditedHeaderCols.delete(col);
-          const fallbackHeader = getHeaderPlaceholderLabel(editable, col);
-          if (ctx.headers[col] !== fallbackHeader) {
-            ctx.headers[col] = fallbackHeader;
-            ctx.pendingCommit = {
-              headers: [...ctx.headers],
-              alignments: [...ctx.alignments],
-              rows: ctx.rows.map(r => [...r]),
-            };
+      if (editable.dataset.rendered !== 'true') {
+        if (isHeader) {
+          clearEmptyContentEditableNodes(editable);
+          const cleanVal = encodeEditableToTableCellMarkdown(readEditableCellText(editable));
+          if (cleanVal.trim().length === 0) {
+            editable.replaceChildren();
+            ctx.customEditedHeaderCols.delete(col);
+            const fallbackHeader = getHeaderPlaceholderLabel(editable, col);
+            if (ctx.headers[col] !== fallbackHeader) {
+              ctx.headers[col] = fallbackHeader;
+              ctx.pendingCommit = {
+                headers: [...ctx.headers],
+                alignments: [...ctx.alignments],
+                rows: ctx.rows.map(r => [...r]),
+              };
+            }
+          } else {
+            ctx.customEditedHeaderCols.add(col);
+            if (ctx.headers[col] !== cleanVal) {
+              ctx.headers[col] = cleanVal;
+              ctx.pendingCommit = {
+                headers: [...ctx.headers],
+                alignments: [...ctx.alignments],
+                rows: ctx.rows.map(r => [...r]),
+              };
+            }
           }
         } else {
-          ctx.customEditedHeaderCols.add(col);
-          if (ctx.headers[col] !== cleanVal) {
-            ctx.headers[col] = cleanVal;
+          const cleanVal = encodeEditableToTableCellMarkdown(readEditableCellText(editable));
+          if (ctx.rows[row] && ctx.rows[row][col] !== cleanVal) {
+            ctx.rows[row][col] = cleanVal;
             ctx.pendingCommit = {
               headers: [...ctx.headers],
               alignments: [...ctx.alignments],
               rows: ctx.rows.map(r => [...r]),
             };
           }
-        }
-      } else {
-        const cleanVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
-        if (ctx.rows[row] && ctx.rows[row][col] !== cleanVal) {
-          ctx.rows[row][col] = cleanVal;
-          ctx.pendingCommit = {
-            headers: [...ctx.headers],
-            alignments: [...ctx.alignments],
-            rows: ctx.rows.map(r => [...r]),
-          };
         }
       }
       this.flushPendingTableCommit(dom, ctx);
+      const finalVal = isHeader ? (ctx.headers[col] ?? '') : (ctx.rows[row]?.[col] ?? '');
+      this.renderUnfocusedCellDisplay(dom, ctx, editable, row, col, finalVal, isHeader);
+      this.syncCellImagePreviews(previewStrip, editable.dataset.rawCellValue ?? '');
       requestAnimationFrame(() => {
         if (!dom.contains(document.activeElement)) {
           dom.removeAttribute('data-focused');
@@ -686,12 +758,16 @@ class InteractiveTableWidget extends WidgetType {
 
     editable.addEventListener('compositionstart', () => {
       ctx.isComposing = true;
+      if (editable.dataset.rendered === 'true') {
+        this.enterCellEditMode(editable, ctx, row, col, true);
+      }
+      const curText = readEditableCellText(editable);
       if (
         isHeader &&
         !ctx.customEditedHeaderCols.has(col) &&
-        isDefaultHeaderLabel(editable.textContent || '')
+        isDefaultHeaderLabel(curText)
       ) {
-        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+        if (curText.length > 0 || editable.childNodes.length > 0) {
           editable.replaceChildren();
         }
         delete editable.dataset.placeholderPristine;
@@ -702,11 +778,8 @@ class InteractiveTableWidget extends WidgetType {
       ctx.isComposing = false;
     });
 
-    editable.addEventListener('input', () => {
-      if (ctx.view.state.readOnly) return;
-      delete editable.dataset.placeholderPristine;
-      clearEmptyContentEditableNodes(editable);
-      const rawVal = (editable.textContent || '').replace(/\r?\n/g, ' ');
+    const applyCellInputUpdate = (editableText: string) => {
+      const rawVal = encodeEditableToTableCellMarkdown(editableText);
       const nextHeaders = [...ctx.headers];
       const nextRows = ctx.rows.map(r => [...r]);
       if (isHeader) {
@@ -724,25 +797,47 @@ class InteractiveTableWidget extends WidgetType {
       ctx.rows = nextRows;
       this.syncCellImagePreviews(previewStrip, rawVal);
       this.queueCommitTable(dom, ctx, nextHeaders, ctx.alignments, nextRows, TABLE_IDLE_COMMIT_MS);
+    };
+
+    editable.addEventListener('input', () => {
+      if (ctx.view.state.readOnly) return;
+      delete editable.dataset.placeholderPristine;
+      delete editable.dataset.rendered;
+      clearEmptyContentEditableNodes(editable);
+      const normalizedText = normalizeActiveEditableCellDOM(editable);
+      applyCellInputUpdate(normalizedText);
     });
 
     editable.addEventListener('paste', e => {
       e.preventDefault();
       e.stopPropagation();
+      if (ctx.view.state.readOnly) return;
+      if (editable.dataset.rendered === 'true') {
+        this.enterCellEditMode(editable, ctx, row, col, true);
+      }
+      const curText = readEditableCellText(editable);
       if (
         isHeader &&
         !ctx.customEditedHeaderCols.has(col) &&
-        isDefaultHeaderLabel(editable.textContent || '')
+        isDefaultHeaderLabel(curText)
       ) {
-        if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+        if (curText.length > 0 || editable.childNodes.length > 0) {
           editable.replaceChildren();
         }
         delete editable.dataset.placeholderPristine;
       }
-      const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r?\n/g, ' ');
-      if (typeof document !== 'undefined') {
-        document.execCommand('insertText', false, plain);
-      }
+      const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+      const currentText = readEditableCellText(editable);
+      const offsets = getEditableCellSelectionOffsets(editable) || {
+        start: currentText.length,
+        end: currentText.length,
+      };
+      const nextText =
+        currentText.slice(0, offsets.start) + plain + currentText.slice(offsets.end);
+      const nextCaret = offsets.start + plain.length;
+      setEditableCellText(editable, nextText);
+      restoreEditableCellSelectionOffsets(editable, nextCaret, nextCaret);
+      applyCellInputUpdate(nextText);
     });
 
     editable.addEventListener('keydown', e => {
@@ -786,6 +881,18 @@ class InteractiveTableWidget extends WidgetType {
             }
           }
         }
+        return;
+      }
+
+      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (ctx.view.state.readOnly) return;
+        delete editable.dataset.placeholderPristine;
+        if (editable.dataset.rendered === 'true') {
+          this.enterCellEditMode(editable, ctx, row, col, true);
+        }
+        const nextEditable = applyTableCellShiftEnter(editable);
+        applyCellInputUpdate(nextEditable);
         return;
       }
 
@@ -851,8 +958,9 @@ class InteractiveTableWidget extends WidgetType {
         !e.altKey &&
         e.key.length === 1
       ) {
-        if (isDefaultHeaderLabel(editable.textContent || '')) {
-          if ((editable.textContent || '').length > 0 || editable.childNodes.length > 0) {
+        const curText = readEditableCellText(editable);
+        if (isDefaultHeaderLabel(curText)) {
+          if (curText.length > 0 || editable.childNodes.length > 0) {
             editable.replaceChildren();
           }
         }
@@ -1186,7 +1294,8 @@ class InteractiveTableWidget extends WidgetType {
           }
           cell.contentEditable = view.state.readOnly ? 'false' : 'true';
           if (cell === activeEl || cell === activeCell || cell.contains(activeEl)) {
-            const localVal = (cell.textContent || '').replace(/\r?\n/g, ' ');
+            if (cell.dataset.rendered === 'true') return;
+            const localVal = encodeEditableToTableCellMarkdown(readEditableCellText(cell));
             if (r === -1 && c >= 0 && c < ctx.headers.length) {
               if (localVal.trim().length > 0) {
                 ctx.customEditedHeaderCols.add(c);
@@ -1204,25 +1313,15 @@ class InteractiveTableWidget extends WidgetType {
             const expected = r === -1 ? (this.table.headers[c] ?? '') : (this.table.rows[r]?.[c] ?? '');
             if (r === -1 && c >= 0 && c < ctx.headers.length) {
               ctx.headers[c] = expected;
-              const placeholderHint = ctx.headerPlaceholders[c] || getDefaultHeaderLabel(c);
-              const headerState = ctx.customEditedHeaderCols.has(c)
-                ? { domText: expected, placeholder: placeholderHint, isDefault: false }
-                : getHeaderCellRenderState(expected, c, placeholderHint);
-              ctx.headerPlaceholders[c] = headerState.placeholder;
-              cell.setAttribute('data-placeholder', headerState.placeholder);
-              if ((cell.textContent || '') !== headerState.domText) {
-                cell.textContent = headerState.domText;
-              }
+              this.renderUnfocusedCellDisplay(dom, ctx, cell, r, c, expected, true);
               const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
               if (previewEl) {
-                this.syncCellImagePreviews(previewEl, headerState.domText);
+                this.syncCellImagePreviews(previewEl, cell.dataset.rawCellValue ?? '');
               }
               return;
             }
             if (r >= 0 && ctx.rows[r]) ctx.rows[r][c] = expected;
-            if ((cell.textContent || '') !== expected) {
-              cell.textContent = expected;
-            }
+            this.renderUnfocusedCellDisplay(dom, ctx, cell, r, c, expected, false);
             const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
             if (previewEl) {
               this.syncCellImagePreviews(previewEl, expected);
@@ -1261,29 +1360,19 @@ class InteractiveTableWidget extends WidgetType {
         if (r === -1) {
           if (
             ctx.customEditedHeaderCols.has(c) &&
-            (cell.textContent || '').trim() !== expected.trim() &&
+            (cell.dataset.rawCellValue || '').trim() !== expected.trim() &&
             isDefaultHeaderLabel(expected)
           ) {
             ctx.customEditedHeaderCols.delete(c);
           }
-          const placeholderHint = ctx.headerPlaceholders[c] || getDefaultHeaderLabel(c);
-          const headerState = ctx.customEditedHeaderCols.has(c)
-            ? { domText: expected, placeholder: placeholderHint, isDefault: false }
-            : getHeaderCellRenderState(expected, c, placeholderHint);
-          ctx.headerPlaceholders[c] = headerState.placeholder;
-          cell.setAttribute('data-placeholder', headerState.placeholder);
-          if ((cell.textContent || '') !== headerState.domText) {
-            cell.textContent = headerState.domText;
-          }
+          this.renderUnfocusedCellDisplay(dom, ctx, cell, r, c, expected, true);
           const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
           if (previewEl) {
-            this.syncCellImagePreviews(previewEl, headerState.domText);
+            this.syncCellImagePreviews(previewEl, cell.dataset.rawCellValue ?? '');
           }
           return;
         }
-        if ((cell.textContent || '') !== expected) {
-          cell.textContent = expected;
-        }
+        this.renderUnfocusedCellDisplay(dom, ctx, cell, r, c, expected, false);
         const previewEl = cell.parentElement?.querySelector<HTMLElement>('.cm-nn-cell-images');
         if (previewEl) {
           this.syncCellImagePreviews(previewEl, expected);

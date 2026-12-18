@@ -14,6 +14,7 @@ import {
   LocalImageCandidate,
   rewriteLocalImageLinks,
 } from '../storage/imageLinkRewriter';
+import { resolveFallbackNoteTitle } from '../../utils/noteTitle';
 
 export type ImportSourceApp =
   | 'auto'
@@ -474,10 +475,16 @@ async function parseJoplinRawRecords(
     const createdMs = Number(item.props['user_created_time'] || item.props['created_time']) || updatedMs;
     const todoDueVal = Number(item.props['todo_due']);
 
+    const rewrittenContent = rewriteJoplinResources(item.body);
+    const isTodoItem = item.props['is_todo'] === '1';
+
     return {
       id: `joplin_${item.id}`,
-      title: item.title || 'Untitled Note',
-      content: rewriteJoplinResources(item.body),
+      title: resolveFallbackNoteTitle(item.title, {
+        isTodo: isTodoItem,
+        content: rewrittenContent,
+      }),
+      content: rewrittenContent,
       notebook,
       tags,
       pinned: false,
@@ -485,7 +492,7 @@ async function parseJoplinRawRecords(
       updatedAt: updatedMs,
       createdAt: createdMs,
       rev: 1,
-      isTodo: item.props['is_todo'] === '1',
+      isTodo: isTodoItem,
       todoCompleted: Boolean(Number(item.props['todo_completed'])),
       todoDue: Number.isFinite(todoDueVal) && todoDueVal > 0 ? todoDueVal : null,
       author: item.props['author'] || undefined,
@@ -999,7 +1006,7 @@ export async function importNotesFromOtherApps(
           rawFolder: rawDir,
           note: {
             id: `html_${hashId(normalizedPath + title)}`,
-            title: title || 'Untitled Note',
+            title: resolveFallbackNoteTitle(title, { content: md }),
             content: md,
             notebook,
             tags: [],

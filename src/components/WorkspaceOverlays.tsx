@@ -629,6 +629,7 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
           selectedNotebook={vault.selectedNotebook}
           hotstrings={vault.hotstrings}
           customHotstrings={vault.customHotstrings}
+          onUpdateNote={vault.updateNote}
           onExternalNoteSaved={(savedNote, pid) => {
             vault.applyExternalNoteUpdate(savedNote, pid);
             if (pid === vault.activeProfileId) {

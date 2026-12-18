@@ -55,7 +55,8 @@ import { MarkdownPreview } from './MarkdownPreview';
 import { DualSyncStatusBar } from './DualSyncStatusBar';
 import { TabBar } from './TabBar';
 import { FolderBreadcrumbPicker } from './FolderBreadcrumbPicker';
-import { applyRichMarkdownCommand } from '../services/markdownTools';
+import { NoteListSplitter } from './NoteListSplitter';
+import { applyRichMarkdownCommand, toggleTableTaskByIndex } from '../services/markdownTools';
 import { usePluginRuntime } from '../services/plugins/pluginManager';
 import {
   DEFAULT_UNTITLED_NOTE_TITLE,
@@ -450,7 +451,6 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
   const editorViewRef = useRef<EditorView | null>(null);
   const previewContainerRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
-  const noteListDragStartWidthRef = useRef<number>(noteListWidth);
   const splitDragStartRatioRef = useRef<number>(splitRatio);
   const splitDragContainerWidthRef = useRef<number>(0);
 
@@ -605,6 +605,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
           const resolvedPrev = resolveFallbackNoteTitle(localTitleRef.current, {
             isTodo: prevNote.isTodo,
             previousTitle: prevNote.title,
+            content: prevNote.content,
           });
           if (resolvedPrev !== prevNote.title) {
             onUpdateNoteRef.current(prevNote.id, { title: resolvedPrev });
@@ -635,6 +636,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
     const resolvedTitle = resolveFallbackNoteTitle(nextTitle, {
       isTodo: activeNote.isTodo,
       previousTitle: activeNote.title,
+      content: activeNote.content,
     });
     if (resolvedTitle !== activeNote.title) {
       onUpdateNote(activeNote.id, { title: resolvedTitle });
@@ -655,6 +657,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
       const resolvedTitle = resolveFallbackNoteTitle(newTitle, {
         isTodo: activeNote.isTodo,
         previousTitle: activeNote.title,
+        content: activeNote.content,
       });
       if (resolvedTitle !== activeNote.title) {
         onUpdateNote(activeNote.id, { title: resolvedTitle });
@@ -869,7 +872,7 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
           />
           <div
             style={{ '--notelist-width': `${noteListWidth}px` } as React.CSSProperties}
-            className="fixed inset-y-0 left-0 z-30 md:relative md:inset-auto md:z-auto w-80 md:w-[var(--notelist-width)] max-w-[85vw] md:max-w-none overflow-hidden border-r border-zinc-800 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none"
+            className="fixed inset-y-0 left-0 z-30 md:relative md:inset-auto md:z-auto w-80 md:w-[var(--notelist-width)] max-w-[85vw] md:max-w-none overflow-hidden border-r border-zinc-800 md:border-r-0 flex flex-col bg-zinc-900 md:bg-zinc-900/50 shrink-0 shadow-2xl md:shadow-none"
           >
             <div className="h-[44px] px-3 border-b border-zinc-800 flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1273,20 +1276,19 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
             );
           })()}
           </div>
-          {onResizeNoteList && (
-            <ResizeHandle
-              ariaLabel="Resize note list pane"
-              title="Drag to resize note list · Double-click to reset (300px)"
-              onDragStart={() => {
-                noteListDragStartWidthRef.current = noteListWidth;
-              }}
-              onDrag={(deltaX) => {
-                onResizeNoteList(noteListDragStartWidthRef.current + deltaX);
-              }}
-              onDoubleClick={onResetNoteListWidth}
-            />
-          )}
         </>
+      )}
+
+      {/* Always-visible Desktop Splitter & Collapse/Expand Handle */}
+      {onResizeNoteList && (
+        <NoteListSplitter
+          isOpen={isNoteListOpen}
+          width={noteListWidth}
+          onResize={onResizeNoteList}
+          onToggleOpen={onToggleNoteList}
+          onResetWidth={onResetNoteListWidth}
+          toggleShortcut={shortcuts['app.toggleNoteList'] || 'Alt+L'}
+        />
       )}
 
       {/* Editor & Preview Pane */}
@@ -1796,6 +1798,11 @@ export const EditorArea: React.FC<EditorAreaProps> = React.memo(({
                           seen++;
                         }
                       }
+                    }}
+                    onToggleTableCheckbox={(tableTaskIdx) => {
+                      onUpdateNote(activeNote.id, {
+                        content: toggleTableTaskByIndex(activeNote.content, tableTaskIdx),
+                      });
                     }}
                   />
                 </div>

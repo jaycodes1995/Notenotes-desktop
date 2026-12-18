@@ -13,6 +13,7 @@ import {
 } from '../services/storage/imageStore';
 import { ImageLightboxModal, LightboxImageInfo } from './ImageLightboxModal';
 import { pluginManager, usePluginRuntime } from '../services/plugins/pluginManager';
+import { isElectronEnvironment, openExternalUrl } from '../lib/updater';
 
 const SAFE_IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpe?g|gif|webp|bmp|svg\+xml);base64,/i;
 
@@ -158,6 +159,7 @@ export interface MarkdownPreviewProps {
   compact?: boolean;
   className?: string;
   onToggleCheckbox?: (checkboxIndex: number) => void;
+  onToggleTableCheckbox?: (tableTaskIndex: number) => void;
   onSelectWikiLink?: (title: string) => void;
   onImageClick?: (info: LightboxImageInfo) => void;
 }
@@ -169,6 +171,7 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
   compact = false,
   className = '',
   onToggleCheckbox,
+  onToggleTableCheckbox,
   onSelectWikiLink,
   onImageClick,
 }) => {
@@ -238,13 +241,37 @@ export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({
                 return <span className="markdown-preview-wikilink">{children}</span>;
               }
               return (
-                <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={e => {
+                    if (href && isElectronEnvironment() && /^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
+                      e.preventDefault();
+                      void openExternalUrl(href);
+                    }
+                  }}
+                  {...props}
+                >
                   {children}
                 </a>
               );
             },
             input: ({ node: _node, ...props }) => {
               if (props.type === 'checkbox') {
+                const rawTableTaskIdx = (props as Record<string, unknown>)['data-table-task-idx'];
+                if (rawTableTaskIdx !== undefined && rawTableTaskIdx !== null) {
+                  const tableTaskIdx = Number(rawTableTaskIdx);
+                  return (
+                    <input
+                      type="checkbox"
+                      checked={Boolean(props.checked)}
+                      readOnly={!onToggleTableCheckbox}
+                      onChange={() => onToggleTableCheckbox?.(tableTaskIdx)}
+                      className="markdown-preview-checkbox nn-preview-table-checkbox"
+                    />
+                  );
+                }
                 const currentTaskIdx = checkboxRenderIdx++;
                 return (
                   <input

@@ -348,6 +348,7 @@ export function applyRichMarkdownCommand(
 export function remarkJoplinExtensions() {
   return (tree: any) => {
     const headings: { depth: number; text: string }[] = [];
+    let tableTaskCounter = 0;
 
     const collectHeadings = (node: any) => {
       if (node.type === 'heading') {
@@ -360,8 +361,237 @@ export function remarkJoplinExtensions() {
     };
     collectHeadings(tree);
 
+    const transformTableCell = (cellNode: any) => {
+      if (!Array.isArray(cellNode.children) || cellNode.children.length === 0) return;
+
+      // Split phrasing children into logical lines at <br> html nodes, break nodes, or literal \n
+      const logicalLines: any[][] = [[]];
+      for (const child of cellNode.children) {
+        if (
+          child.type === 'break' ||
+          (child.type === 'html' &&
+            typeof child.value === 'string' &&
+            /^<br\s*\/?>$/i.test(child.value.trim()))
+        ) {
+          logicalLines.push([]);
+          continue;
+        }
+        if (child.type === 'text' && typeof child.value === 'string' && child.value.includes('\n')) {
+          const parts = child.value.split(/\r?\n/);
+          for (let i = 0; i < parts.length; i++) {
+            if (parts[i].length > 0) {
+              logicalLines[logicalLines.length - 1].push({ type: 'text', value: parts[i] });
+            }
+            if (i < parts.length - 1) {
+              logicalLines.push([]);
+            }
+          }
+          continue;
+        }
+        logicalLines[logicalLines.length - 1].push(child);
+      }
+
+      const isListLine = (lineNodes: any[]) => {
+        const first = lineNodes[0];
+        if (!first || first.type !== 'text' || typeof first.value !== 'string') return false;
+        return /^\s*(?:[-*+]\s+\[[ xX]\]|[-*+]\s+|\d+[.)]\s+)/.test(first.value);
+      };
+
+      // Fast path: single plain line without breaks or list markers
+      if (logicalLines.length <= 1 && !isListLine(logicalLines[0] || [])) {
+        return;
+      }
+
+      type ClassifiedLine =
+        | { kind: 'task'; checked: boolean; nodes: any[] }
+        | { kind: 'bullet'; nodes: any[] }
+        | { kind: 'ordered'; start: number; nodes: any[] }
+        | { kind: 'plain'; nodes: any[] };
+
+      const classified: ClassifiedLine[] = logicalLines.map(lineNodes => {
+        const first = lineNodes[0];
+        if (first && first.type === 'text' && typeof first.value === 'string') {
+          const textVal = first.value;
+          const taskM = textVal.match(/^(\s*)[-*+]\s+\[([ xX])\](?:\s+(.*)|)$/);
+          if (taskM) {
+            const restText = taskM[3] ?? '';
+            const restNodes =
+              restText.length > 0
+                ? [{ type: 'text', value: restText }, ...lineNodes.slice(1)]
+                : lineNodes.slice(1);
+            return { kind: 'task', checked: taskM[2].toLowerCase() === 'x', nodes: restNodes };
+          }
+          const bulletM = textVal.match(/^(\s*)[-*+]\s+(.*)$/);
+          if (bulletM) {
+            const restText = bulletM[2] ?? '';
+            const restNodes =
+              restText.length > 0
+                ? [{ type: 'text', value: restText }, ...lineNodes.slice(1)]
+                : lineNodes.slice(1);
+            return { kind: 'bullet', nodes: restNodes };
+          }
+          const orderedM = textVal.match(/^(\s*)(\d+)[.)]\s+(.*)$/);
+          if (orderedM) {
+            const restText = orderedM[3] ?? '';
+            const restNodes =
+              restText.length > 0
+                ? [{ type: 'text', value: restText }, ...lineNodes.slice(1)]
+                : lineNodes.slice(1);
+            return {
+              kind: 'ordered',
+              start: Math.max(1, parseInt(orderedM[2], 10) || 1),
+              nodes: restNodes,
+            };
+          }
+        }
+        return { kind: 'plain', nodes: lineNodes };
+      });
+
+      const hasAnyList = classified.some(item => item.kind !== 'plain');
+
+      // Pure multi-line plain text (no lists): emit inline lines separated by break nodes
+      if (!hasAnyList) {
+        const inlineOut: any[] = [];
+        for (let i = 0; i < classified.length; i++) {
+          const lineNodes = classified[i].nodes;
+          if (lineNodes.length > 0) {
+            inlineOut.push(...lineNodes);
+          }
+          if (i < classified.length - 1) {
+            inlineOut.push({ type: 'break' });
+          }
+        }
+        cellNode.children = inlineOut;
+        return;
+      }
+
+      // Mixed or list cell: group consecutive items of same list kind into compact lists/paragraphs
+      const blockOut: any[] = [];
+      let idx = 0;
+      while (idx < classified.length) {
+        const item = classified[idx];
+        if (item.kind === 'task') {
+          const listItems: any[] = [];
+          while (idx < classified.length && classified[idx].kind === 'task') {
+            const cur = classified[idx] as Extract<ClassifiedLine, { kind: 'task' }>;
+            const taskIdx = tableTaskCounter++;
+            const checkboxNode = {
+              type: 'emphasis',
+              data: {
+                hName: 'input',
+                hProperties: {
+                  type: 'checkbox',
+                  checked: cur.checked,
+                  'data-table-task-idx': String(taskIdx),
+                },
+              },
+              children: [],
+            };
+            const textSpan = cur.checked
+              ? [
+                  {
+                    type: 'emphasis',
+                    data: { hName: 'span', hProperties: { className: 'nn-preview-task-done' } },
+                    children: cur.nodes.length > 0 ? cur.nodes : [{ type: 'text', value: '' }],
+                  },
+                ]
+              : cur.nodes;
+            listItems.push({
+              type: 'listItem',
+              spread: false,
+              data: { hProperties: { className: 'task-list-item nn-preview-cell-task-item' } },
+              children: [{ type: 'paragraph', children: [checkboxNode, ...textSpan] }],
+            });
+            idx++;
+          }
+          blockOut.push({
+            type: 'list',
+            ordered: false,
+            spread: false,
+            data: { hProperties: { className: 'nn-preview-cell-list nn-preview-cell-tasks' } },
+            children: listItems,
+          });
+        } else if (item.kind === 'bullet') {
+          const listItems: any[] = [];
+          while (idx < classified.length && classified[idx].kind === 'bullet') {
+            const cur = classified[idx] as Extract<ClassifiedLine, { kind: 'bullet' }>;
+            listItems.push({
+              type: 'listItem',
+              spread: false,
+              children: [
+                {
+                  type: 'paragraph',
+                  children: cur.nodes.length > 0 ? cur.nodes : [{ type: 'text', value: '' }],
+                },
+              ],
+            });
+            idx++;
+          }
+          blockOut.push({
+            type: 'list',
+            ordered: false,
+            spread: false,
+            data: { hProperties: { className: 'nn-preview-cell-list' } },
+            children: listItems,
+          });
+        } else if (item.kind === 'ordered') {
+          const startNum = item.start;
+          const listItems: any[] = [];
+          while (idx < classified.length && classified[idx].kind === 'ordered') {
+            const cur = classified[idx] as Extract<ClassifiedLine, { kind: 'ordered' }>;
+            listItems.push({
+              type: 'listItem',
+              spread: false,
+              children: [
+                {
+                  type: 'paragraph',
+                  children: cur.nodes.length > 0 ? cur.nodes : [{ type: 'text', value: '' }],
+                },
+              ],
+            });
+            idx++;
+          }
+          blockOut.push({
+            type: 'list',
+            ordered: true,
+            start: startNum,
+            spread: false,
+            data: { hProperties: { className: 'nn-preview-cell-list nn-preview-cell-ordered' } },
+            children: listItems,
+          });
+        } else {
+          const paraNodes: any[] = [];
+          while (idx < classified.length && classified[idx].kind === 'plain') {
+            const curNodes = classified[idx].nodes;
+            if (curNodes.length > 0) {
+              paraNodes.push(...curNodes);
+            }
+            if (idx + 1 < classified.length && classified[idx + 1].kind === 'plain') {
+              paraNodes.push({ type: 'break' });
+            }
+            idx++;
+          }
+          if (paraNodes.length > 0) {
+            blockOut.push({
+              type: 'paragraph',
+              data: { hProperties: { className: 'nn-preview-cell-p' } },
+              children: paraNodes,
+            });
+          }
+        }
+      }
+
+      if (blockOut.length > 0) {
+        cellNode.children = blockOut;
+      }
+    };
+
     const transformNode = (node: any) => {
       if (!Array.isArray(node.children)) return;
+
+      if (node.type === 'tableCell') {
+        transformTableCell(node);
+      }
 
       const nextChildren: any[] = [];
       for (const child of node.children) {
@@ -416,6 +646,130 @@ export function remarkJoplinExtensions() {
 
     transformNode(tree);
   };
+}
+
+function splitRawTableCellsPreservingDelimiters(lineText: string): {
+  prefix: string;
+  cells: string[];
+  suffix: string;
+} {
+  const leadingMatch = lineText.match(/^(\s*\|?)/);
+  const prefix = leadingMatch ? leadingMatch[1] : '';
+  let rest = lineText.slice(prefix.length);
+
+  let suffix = '';
+  const trailingMatch = rest.match(/((?<!\\)\|\s*)$/);
+  if (trailingMatch) {
+    suffix = trailingMatch[1];
+    rest = rest.slice(0, rest.length - suffix.length);
+  }
+
+  const cells: string[] = [];
+  let current = '';
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === '\\' && i + 1 < rest.length && rest[i + 1] === '|') {
+      current += '\\|';
+      i++;
+      continue;
+    }
+    if (ch === '|') {
+      cells.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current);
+  return { prefix, cells, suffix };
+}
+
+function isGfmTableSeparatorRow(lineText: string): boolean {
+  const trimmed = lineText.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  const { cells } = splitRawTableCellsPreservingDelimiters(trimmed);
+  return cells.length > 0 && cells.every(c => /^:?-{2,}:?$/.test(c.trim()));
+}
+
+function isGfmTableCandidateRow(lineText: string): boolean {
+  const trimmed = lineText.trim();
+  if (!trimmed || !trimmed.includes('|')) return false;
+  if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) return false;
+  if (/^#{1,6}\s/.test(trimmed)) return false;
+  if (trimmed.startsWith('>')) return false;
+  return /(^|[^\\])\|/.test(trimmed);
+}
+
+/**
+ * Toggles the Nth task checkbox (`- [ ]` <-> `- [x]`) located inside GFM table cells
+ * without shifting non-table task checkbox indices or altering surrounding table formatting.
+ */
+export function toggleTableTaskByIndex(content: string, targetTaskIdx: number): string {
+  if (targetTaskIdx < 0) return content;
+  const lines = content.split('\n');
+  let inFence = false;
+  let seen = 0;
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = !inFence;
+      i++;
+      continue;
+    }
+
+    if (
+      !inFence &&
+      i + 1 < lines.length &&
+      isGfmTableCandidateRow(lines[i]) &&
+      isGfmTableSeparatorRow(lines[i + 1])
+    ) {
+      const rowIndices: number[] = [i];
+      let cursor = i + 2;
+      while (cursor < lines.length) {
+        const bTrim = lines[cursor].trim();
+        if (bTrim.startsWith('```') || bTrim.startsWith('~~~')) break;
+        if (!isGfmTableCandidateRow(lines[cursor])) break;
+        rowIndices.push(cursor);
+        cursor++;
+      }
+
+      for (const rowLn of rowIndices) {
+        const parsed = splitRawTableCellsPreservingDelimiters(lines[rowLn]);
+        let modified = false;
+        const nextCells = parsed.cells.map(rawCell => {
+          if (modified) return rawCell;
+          const parts = rawCell.split(/(<br\s*\/?>)/i);
+          for (let p = 0; p < parts.length; p += 2) {
+            const m = parts[p].match(/^(\s*[-*+]\s+\[)([ xX])(\](?:\s.*|))$/);
+            if (m) {
+              if (seen === targetTaskIdx) {
+                const nextMark = m[2].toLowerCase() === 'x' ? ' ' : 'x';
+                parts[p] = `${m[1]}${nextMark}${m[3]}`;
+                modified = true;
+                break;
+              }
+              seen++;
+            }
+          }
+          return parts.join('');
+        });
+
+        if (modified) {
+          lines[rowLn] = `${parsed.prefix}${nextCells.join('|')}${parsed.suffix}`;
+          return lines.join('\n');
+        }
+      }
+
+      i = cursor;
+      continue;
+    }
+
+    i++;
+  }
+
+  return content;
 }
 
 function extractText(node: any): string {

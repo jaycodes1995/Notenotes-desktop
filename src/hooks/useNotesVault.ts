@@ -169,6 +169,7 @@ import {
   VaultExternalUpdatePayload,
 } from '../services/desktopTraySettings';
 import { isDescendantOrSelf } from '../utils/folderSearch';
+import { isDefaultUntitledTitle, resolveFallbackNoteTitle } from '../utils/noteTitle';
 
 export { isDescendantOrSelf };
 
@@ -2333,6 +2334,19 @@ export function useNotesVault() {
 
     const now = Date.now();
     const contentChanged = typeof updates.content === 'string' && updates.content !== note.content;
+    const shouldApplyAutoTitle =
+      typeof updates.content === 'string' &&
+      updates.title === undefined &&
+      isDefaultUntitledTitle(note.title, note.isTodo);
+    const autoDerivedTitle = shouldApplyAutoTitle
+      ? resolveFallbackNoteTitle(note.title, {
+          isTodo: note.isTodo,
+          previousTitle: note.title,
+          content: updates.content,
+        })
+      : undefined;
+    const didAutoDeriveTitle =
+      typeof autoDerivedTitle === 'string' && autoDerivedTitle !== note.title;
     const wasTrashed = isNoteTrashed(note);
     const isMovingToTrash =
       !wasTrashed && (updates.trash === true || updates.isTrashed === true || updates.deletedAt != null);
@@ -2341,6 +2355,7 @@ export function useNotesVault() {
     const updated: Note = {
       ...note,
       ...updates,
+      ...(didAutoDeriveTitle ? { title: autoDerivedTitle } : {}),
       ...(isMovingToTrash
         ? { trash: true, isTrashed: true, deletedAt: updates.deletedAt ?? now }
         : {}),

@@ -17,6 +17,7 @@ import {
   ExternalLink,
   Eye,
   FileCode2,
+  FileText,
   Folder,
   Heading1,
   Heading2,
@@ -32,6 +33,7 @@ import {
   Plus,
   Quote,
   Save,
+  Search,
   Sparkles,
   Strikethrough,
   Table,
@@ -62,6 +64,7 @@ import {
   loadProfileQuickNoteVault,
   openProfileDatabase,
   saveNoteToProfile,
+  updateNoteInProfile,
 } from '../services/localVault';
 import { computeNoteContentHash } from '../services/duplicateScanner';
 import {
@@ -80,6 +83,7 @@ import { applyEditorTypography } from '../services/fonts';
 import {
   applyRichMarkdownCommand,
   RichMarkdownCommand,
+  toggleTableTaskByIndex,
 } from '../services/markdownTools';
 import {
   flushActiveTableWidgets,
@@ -97,7 +101,18 @@ import {
   isSupportedImageFile,
   saveImageBlob,
 } from '../services/storage/imageStore';
-import { isDefaultUntitledTitle } from '../utils/noteTitle';
+import {
+  deriveTitleFromNoteBody,
+  isDefaultUntitledTitle,
+  resolveFallbackNoteTitle,
+  toEditableTitleInputValue,
+} from '../utils/noteTitle';
+import {
+  filterQuickNoteCandidates,
+  formatQuickNoteRelativeTime,
+  getQuickNoteDisplayTitle,
+  QuickNoteSearchScope,
+} from '../utils/quickNoteSelection';
 
 export interface QuickNoteMiniWindowProps {
   mode: 'window' | 'overlay';
@@ -110,12 +125,14 @@ export interface QuickNoteMiniWindowProps {
   selectedNotebook?: string | null;
   hotstrings?: HotstringMap;
   customHotstrings?: CustomHotstring[];
+  onUpdateNote?: (id: string, updates: Partial<Note>) => Promise<void> | void;
   onExternalNoteSaved?: (note: Note, profileId: string) => void;
   onExternalNotebookCreated?: (notebookPath: string, profileId: string) => void;
 }
 
-type CaptureMode = 'new' | 'append';
+type CaptureMode = 'new' | 'append' | 'open';
 type QuickViewMode = 'edit' | 'preview';
+type OpenSaveStatus = 'idle' | 'unsaved' | 'saving' | 'saved';
 
 const QUICK_NOTE_OPACITY_STORAGE_KEY = 'notenotes_quicknote_opacity';
 const QUICK_NOTE_MIN_OPACITY_PERCENT = 60;
@@ -224,6 +241,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   selectedNotebook: propSelectedNotebook,
   hotstrings: propHotstrings,
   customHotstrings: propCustomHotstrings,
+  onUpdateNote,
   onExternalNoteSaved,
   onExternalNotebookCreated,
 }) => {
@@ -345,6 +363,12 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const [isCreatingSubfolder, setIsCreatingSubfolder] = useState<boolean>(false);
   const [newSubfolderName, setNewSubfolderName] = useState<string>('');
   const [appendTargetNoteId, setAppendTargetNoteId] = useState<string>('');
+  const [openNoteId, setOpenNoteId] = useState<string | null>(null);
+  const [openSearchQuery, setOpenSearchQuery] = useState<string>('');
+  const [openSearchScope, setOpenSearchScope] = useState<QuickNoteSearchScope>('folder');
+  const [isOpenPickerOpen, setIsOpenPickerOpen] = useState<boolean>(false);
+  const [openPickerHighlightIdx, setOpenPickerHighlightIdx] = useState<number>(0);
+  const [openSaveStatus, setOpenSaveStatus] = useState<OpenSaveStatus>('idle');
   const [titleInput, setTitleInput] = useState<string>('');
   const [bodyInput, setBodyInput] = useState<string>('');
   const [cmSeedBody, setCmSeedBody] = useState<string>('');
@@ -365,13 +389,17 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && (parsed.title || parsed.content)) {
-          setTitleInput(parsed.title || '');
-          setBodyInput(parsed.content || '');
-          setCmSeedBody(parsed.content || '');
+          const restoredTitle = parsed.title || '';
+          const restoredBody = parsed.content || '';
+          newCaptureDraftRef.current = { title: restoredTitle, body: restoredBody };
+          setTitleInput(restoredTitle);
+          bodyInputRef.current = restoredBody;
+          setBodyInput(restoredBody);
+          setCmSeedBody(restoredBody);
           if (parsed.selectedFolder !== undefined) {
             setSelectedFolder(parsed.selectedFolder);
           }
-          if (parsed.captureMode) {
+          if (parsed.captureMode === 'new' || parsed.captureMode === 'append') {
             setCaptureMode(parsed.captureMode);
           }
           setHasRestoredDraft(true);
@@ -383,16 +411,19 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   }, [targetProfileId]);
 
   useEffect(() => {
+    if (captureMode === 'open') return;
     if (draftSaveTimerRef.current) {
       clearTimeout(draftSaveTimerRef.current);
     }
     draftSaveTimerRef.current = setTimeout(() => {
       draftSaveTimerRef.current = null;
+      if (captureModeRef.current === 'open') return;
       try {
         const currentBody =
           viewMode === 'edit' && cmViewRef.current
             ? cmViewRef.current.state.doc.toString()
             : bodyInputRef.current;
+        newCaptureDraftRef.current = { title: titleInput, body: currentBody };
         const draftKey = `notenotes_qn_draft_${effectiveProfileId}`;
         if (!titleInput.trim() && !currentBody.trim()) {
           window.localStorage.removeItem(draftKey);
@@ -492,8 +523,32 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   const pendingCommandRef = useRef<((view: EditorView) => void) | null>(null);
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const formatMenuRef = useRef<HTMLDivElement | null>(null);
+  const openPickerRef = useRef<HTMLDivElement | null>(null);
+  const openSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const openTitleInputRef = useRef<HTMLInputElement | null>(null);
   const isFormatMenuOpenRef = useRef<boolean>(isFormatMenuOpen);
   isFormatMenuOpenRef.current = isFormatMenuOpen;
+  const captureModeRef = useRef<CaptureMode>(captureMode);
+  captureModeRef.current = captureMode;
+  const viewModeRef = useRef<QuickViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const openNoteIdRef = useRef<string | null>(openNoteId);
+  openNoteIdRef.current = openNoteId;
+  const effectiveProfileIdRef = useRef<string>(effectiveProfileId);
+  effectiveProfileIdRef.current = effectiveProfileId;
+  const effectiveNotesRef = useRef<Note[]>(effectiveNotes);
+  effectiveNotesRef.current = effectiveNotes;
+  const usingMainLivePropsRef = useRef<boolean>(usingMainLiveProps);
+  usingMainLivePropsRef.current = usingMainLiveProps;
+  const onUpdateNoteRef = useRef(onUpdateNote);
+  onUpdateNoteRef.current = onUpdateNote;
+  const titleInputRef = useRef<string>(titleInput);
+  titleInputRef.current = titleInput;
+  const openBodySaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openTitleSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openLastFlushedBodyRef = useRef<string>('');
+  const openLastFlushedTitleRef = useRef<string>('');
+  const newCaptureDraftRef = useRef<{ title: string; body: string }>({ title: '', body: '' });
   const initializedFolderRef = useRef<boolean>(false);
   const hasManualProfileSwitchRef = useRef<boolean>(false);
   const bodyInputRef = useRef<string>('');
@@ -556,10 +611,126 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     [mode]
   );
 
+  const persistOpenNoteUpdates = useCallback(
+    async (targetNoteId: string, updates: Partial<Note>, pidOverride?: string) => {
+      const pid = pidOverride || effectiveProfileIdRef.current;
+      const noteRecord = effectiveNotesRef.current.find(n => n.id === targetNoteId);
+      setOpenSaveStatus('saving');
+      setErrorFeedback(null);
+      try {
+        if (
+          usingMainLivePropsRef.current &&
+          pid === effectiveProfileIdRef.current &&
+          onUpdateNoteRef.current
+        ) {
+          await onUpdateNoteRef.current(targetNoteId, updates);
+          if (typeof updates.title === 'string') {
+            openLastFlushedTitleRef.current = updates.title;
+          } else if (
+            typeof updates.content === 'string' &&
+            noteRecord &&
+            isDefaultUntitledTitle(noteRecord.title, noteRecord.isTodo)
+          ) {
+            const derivedTitle = resolveFallbackNoteTitle(noteRecord.title, {
+              isTodo: noteRecord.isTodo,
+              previousTitle: noteRecord.title,
+              content: updates.content,
+            });
+            openLastFlushedTitleRef.current = derivedTitle;
+            if (openTitleInputRef.current !== document.activeElement) {
+              setTitleInput(toEditableTitleInputValue(derivedTitle, noteRecord.isTodo));
+            }
+          }
+          if (typeof updates.content === 'string') {
+            openLastFlushedBodyRef.current = updates.content;
+          }
+        } else {
+          const result = await updateNoteInProfile(pid, targetNoteId, updates);
+          if (result.savedNote) {
+            if (pid === effectiveProfileIdRef.current) {
+              setLoadedNotes(result.allNotes);
+              setLoadedNotebooks(result.customNotebooks);
+              openLastFlushedBodyRef.current = result.savedNote.content;
+              openLastFlushedTitleRef.current = result.savedNote.title;
+              if (openTitleInputRef.current !== document.activeElement) {
+                setTitleInput(
+                  toEditableTitleInputValue(result.savedNote.title, result.savedNote.isTodo)
+                );
+              }
+            }
+            broadcastVaultExternalUpdate({ note: result.savedNote, profileId: pid });
+          }
+        }
+        setOpenSaveStatus('saved');
+      } catch (err) {
+        setOpenSaveStatus('unsaved');
+        setErrorFeedback(err instanceof Error ? err.message : 'Failed to save note edits.');
+      }
+    },
+    []
+  );
+
+  const flushOpenNoteEdits = useCallback(
+    async (options?: { noteIdOverride?: string; profileIdOverride?: string }) => {
+      if (openBodySaveTimerRef.current) {
+        clearTimeout(openBodySaveTimerRef.current);
+        openBodySaveTimerRef.current = null;
+      }
+      if (openTitleSaveTimerRef.current) {
+        clearTimeout(openTitleSaveTimerRef.current);
+        openTitleSaveTimerRef.current = null;
+      }
+
+      const targetId = options?.noteIdOverride ?? openNoteIdRef.current;
+      if (!targetId) return;
+
+      if (viewModeRef.current === 'edit' && cmViewRef.current) {
+        flushActiveTableWidgets(cmViewRef.current.dom);
+      }
+
+      const latestBody =
+        viewModeRef.current === 'edit' && cmViewRef.current
+          ? cmViewRef.current.state.doc.toString()
+          : bodyInputRef.current;
+      bodyInputRef.current = latestBody;
+
+      const targetNote = effectiveNotesRef.current.find(n => n.id === targetId);
+      const bodyChanged = latestBody !== openLastFlushedBodyRef.current;
+      const resolvedTitle = resolveFallbackNoteTitle(titleInputRef.current, {
+        isTodo: targetNote?.isTodo,
+        previousTitle: targetNote?.title,
+        content: latestBody,
+      });
+      const titleChanged = Boolean(targetNote) && resolvedTitle !== openLastFlushedTitleRef.current;
+
+      if (!bodyChanged && !titleChanged) return;
+
+      const updates: Partial<Note> = {};
+      if (bodyChanged) {
+        updates.content = latestBody;
+        openLastFlushedBodyRef.current = latestBody;
+      }
+      if (titleChanged) {
+        updates.title = resolvedTitle;
+        openLastFlushedTitleRef.current = resolvedTitle;
+      }
+
+      await persistOpenNoteUpdates(targetId, updates, options?.profileIdOverride);
+    },
+    [persistOpenNoteUpdates]
+  );
+
+  const flushOpenNoteEditsRef = useRef(flushOpenNoteEdits);
+  flushOpenNoteEditsRef.current = flushOpenNoteEdits;
+
   const handleSelectTargetProfile = useCallback(
     async (nextProfileId: string) => {
       setIsProfileMenuOpen(false);
       if (nextProfileId === targetProfileId) return;
+
+      if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+        await flushOpenNoteEditsRef.current({ profileIdOverride: targetProfileId });
+      }
 
       hasManualProfileSwitchRef.current = true;
       setActiveProfileId(nextProfileId);
@@ -571,6 +742,19 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       setNewSubfolderName('');
       setExtraNotebooks([]);
       setAppendTargetNoteId('');
+      setOpenNoteId(null);
+      openNoteIdRef.current = null;
+      setOpenSearchQuery('');
+      setOpenSaveStatus('idle');
+      openLastFlushedBodyRef.current = '';
+      openLastFlushedTitleRef.current = '';
+      if (captureModeRef.current === 'open') {
+        setTitleInput('');
+        bodyInputRef.current = '';
+        setBodyInput('');
+        setCmSeedBody('');
+        setIsOpenPickerOpen(true);
+      }
       setErrorFeedback(null);
       setStatusFeedback(null);
 
@@ -632,6 +816,18 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       document.removeEventListener('keydown', handleEsc, true);
     };
   }, [isFormatMenuOpen]);
+
+  // Close Open Note picker on outside click
+  useEffect(() => {
+    if (!isOpenPickerOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (openPickerRef.current && !openPickerRef.current.contains(e.target as Node)) {
+        setIsOpenPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [isOpenPickerOpen]);
 
   // Startup profile reconciliation for standalone Quick Note window
   useEffect(() => {
@@ -746,19 +942,239 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
     return appendCandidates[0] || null;
   }, [appendTargetNoteId, effectiveNotes, effectiveActiveNote, appendCandidates]);
 
-  const handleCloseWindow = useCallback(() => {
-    hasManualProfileSwitchRef.current = false;
-    setIsProfileMenuOpen(false);
-    if (mode === 'window') {
-      const api = getElectronDesktopBridge();
-      if (api?.closeQuickNoteWindow) {
-        void api.closeQuickNoteWindow();
+  const activeOpenNote = useMemo(() => {
+    if (!openNoteId) return null;
+    return effectiveNotes.find(n => !n.trash && !n.isTrashed && n.deletedAt == null && n.id === openNoteId) || null;
+  }, [openNoteId, effectiveNotes]);
+
+  const openCandidates = useMemo(() => {
+    return filterQuickNoteCandidates(effectiveNotes, {
+      selectedFolder,
+      scope: openSearchScope,
+      query: openSearchQuery,
+      limit: 60,
+    });
+  }, [effectiveNotes, selectedFolder, openSearchScope, openSearchQuery]);
+
+  useEffect(() => {
+    setOpenPickerHighlightIdx(prev =>
+      openCandidates.length === 0 ? 0 : Math.min(prev, openCandidates.length - 1)
+    );
+  }, [openCandidates.length]);
+
+  useEffect(() => {
+    if (isOpenPickerOpen) {
+      setTimeout(() => openSearchInputRef.current?.focus(), 20);
+    }
+  }, [isOpenPickerOpen]);
+
+  // Sync external updates for the currently open note ONLY when idle and unfocused
+  useEffect(() => {
+    if (captureMode !== 'open' || !activeOpenNote) return;
+    if (!openBodySaveTimerRef.current && activeOpenNote.content !== openLastFlushedBodyRef.current) {
+      const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      const isBodyFocused =
+        Boolean(activeEl?.closest('.cm-nn-table-widget')) ||
+        Boolean(cmViewRef.current && (cmViewRef.current.hasFocus || (activeEl && cmViewRef.current.dom.contains(activeEl))));
+      if (!isBodyFocused) {
+        openLastFlushedBodyRef.current = activeOpenNote.content;
+        bodyInputRef.current = activeOpenNote.content;
+        setBodyInput(activeOpenNote.content);
+        setCmSeedBody(activeOpenNote.content);
+        if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== activeOpenNote.content) {
+          cmViewRef.current.dispatch({
+            changes: {
+              from: 0,
+              to: cmViewRef.current.state.doc.length,
+              insert: activeOpenNote.content,
+            },
+          });
+        }
+      }
+    }
+    if (!openTitleSaveTimerRef.current && activeOpenNote.title !== openLastFlushedTitleRef.current) {
+      const isTitleFocused =
+        typeof document !== 'undefined' &&
+        openTitleInputRef.current !== null &&
+        document.activeElement === openTitleInputRef.current;
+      if (!isTitleFocused) {
+        openLastFlushedTitleRef.current = activeOpenNote.title;
+        setTitleInput(toEditableTitleInputValue(activeOpenNote.title, activeOpenNote.isTodo));
+      }
+    }
+  }, [captureMode, activeOpenNote]);
+
+  // Flush open note edits immediately on blur, unmount, or global flush signal
+  useEffect(() => {
+    const onBlurOrFlush = () => {
+      if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+        void flushOpenNoteEditsRef.current();
+      }
+    };
+    window.addEventListener('blur', onBlurOrFlush);
+    window.addEventListener('notenotes:flush-editor', onBlurOrFlush);
+    return () => {
+      window.removeEventListener('blur', onBlurOrFlush);
+      window.removeEventListener('notenotes:flush-editor', onBlurOrFlush);
+      onBlurOrFlush();
+    };
+  }, []);
+
+  const loadNoteIntoEditor = useCallback((note: Note) => {
+    openLastFlushedTitleRef.current = note.title;
+    openLastFlushedBodyRef.current = note.content;
+    const editableTitle = toEditableTitleInputValue(note.title, note.isTodo);
+    titleInputRef.current = editableTitle;
+    setTitleInput(editableTitle);
+    bodyInputRef.current = note.content;
+    setBodyInput(note.content);
+    setCmSeedBody(note.content);
+    if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== note.content) {
+      cmViewRef.current.dispatch({
+        changes: {
+          from: 0,
+          to: cmViewRef.current.state.doc.length,
+          insert: note.content,
+        },
+        selection: { anchor: 0 },
+      });
+    }
+    setOpenSaveStatus('saved');
+  }, []);
+
+  const handleSelectOpenNote = useCallback(
+    async (note: Note) => {
+      if (openNoteIdRef.current && openNoteIdRef.current !== note.id) {
+        await flushOpenNoteEditsRef.current();
+      }
+      setOpenNoteId(note.id);
+      openNoteIdRef.current = note.id;
+      setIsOpenPickerOpen(false);
+      setOpenSearchQuery('');
+      setErrorFeedback(null);
+      loadNoteIntoEditor(note);
+      setTimeout(() => {
+        if (viewModeRef.current === 'edit') {
+          cmViewRef.current?.focus();
+        }
+      }, 20);
+    },
+    [loadNoteIntoEditor]
+  );
+
+  const handleSwitchCaptureMode = useCallback(
+    async (nextMode: CaptureMode) => {
+      const currentMode = captureModeRef.current;
+      if (nextMode === currentMode) {
+        if (nextMode === 'open') {
+          setIsOpenPickerOpen(prev => !prev);
+        }
         return;
       }
-      window.close();
+
+      if (currentMode !== 'open' && nextMode === 'open') {
+        if (viewModeRef.current === 'edit' && cmViewRef.current) {
+          flushActiveTableWidgets(cmViewRef.current.dom);
+        }
+        if (bodySyncTimerRef.current) {
+          clearTimeout(bodySyncTimerRef.current);
+          bodySyncTimerRef.current = null;
+        }
+        const latestNewBody =
+          viewModeRef.current === 'edit' && cmViewRef.current
+            ? cmViewRef.current.state.doc.toString()
+            : bodyInputRef.current;
+        newCaptureDraftRef.current = {
+          title: titleInputRef.current,
+          body: latestNewBody,
+        };
+
+        setCaptureMode('open');
+        setOpenSearchQuery('');
+        setOpenSearchScope('folder');
+        setOpenPickerHighlightIdx(0);
+        setErrorFeedback(null);
+
+        const existingOpen = openNoteIdRef.current
+          ? effectiveNotesRef.current.find(
+              n => !n.trash && !n.isTrashed && n.deletedAt == null && n.id === openNoteIdRef.current
+            )
+          : null;
+        if (existingOpen) {
+          loadNoteIntoEditor(existingOpen);
+          setIsOpenPickerOpen(false);
+        } else {
+          setOpenNoteId(null);
+          openNoteIdRef.current = null;
+          setOpenSaveStatus('idle');
+          openLastFlushedBodyRef.current = '';
+          openLastFlushedTitleRef.current = '';
+          setTitleInput('');
+          bodyInputRef.current = '';
+          setBodyInput('');
+          setCmSeedBody('');
+          if (cmViewRef.current && cmViewRef.current.state.doc.length > 0) {
+            cmViewRef.current.dispatch({
+              changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: '' },
+              selection: { anchor: 0 },
+            });
+          }
+          setIsOpenPickerOpen(true);
+        }
+        return;
+      }
+
+      if (currentMode === 'open' && nextMode !== 'open') {
+        await flushOpenNoteEditsRef.current();
+        setIsOpenPickerOpen(false);
+        setCaptureMode(nextMode);
+        setErrorFeedback(null);
+
+        const restored = newCaptureDraftRef.current;
+        titleInputRef.current = restored.title;
+        setTitleInput(restored.title);
+        bodyInputRef.current = restored.body;
+        setBodyInput(restored.body);
+        setCmSeedBody(restored.body);
+        if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== restored.body) {
+          cmViewRef.current.dispatch({
+            changes: {
+              from: 0,
+              to: cmViewRef.current.state.doc.length,
+              insert: restored.body,
+            },
+            selection: { anchor: restored.body.length },
+          });
+        }
+        return;
+      }
+
+      setCaptureMode(nextMode);
+    },
+    [loadNoteIntoEditor]
+  );
+
+  const handleCloseWindow = useCallback(() => {
+    const closeNow = () => {
+      hasManualProfileSwitchRef.current = false;
+      setIsProfileMenuOpen(false);
+      if (mode === 'window') {
+        const api = getElectronDesktopBridge();
+        if (api?.closeQuickNoteWindow) {
+          void api.closeQuickNoteWindow();
+          return;
+        }
+        window.close();
+        return;
+      }
+      onClose?.();
+    };
+
+    if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+      void flushOpenNoteEditsRef.current().finally(closeNow);
       return;
     }
-    onClose?.();
+    closeNow();
   }, [mode, onClose]);
 
   const handleToggleAlwaysOnTop = useCallback(() => {
@@ -1011,22 +1427,130 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
       if (bodySyncTimerRef.current) {
         clearTimeout(bodySyncTimerRef.current);
       }
+      if (openBodySaveTimerRef.current) {
+        clearTimeout(openBodySaveTimerRef.current);
+      }
+      if (openTitleSaveTimerRef.current) {
+        clearTimeout(openTitleSaveTimerRef.current);
+      }
     };
   }, []);
 
-  const handleCmBodyChange = useCallback((nextVal: string) => {
-    bodyInputRef.current = nextVal;
-    if (bodySyncTimerRef.current) {
-      clearTimeout(bodySyncTimerRef.current);
+  const scheduleOpenNoteBodyAutoSave = useCallback((noteId: string) => {
+    if (openBodySaveTimerRef.current) {
+      clearTimeout(openBodySaveTimerRef.current);
     }
-    bodySyncTimerRef.current = setTimeout(() => {
-      bodySyncTimerRef.current = null;
-      setBodyInput(bodyInputRef.current);
-    }, 850);
-  }, []);
+    openBodySaveTimerRef.current = setTimeout(() => {
+      openBodySaveTimerRef.current = null;
+      if (captureModeRef.current !== 'open' || openNoteIdRef.current !== noteId) return;
+      const latestDoc =
+        viewModeRef.current === 'edit' && cmViewRef.current
+          ? cmViewRef.current.state.doc.toString()
+          : bodyInputRef.current;
+      if (latestDoc === openLastFlushedBodyRef.current) {
+        setOpenSaveStatus('saved');
+        return;
+      }
+      void persistOpenNoteUpdates(noteId, { content: latestDoc });
+    }, 400);
+  }, [persistOpenNoteUpdates]);
+
+  const handleCmBodyChange = useCallback(
+    (nextVal: string) => {
+      bodyInputRef.current = nextVal;
+      if (bodySyncTimerRef.current) {
+        clearTimeout(bodySyncTimerRef.current);
+      }
+      bodySyncTimerRef.current = setTimeout(() => {
+        bodySyncTimerRef.current = null;
+        setBodyInput(bodyInputRef.current);
+      }, captureModeRef.current === 'open' ? 400 : 850);
+
+      if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+        const targetId = openNoteIdRef.current;
+        if (nextVal !== openLastFlushedBodyRef.current) {
+          setOpenSaveStatus('unsaved');
+        }
+        scheduleOpenNoteBodyAutoSave(targetId);
+      }
+    },
+    [scheduleOpenNoteBodyAutoSave]
+  );
+
+  const handleOpenTitleChange = useCallback(
+    (newTitle: string) => {
+      titleInputRef.current = newTitle;
+      setTitleInput(newTitle);
+      const targetId = openNoteIdRef.current;
+      if (!targetId) return;
+      setOpenSaveStatus('unsaved');
+      if (openTitleSaveTimerRef.current) {
+        clearTimeout(openTitleSaveTimerRef.current);
+      }
+      openTitleSaveTimerRef.current = setTimeout(() => {
+        openTitleSaveTimerRef.current = null;
+        if (captureModeRef.current !== 'open' || openNoteIdRef.current !== targetId) return;
+        const targetNote = effectiveNotesRef.current.find(n => n.id === targetId);
+        if (!targetNote) return;
+        const latestBody =
+          viewModeRef.current === 'edit' && cmViewRef.current
+            ? cmViewRef.current.state.doc.toString()
+            : bodyInputRef.current;
+        const resolved = resolveFallbackNoteTitle(newTitle, {
+          isTodo: targetNote.isTodo,
+          previousTitle: targetNote.title,
+          content: latestBody,
+        });
+        if (resolved !== openLastFlushedTitleRef.current) {
+          void persistOpenNoteUpdates(targetId, { title: resolved });
+        } else {
+          setOpenSaveStatus('saved');
+        }
+      }, 400);
+    },
+    [persistOpenNoteUpdates]
+  );
+
+  const flushOpenTitle = useCallback(
+    (rawTitle: string) => {
+      if (openTitleSaveTimerRef.current) {
+        clearTimeout(openTitleSaveTimerRef.current);
+        openTitleSaveTimerRef.current = null;
+      }
+      const targetId = openNoteIdRef.current;
+      if (!targetId) return;
+      const targetNote = effectiveNotesRef.current.find(n => n.id === targetId);
+      if (!targetNote) return;
+      const latestBody =
+        viewModeRef.current === 'edit' && cmViewRef.current
+          ? cmViewRef.current.state.doc.toString()
+          : bodyInputRef.current;
+      const resolved = resolveFallbackNoteTitle(rawTitle, {
+        isTodo: targetNote.isTodo,
+        previousTitle: targetNote.title,
+        content: latestBody,
+      });
+      if (resolved !== openLastFlushedTitleRef.current) {
+        void persistOpenNoteUpdates(targetId, { title: resolved });
+      } else {
+        setOpenSaveStatus('saved');
+      }
+      const nextEditable = toEditableTitleInputValue(resolved, targetNote.isTodo);
+      if (nextEditable !== titleInputRef.current) {
+        titleInputRef.current = nextEditable;
+        setTitleInput(nextEditable);
+      }
+    },
+    [persistOpenNoteUpdates]
+  );
 
   const handleSave = useCallback(
     async (action: 'close' | 'new') => {
+      if (captureModeRef.current === 'open') {
+        await flushOpenNoteEditsRef.current();
+        handleCloseWindow();
+        return;
+      }
       if (viewMode === 'edit' && cmViewRef.current) {
         flushActiveTableWidgets(cmViewRef.current.dom);
       }
@@ -1072,8 +1596,16 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
           const addition = trimmedBody || trimmedTitle;
           const nextContent = `${existingContent}${separator}${addition}`;
           const contentHash = await computeNoteContentHash(nextContent);
+          const nextTitle = isDefaultUntitledTitle(freshTarget.title, freshTarget.isTodo)
+            ? resolveFallbackNoteTitle(freshTarget.title, {
+                isTodo: freshTarget.isTodo,
+                previousTitle: freshTarget.title,
+                content: nextContent,
+              })
+            : freshTarget.title;
           savedNote = {
             ...freshTarget,
+            title: nextTitle,
             content: nextContent,
             contentHash,
             updatedAt: now,
@@ -1081,7 +1613,14 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             trash: false,
           };
         } else {
-          const finalTitle = trimmedTitle || `Quick Note — ${formatQuickDateTime(now)}`;
+          const hasExplicitCustomTitle =
+            trimmedTitle.length > 0 && !isDefaultUntitledTitle(trimmedTitle);
+          const derivedFromBody = !hasExplicitCustomTitle
+            ? deriveTitleFromNoteBody(trimmedBody)
+            : '';
+          const finalTitle = hasExplicitCustomTitle
+            ? trimmedTitle
+            : derivedFromBody || `Quick Note — ${formatQuickDateTime(now)}`;
           const finalContent = trimmedBody;
           const contentHash = await computeNoteContentHash(finalContent);
           savedNote = {
@@ -1168,7 +1707,9 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
   handleCloseWindowRef.current = handleCloseWindow;
 
   const editorPlaceholder =
-    captureMode === 'append'
+    captureMode === 'open'
+      ? 'Edit note content — auto-saves smoothly as you type...'
+      : captureMode === 'append'
       ? 'Capture lecture notes, ;l; dividers, ;time; stamps, or - [ ] tasks...'
       : 'Jot down Markdown, ;l; dividers, ;meet; templates, or ;todo; tasks...';
 
@@ -1466,13 +2007,35 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: nextVal },
               });
             }
+            if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+              void persistOpenNoteUpdates(openNoteIdRef.current, { content: nextVal });
+            }
             break;
           }
           seen++;
         }
       }
     },
-    [bodyInput]
+    [bodyInput, persistOpenNoteUpdates]
+  );
+
+  const togglePreviewTableTaskCheckbox = useCallback(
+    (targetTableIdx: number) => {
+      const nextVal = toggleTableTaskByIndex(bodyInput, targetTableIdx);
+      if (nextVal === bodyInput) return;
+      bodyInputRef.current = nextVal;
+      setBodyInput(nextVal);
+      setCmSeedBody(nextVal);
+      if (cmViewRef.current && cmViewRef.current.state.doc.toString() !== nextVal) {
+        cmViewRef.current.dispatch({
+          changes: { from: 0, to: cmViewRef.current.state.doc.length, insert: nextVal },
+        });
+      }
+      if (captureModeRef.current === 'open' && openNoteIdRef.current) {
+        void persistOpenNoteUpdates(openNoteIdRef.current, { content: nextVal });
+      }
+    },
+    [bodyInput, persistOpenNoteUpdates]
   );
 
   const quickCmBasicSetup = useMemo(
@@ -1614,11 +2177,17 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0 ml-auto">
-          <div className="inline-flex items-center p-0.5 bg-zinc-950 border border-zinc-800 rounded-md text-[11px]">
+          <div
+            role="tablist"
+            aria-label="Quick Note Mode"
+            className="inline-flex items-center p-0.5 bg-zinc-950 border border-zinc-800 rounded-md text-[11px]"
+          >
             <button
               type="button"
-              onClick={() => setCaptureMode('new')}
-              className={`px-2 py-0.5 rounded font-medium transition ${
+              role="tab"
+              aria-selected={captureMode === 'new'}
+              onClick={() => void handleSwitchCaptureMode('new')}
+              className={`px-1.5 py-0.5 rounded font-medium transition whitespace-nowrap ${
                 captureMode === 'new'
                   ? 'bg-cyan-600 text-white'
                   : 'text-zinc-400 hover:text-white'
@@ -1628,14 +2197,29 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setCaptureMode('append')}
-              className={`px-2 py-0.5 rounded font-medium transition ${
+              role="tab"
+              aria-selected={captureMode === 'append'}
+              onClick={() => void handleSwitchCaptureMode('append')}
+              className={`px-1.5 py-0.5 rounded font-medium transition whitespace-nowrap ${
                 captureMode === 'append'
                   ? 'bg-cyan-600 text-white'
                   : 'text-zinc-400 hover:text-white'
               }`}
             >
               Append
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={captureMode === 'open'}
+              onClick={() => void handleSwitchCaptureMode('open')}
+              className={`px-1.5 py-0.5 rounded font-medium transition whitespace-nowrap ${
+                captureMode === 'open'
+                  ? 'bg-cyan-600 text-white'
+                  : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Open Note
             </button>
           </div>
 
@@ -1704,7 +2288,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         </div>
       </div>
 
-      {hasRestoredDraft && (
+      {hasRestoredDraft && captureMode !== 'open' && (
         <div className="px-3 py-1 bg-amber-500/15 border-b border-amber-500/30 text-[11px] text-amber-200 flex items-center justify-between gap-2 shrink-0">
           <span className="flex items-center gap-1.5 truncate">
             <Clock size={12} className="text-amber-400 shrink-0" />
@@ -1720,13 +2304,15 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         </div>
       )}
 
-      {/* Destination Notebook & Title / Append Target */}
+      {/* Destination Notebook & Title / Append Target / Open Note Picker */}
       <div className="px-3 py-2 bg-zinc-900/50 border-b border-zinc-800/80 space-y-2 shrink-0">
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] text-zinc-300 font-medium overflow-x-auto min-w-0">
               <Folder size={13} className="text-cyan-400 shrink-0" />
-              <span className="text-zinc-400">Destination:</span>
+              <span className="text-zinc-400">
+                {captureMode === 'open' ? 'Folder:' : 'Destination:'}
+              </span>
               <span className="text-cyan-300 font-mono truncate">
                 {selectedFolder ? selectedFolder.replace(/\//g, ' › ') : 'Inbox (Root)'}
               </span>
@@ -1974,10 +2560,271 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 handleCloseWindow();
               }
             }}
-            placeholder={`Untitled Note (auto: Quick Note — ${formatQuickDateTime(Date.now())})`}
+            placeholder="Untitled Note (auto from first line if left blank)"
             aria-label="Quick note title"
             className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
           />
+        ) : captureMode === 'open' ? (
+          <div ref={openPickerRef} className="space-y-1.5 relative">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setIsOpenPickerOpen(prev => !prev)}
+                aria-expanded={isOpenPickerOpen}
+                aria-label="Choose note to open"
+                className="flex-1 min-w-0 bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 hover:border-cyan-500/50 rounded-lg px-2.5 py-1 text-xs flex items-center justify-between gap-2 transition"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <FileText size={12} className="text-cyan-400 shrink-0" />
+                  <span className="truncate text-zinc-200 font-medium">
+                    {activeOpenNote
+                      ? getQuickNoteDisplayTitle(activeOpenNote)
+                      : 'Select an existing note to view & edit…'}
+                  </span>
+                  {activeOpenNote && (
+                    <span className="text-[10px] font-mono text-zinc-500 truncate hidden sm:inline">
+                      ({activeOpenNote.notebook || 'Root'})
+                    </span>
+                  )}
+                </span>
+                <span className="flex items-center gap-1.5 shrink-0">
+                  {activeOpenNote && openSaveStatus !== 'idle' && (
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                        openSaveStatus === 'saving'
+                          ? 'bg-cyan-500/15 text-cyan-300'
+                          : openSaveStatus === 'unsaved'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-emerald-500/15 text-emerald-300'
+                      }`}
+                    >
+                      {openSaveStatus === 'saving'
+                        ? 'Saving…'
+                        : openSaveStatus === 'unsaved'
+                        ? 'Unsaved'
+                        : 'Saved'}
+                    </span>
+                  )}
+                  <ChevronDown
+                    size={12}
+                    className={`text-zinc-400 transition-transform ${isOpenPickerOpen ? 'rotate-180 text-cyan-300' : ''}`}
+                  />
+                </span>
+              </button>
+            </div>
+
+            {isOpenPickerOpen && (
+              <div
+                role="listbox"
+                aria-label="Notes in folder or profile"
+                className="absolute left-0 right-0 top-full mt-1 bg-zinc-950 border border-cyan-500/40 rounded-lg p-2 space-y-1.5 shadow-2xl z-40"
+              >
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      size={12}
+                      className="absolute left-2 top-1/2 -translate-y-1/2 text-zinc-500 pointer-events-none"
+                    />
+                    <input
+                      ref={openSearchInputRef}
+                      type="text"
+                      value={openSearchQuery}
+                      onChange={e => {
+                        setOpenSearchQuery(e.target.value);
+                        setOpenPickerHighlightIdx(0);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setOpenPickerHighlightIdx(prev =>
+                            openCandidates.length === 0 ? 0 : (prev + 1) % openCandidates.length
+                          );
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setOpenPickerHighlightIdx(prev =>
+                            openCandidates.length === 0
+                              ? 0
+                              : (prev - 1 + openCandidates.length) % openCandidates.length
+                          );
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          const pick = openCandidates[openPickerHighlightIdx] || openCandidates[0];
+                          if (pick) {
+                            void handleSelectOpenNote(pick);
+                          }
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setIsOpenPickerOpen(false);
+                        }
+                      }}
+                      placeholder={
+                        openSearchScope === 'folder'
+                          ? `Search in ${selectedFolder ? selectedFolder.split('/').pop() : 'Inbox (Root)'}…`
+                          : `Search all notes in ${activeProfile.name}…`
+                      }
+                      aria-label="Search existing notes"
+                      className="w-full bg-zinc-900 border border-zinc-700/80 rounded-md pl-7 pr-6 py-1 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                    />
+                    {openSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setOpenSearchQuery('')}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white"
+                        aria-label="Clear search"
+                      >
+                        <X size={11} />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="inline-flex items-center p-0.5 bg-zinc-900 border border-zinc-800 rounded-md text-[10px] shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenSearchScope('folder');
+                        setOpenPickerHighlightIdx(0);
+                      }}
+                      className={`px-1.5 py-0.5 rounded font-medium transition ${
+                        openSearchScope === 'folder'
+                          ? 'bg-cyan-600 text-white'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                      title="Show notes in current folder"
+                    >
+                      Folder
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenSearchScope('profile');
+                        setOpenPickerHighlightIdx(0);
+                      }}
+                      className={`px-1.5 py-0.5 rounded font-medium transition ${
+                        openSearchScope === 'profile'
+                          ? 'bg-cyan-600 text-white'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                      title={`Search across all notes in ${activeProfile.name}`}
+                    >
+                      All Profile
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-36 overflow-y-auto space-y-0.5 pr-0.5">
+                  {openCandidates.length > 0 ? (
+                    openCandidates.map((candidate, idx) => {
+                      const isCurrent = candidate.id === openNoteId;
+                      const isHighlighted = idx === openPickerHighlightIdx;
+                      const displayTitle = getQuickNoteDisplayTitle(candidate);
+                      return (
+                        <button
+                          key={candidate.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isCurrent}
+                          onMouseEnter={() => setOpenPickerHighlightIdx(idx)}
+                          onClick={() => void handleSelectOpenNote(candidate)}
+                          className={`w-full text-left px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 transition ${
+                            isCurrent
+                              ? 'bg-cyan-600/25 border border-cyan-500/40 text-cyan-100'
+                              : isHighlighted
+                              ? 'bg-zinc-800 text-white'
+                              : 'text-zinc-300 hover:bg-zinc-900'
+                          }`}
+                        >
+                          <span className="flex items-center gap-1.5 min-w-0">
+                            <FileText
+                              size={12}
+                              className={isCurrent ? 'text-cyan-300 shrink-0' : 'text-zinc-500 shrink-0'}
+                            />
+                            <span className="truncate font-medium">{displayTitle}</span>
+                            {candidate.notebook &&
+                              (openSearchScope === 'profile' ||
+                                candidate.notebook !== selectedFolder) && (
+                                <span className="text-[10px] font-mono text-zinc-500 truncate shrink-0 max-w-[110px]">
+                                  {candidate.notebook}
+                                </span>
+                              )}
+                          </span>
+                          <span className="text-[10px] text-zinc-500 shrink-0 tabular-nums">
+                            {formatQuickNoteRelativeTime(candidate.updatedAt)}
+                          </span>
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="px-2 py-3 text-center space-y-1.5">
+                      <div className="text-[11px] text-zinc-500">
+                        {openSearchQuery
+                          ? `No matching notes found in ${
+                              openSearchScope === 'folder' ? 'this folder' : activeProfile.name
+                            }.`
+                          : `No notes in "${selectedFolder || 'Inbox (Root)'}".`}
+                      </div>
+                      {openSearchScope === 'folder' && (
+                        <button
+                          type="button"
+                          onClick={() => setOpenSearchScope('profile')}
+                          className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-cyan-300 text-[11px] font-medium transition"
+                        >
+                          Search all notes in {activeProfile.name}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {activeOpenNote && !isOpenPickerOpen && (
+              <input
+                ref={openTitleInputRef}
+                type="text"
+                value={titleInput}
+                onFocus={() => {
+                  if (titleInput && isDefaultUntitledTitle(titleInput, activeOpenNote.isTodo)) {
+                    titleInputRef.current = '';
+                    setTitleInput('');
+                  }
+                }}
+                onChange={e => handleOpenTitleChange(e.target.value)}
+                onBlur={e => flushOpenTitle(e.target.value)}
+                onKeyDown={e => {
+                  if (
+                    titleInput.length > 0 &&
+                    isDefaultUntitledTitle(titleInput, activeOpenNote.isTodo) &&
+                    e.key.length === 1 &&
+                    !e.ctrlKey &&
+                    !e.metaKey &&
+                    !e.altKey
+                  ) {
+                    titleInputRef.current = '';
+                    setTitleInput('');
+                  }
+                  if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+                    e.preventDefault();
+                    flushOpenTitle(titleInputRef.current);
+                    cmViewRef.current?.focus();
+                  } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSave('close');
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    if (isFormatMenuOpen) {
+                      setIsFormatMenuOpen(false);
+                      return;
+                    }
+                    handleCloseWindow();
+                  }
+                }}
+                placeholder="Untitled Note (auto from first line if left blank)"
+                aria-label="Open note title"
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1 text-xs font-medium text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+              />
+            )}
+          </div>
         ) : resolvedAppendTarget ? (
           <div className="flex items-center gap-2">
             <span className="text-[11px] text-zinc-400 shrink-0">Append to:</span>
@@ -2146,7 +2993,27 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
       {/* Live Inline Markdown Editor or Rendered Preview */}
       <div className="flex-1 min-h-0 p-2.5 flex flex-col">
-        {viewMode === 'edit' ? (
+        {captureMode === 'open' && !activeOpenNote ? (
+          <div className="w-full h-full flex-1 bg-zinc-900/40 border border-dashed border-zinc-800 rounded-lg flex flex-col items-center justify-center p-4 text-center gap-2">
+            <FileText size={22} className="text-cyan-400/80" />
+            <div className="text-xs font-medium text-zinc-200">
+              Select a note above to open and edit it live
+            </div>
+            <p className="text-[11px] text-zinc-500 max-w-[290px]">
+              Edits sync back automatically to your vault with full table, checkbox, and Markdown support.
+            </p>
+            {!isOpenPickerOpen && (
+              <button
+                type="button"
+                onMouseDown={e => e.stopPropagation()}
+                onClick={() => setIsOpenPickerOpen(true)}
+                className="mt-1 px-2.5 py-1 rounded-md bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium transition"
+              >
+                Browse Notes
+              </button>
+            )}
+          </div>
+        ) : viewMode === 'edit' ? (
           <div
             spellCheck={true}
             onClick={e => e.stopPropagation()}
@@ -2179,6 +3046,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                     pending(view);
                   } else if (
                     viewMode === 'edit' &&
+                    !isOpenPickerOpen &&
                     !document.activeElement?.closest('.cm-nn-table-widget')
                   ) {
                     view.focus();
@@ -2196,6 +3064,7 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
                 compact
                 content={bodyInput}
                 onToggleCheckbox={togglePreviewTaskCheckbox}
+                onToggleTableCheckbox={togglePreviewTableTaskCheckbox}
               />
             ) : (
               <div className="h-full flex items-center justify-center text-[11px] text-zinc-500">
@@ -2208,12 +3077,38 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
 
       {/* Exact target folder confirmation badge */}
       <div className="px-3 py-1 bg-zinc-950/70 border-t border-zinc-800 text-[11px] text-zinc-400 flex items-center justify-between gap-2 shrink-0">
-        <span className="truncate">
-          Saving to: <strong className="text-cyan-300 font-mono">{selectedFolder ? selectedFolder.split('/').pop() : 'Root / Inbox'}</strong>
-          {selectedFolder && selectedFolder.includes('/') && (
-            <span className="text-zinc-500 text-[10px] ml-1">({selectedFolder})</span>
-          )}
-        </span>
+        {captureMode === 'open' ? (
+          <span className="truncate">
+            {activeOpenNote ? (
+              <>
+                Editing:{' '}
+                <strong className="text-cyan-300 font-medium">
+                  {getQuickNoteDisplayTitle(activeOpenNote)}
+                </strong>{' '}
+                <span className="text-zinc-500 text-[10px]">
+                  ({activeOpenNote.notebook || 'Root / Inbox'})
+                </span>
+              </>
+            ) : (
+              <span>
+                Browsing:{' '}
+                <strong className="text-cyan-300 font-mono">
+                  {selectedFolder ? selectedFolder.split('/').pop() : 'Root / Inbox'}
+                </strong>
+              </span>
+            )}
+          </span>
+        ) : (
+          <span className="truncate">
+            Saving to:{' '}
+            <strong className="text-cyan-300 font-mono">
+              {selectedFolder ? selectedFolder.split('/').pop() : 'Root / Inbox'}
+            </strong>
+            {selectedFolder && selectedFolder.includes('/') && (
+              <span className="text-zinc-500 text-[10px] ml-1">({selectedFolder})</span>
+            )}
+          </span>
+        )}
       </div>
 
       {/* Footer Actions */}
@@ -2226,6 +3121,21 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
               <Check size={12} className="shrink-0" />
               <span className="truncate">{statusFeedback}</span>
             </span>
+          ) : captureMode === 'open' ? (
+            <span className="text-zinc-400 flex items-center gap-1 truncate">
+              {openSaveStatus === 'saving' ? (
+                <span className="text-cyan-300 truncate">Saving edits…</span>
+              ) : openSaveStatus === 'unsaved' ? (
+                <span className="text-amber-300 truncate">Syncing edits…</span>
+              ) : activeOpenNote ? (
+                <span className="text-emerald-400/90 flex items-center gap-1 truncate">
+                  <Check size={12} className="shrink-0" />
+                  <span className="truncate">Auto-saved · Ctrl+Enter to close</span>
+                </span>
+              ) : (
+                <span className="text-zinc-500 truncate">Pick a note from your vault</span>
+              )}
+            </span>
           ) : (
             <span className="text-zinc-500 flex items-center gap-1 truncate" title="Hotstrings: ;l; ;hr; ;meet; ;tbl; ;date; ;time; · Ctrl+Enter to save">
               <Sparkles size={11} className="text-cyan-400 shrink-0" />
@@ -2235,26 +3145,53 @@ export const QuickNoteMiniWindow: React.FC<QuickNoteMiniWindowProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={isSaving}
-            onClick={() => void handleSave('new')}
-            className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 text-xs font-medium flex items-center gap-1 transition"
-            title="Save and clear for next capture (Ctrl+Shift+Enter)"
-          >
-            <Plus size={12} />
-            <span>Save &amp; New</span>
-          </button>
-          <button
-            type="button"
-            disabled={isSaving}
-            onClick={() => void handleSave('close')}
-            className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition"
-            title="Save & Close (Ctrl+Enter)"
-          >
-            <Save size={12} />
-            <span>{isSaving ? 'Saving...' : 'Save & Close'}</span>
-          </button>
+          {captureMode === 'open' ? (
+            <>
+              <button
+                type="button"
+                onMouseDown={e => e.stopPropagation()}
+                onClick={() => setIsOpenPickerOpen(prev => !prev)}
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-medium flex items-center gap-1 transition"
+                title="Switch to another note"
+              >
+                <Search size={12} />
+                <span>Switch Note</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSave('close')}
+                className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                title="Flush edits and close (Ctrl+Enter)"
+              >
+                <Check size={12} />
+                <span>Done</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSave('new')}
+                className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 text-xs font-medium flex items-center gap-1 transition"
+                title="Save and clear for next capture (Ctrl+Shift+Enter)"
+              >
+                <Plus size={12} />
+                <span>Save &amp; New</span>
+              </button>
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSave('close')}
+                className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                title="Save & Close (Ctrl+Enter)"
+              >
+                <Save size={12} />
+                <span>{isSaving ? 'Saving...' : 'Save & Close'}</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
       <ImageLightboxModal
