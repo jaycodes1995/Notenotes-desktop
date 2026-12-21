@@ -1,15 +1,25 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Archive,
+  ArrowLeft,
   Check,
+  CheckCircle2,
+  ChevronRight,
+  Cloud,
   Copy,
   Download,
+  ExternalLink,
+  Folder,
   FolderGit2,
+  FolderInput,
+  HardDrive,
   KeyRound,
   Layers,
   Lock,
   Pipette,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   Unlock,
@@ -18,6 +28,7 @@ import {
 } from 'lucide-react';
 import { ProfileColorValue, SyncConfig, VaultProfile } from '../types/note';
 import {
+  ensureUniqueProfileSlug,
   getProfileColorHex,
   isCustomHexProfileColor,
   PROFILE_COLOR_PRESETS,
@@ -31,6 +42,24 @@ import {
   exportProfileVaultZip,
   smartImportZip,
 } from '../services/sync/zipBackup';
+import {
+  FolderImportProgress,
+  FolderVaultImportResult,
+  importFolderAsVault,
+  PickedFolderPayload,
+  pickLocalFolderForVaultImport,
+  readEntriesFromFileList,
+  summarizePickedFolder,
+} from '../services/import/folderVaultImporter';
+import {
+  browseCloudFolderLevel,
+  CloudBrowseResult,
+  CloudProviderId,
+  CloudProviderStatus,
+  detectConnectedCloudProviders,
+  scanCloudFolderTree,
+  signInCloudProviderForImport,
+} from '../services/import/cloudVaultImporter';
 
 interface VaultColorPickerProps {
   value: ProfileColorValue;
@@ -125,7 +154,10 @@ interface ProfileSwitcherModalProps {
   activeProfile: VaultProfile;
   activeNotesCount: number;
   syncConfig: SyncConfig;
-  onSwitchProfile: (profileId: string) => Promise<boolean>;
+  onSwitchProfile: (
+    profileId: string,
+    options?: { skipPersistActive?: boolean; silentToast?: boolean; forceReload?: boolean }
+  ) => Promise<boolean>;
   onCreateProfile: (opts: {
     name: string;
     slug?: string;
@@ -145,9 +177,16 @@ interface ProfileSwitcherModalProps {
     updates: { name?: string; color?: ProfileColorValue; newPin?: string; clearPin?: boolean }
   ) => Promise<void>;
   onDeleteProfile: (profileId: string) => Promise<boolean>;
+  onOpenSyncOptions?: () => void;
 }
 
-type ModalMode = 'list' | 'create' | 'clone';
+type ModalMode = 'list' | 'create' | 'clone' | 'import-folder';
+type ImportStep = 'source' | 'cloud-browse' | 'configure';
+
+interface CloudBreadcrumb {
+  id: string;
+  name: string;
+}
 
 export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   isOpen,
@@ -161,6 +200,7 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   onCloneActiveProfile,
   onUpdateProfileDetails,
   onDeleteProfile,
+  onOpenSyncOptions,
 }) => {
   const [mode, setMode] = useState<ModalMode>('list');
   const [nameInput, setNameInput] = useState<string>('');
@@ -190,6 +230,24 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [exportingProfileId, setExportingProfileId] = useState<string | null>(null);
 
+  // Unified Import Vault (Local / Cloud) state
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
+  const [importStep, setImportStep] = useState<ImportStep>('source');
+  const [pickedFolder, setPickedFolder] = useState<PickedFolderPayload | null>(null);
+  const [importTargetMode, setImportTargetMode] = useState<'new' | 'existing'>('new');
+  const [importProgress, setImportProgress] = useState<FolderImportProgress | null>(null);
+  const [importResult, setImportResult] = useState<FolderVaultImportResult | null>(null);
+  const [cloudStatuses, setCloudStatuses] = useState<CloudProviderStatus[]>([]);
+  const [cloudStatusLoading, setCloudStatusLoading] = useState<boolean>(false);
+  const [cloudSigningIn, setCloudSigningIn] = useState<CloudProviderId | null>(null);
+  const [selectedCloudProvider, setSelectedCloudProvider] = useState<CloudProviderId>('gdrive');
+  const [cloudBreadcrumbs, setCloudBreadcrumbs] = useState<CloudBreadcrumb[]>([
+    { id: 'root', name: 'My Drive' },
+  ]);
+  const [cloudListing, setCloudListing] = useState<CloudBrowseResult | null>(null);
+  const [cloudBrowseLoading, setCloudBrowseLoading] = useState<boolean>(false);
+  const [cloudScanning, setCloudScanning] = useState<boolean>(false);
+
   useEffect(() => {
     if (isOpen) {
       setMode('list');
@@ -202,6 +260,13 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
       setEditingProfile(null);
       setDeleteTarget(null);
       setDeleteConfirmText('');
+      setImportStep('source');
+      setPickedFolder(null);
+      setImportTargetMode('new');
+      setImportProgress(null);
+      setImportResult(null);
+      setCloudListing(null);
+      setCloudScanning(false);
     }
   }, [isOpen]);
 
@@ -270,6 +335,8 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
   const openCreateForm = (nextMode: 'create' | 'clone') => {
     setMode(nextMode);
     setErrorMsg(null);
+    setImportResult(null);
+    setImportProgress(null);
     const defaultName =
       nextMode === 'clone' ? `${activeProfile.name} Copy` : 'Test Import';
     setNameInput(defaultName);
@@ -278,6 +345,233 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
     setColorInput(nextMode === 'clone' ? 'violet' : 'emerald');
     setPinInput('');
     setSwitchImmediately(true);
+  };
+
+  const applyPickedFolderPayload = (payload: PickedFolderPayload) => {
+    setPickedFolder(payload);
+    setImportStep('configure');
+    setImportResult(null);
+    setImportProgress(null);
+    setErrorMsg(null);
+    const cleanName = payload.folderName.trim() || 'Imported Vault';
+    setNameInput(cleanName);
+    const baseSlug = sanitizeProfileSlug(cleanName);
+    setSlugInput(baseSlug);
+    setSlugTouched(false);
+    setImportTargetMode('new');
+    setColorInput(payload.source === 'gdrive' || payload.source === 'dropbox' ? 'cyan' : 'emerald');
+    setPinInput('');
+    setSwitchImmediately(true);
+  };
+
+  const refreshCloudProviderStatuses = async () => {
+    setCloudStatusLoading(true);
+    try {
+      const statuses = await detectConnectedCloudProviders(activeProfile.id);
+      setCloudStatuses(statuses);
+      return statuses;
+    } catch {
+      const fallback: CloudProviderStatus[] = [
+        { provider: 'gdrive', label: 'Google Drive', connected: false },
+        { provider: 'dropbox', label: 'Dropbox', connected: false },
+      ];
+      setCloudStatuses(fallback);
+      return fallback;
+    } finally {
+      setCloudStatusLoading(false);
+    }
+  };
+
+  const loadCloudFolderLevel = async (provider: CloudProviderId, folderIdOrPath: string) => {
+    setCloudBrowseLoading(true);
+    setErrorMsg(null);
+    try {
+      const listing = await browseCloudFolderLevel(provider, folderIdOrPath, activeProfile.id);
+      setCloudListing(listing);
+    } catch (err) {
+      setCloudListing({ folders: [], markdownCount: 0, imageCount: 0 });
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to browse cloud folder.');
+    } finally {
+      setCloudBrowseLoading(false);
+    }
+  };
+
+  const handleOpenCloudBrowser = async (provider: CloudProviderId) => {
+    setSelectedCloudProvider(provider);
+    setImportStep('cloud-browse');
+    setErrorMsg(null);
+    const rootCrumb: CloudBreadcrumb =
+      provider === 'gdrive'
+        ? { id: 'root', name: 'My Drive' }
+        : { id: '', name: 'Dropbox' };
+    setCloudBreadcrumbs([rootCrumb]);
+    await loadCloudFolderLevel(provider, rootCrumb.id);
+  };
+
+  const handleQuickCloudSignIn = async (provider: CloudProviderId) => {
+    setCloudSigningIn(provider);
+    setErrorMsg(null);
+    try {
+      await signInCloudProviderForImport(provider, activeProfile.id);
+      await refreshCloudProviderStatuses();
+      await handleOpenCloudBrowser(provider);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : `Could not sign in with ${provider === 'gdrive' ? 'Google Drive' : 'Dropbox'}.`
+      );
+    } finally {
+      setCloudSigningIn(null);
+    }
+  };
+
+  const handleScanAndSelectCloudFolder = async (folderIdOrPath: string, folderName: string) => {
+    setCloudScanning(true);
+    setErrorMsg(null);
+    setImportProgress({
+      stage: `Scanning ${selectedCloudProvider === 'gdrive' ? 'Google Drive' : 'Dropbox'}…`,
+      message: `Reading "${folderName}"…`,
+      current: 0,
+      total: 1,
+      percentage: 5,
+    });
+    try {
+      const payload = await scanCloudFolderTree(
+        selectedCloudProvider,
+        folderIdOrPath,
+        folderName,
+        {
+          profileId: activeProfile.id,
+          onProgress: p => setImportProgress(p),
+        }
+      );
+      if (payload.entries.length === 0) {
+        setErrorMsg(`No Markdown notes or images were found inside "${folderName}".`);
+        setImportProgress(null);
+        return;
+      }
+      applyPickedFolderPayload(payload);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to scan cloud folder tree.');
+      setImportProgress(null);
+    } finally {
+      setCloudScanning(false);
+    }
+  };
+
+  const handleOpenImportFolder = async () => {
+    setMode('import-folder');
+    setImportStep('source');
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setImportResult(null);
+    setImportProgress(null);
+    setPickedFolder(null);
+    setNameInput('');
+    setSlugInput('');
+    setSlugTouched(false);
+    setImportTargetMode('new');
+    setColorInput('emerald');
+    setPinInput('');
+    setSwitchImmediately(true);
+    setCloudListing(null);
+    void refreshCloudProviderStatuses();
+  };
+
+  const handlePickLocalFolder = async () => {
+    setErrorMsg(null);
+    try {
+      const outcome = await pickLocalFolderForVaultImport();
+      if (outcome.status === 'picked') {
+        if (outcome.payload.entries.length === 0) {
+          setErrorMsg('No supported files were found inside the selected folder.');
+          return;
+        }
+        applyPickedFolderPayload({ ...outcome.payload, source: 'local' });
+      } else if (outcome.status === 'unsupported') {
+        folderInputRef.current?.click();
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to read selected folder.');
+    }
+  };
+
+  const handleFolderFallbackChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    e.target.value = '';
+    if (!files || files.length === 0) return;
+    const payload = readEntriesFromFileList(files);
+    if (payload.entries.length === 0) {
+      setErrorMsg('No supported files were found inside the selected folder.');
+      return;
+    }
+    applyPickedFolderPayload(payload);
+  };
+
+  const rawDesiredSlug = sanitizeProfileSlug(slugInput || nameInput || pickedFolder?.folderName || 'imported-vault');
+  const matchingExistingProfile = profiles.find(
+    p => p.slug.toLowerCase() === rawDesiredSlug.toLowerCase()
+  );
+  const resolvedUniqueNewSlug = ensureUniqueProfileSlug(rawDesiredSlug, profiles);
+  const effectiveTargetSlug =
+    importTargetMode === 'existing' && matchingExistingProfile
+      ? matchingExistingProfile.slug
+      : resolvedUniqueNewSlug;
+  const effectiveTargetDbName =
+    importTargetMode === 'existing' && matchingExistingProfile
+      ? matchingExistingProfile.id === 'default'
+        ? 'notenotes-db'
+        : `notenotes-db-${matchingExistingProfile.id}`
+      : `notenotes-db-${resolvedUniqueNewSlug}`;
+  const pickedSummary = pickedFolder ? summarizePickedFolder(pickedFolder) : null;
+
+  const handleRunFolderVaultImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pickedFolder) {
+      setErrorMsg('Please choose a local folder first.');
+      return;
+    }
+    const cleanName = nameInput.trim() || pickedFolder.folderName || 'Imported Vault';
+    const useExisting =
+      importTargetMode === 'existing' && Boolean(matchingExistingProfile);
+
+    setBusy(true);
+    setErrorMsg(null);
+    setImportResult(null);
+    setImportProgress({
+      stage: 'Preparing isolated vault…',
+      message: `Analyzing ${pickedFolder.entries.length} file(s)…`,
+      current: 0,
+      total: pickedFolder.entries.length,
+      percentage: 2,
+    });
+
+    try {
+      const res = await importFolderAsVault({
+        payload: pickedFolder,
+        vaultName: cleanName,
+        slug: rawDesiredSlug,
+        color: colorInput,
+        pin: useExisting ? undefined : pinInput.trim() || undefined,
+        targetExistingProfileId: useExisting ? matchingExistingProfile?.id : undefined,
+        onProgress: p => setImportProgress(p),
+      });
+      setImportResult(res);
+      setInfoMsg(
+        `Imported ${res.notesImported} note(s), ${res.foldersImported} folder(s), and ${res.mediaImported} media file(s) into "${res.profile.name}".`
+      );
+      if (switchImmediately || (res.isReimport && res.profile.id === activeProfile.id)) {
+        await onSwitchProfile(res.profile.id, {
+          forceReload: res.isReimport && res.profile.id === activeProfile.id,
+          silentToast: res.isReimport && res.profile.id === activeProfile.id,
+        });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Folder vault import failed.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleNameChange = (val: string) => {
@@ -427,49 +721,65 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs text-zinc-300">
           {/* Action bar */}
           {mode === 'list' && !unlockTarget && !deleteTarget && !editingProfile && (
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-950/70 border border-zinc-800 rounded-xl p-3.5">
+            <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-3">
               <div className="space-y-0.5">
                 <div className="text-white font-semibold flex items-center gap-1.5">
-                  <ShieldCheck size={14} className="text-emerald-400" />
+                  <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
                   Strict Local &amp; Cloud Isolation
                 </div>
-                <p className="text-[11px] text-zinc-400">
+                <p className="text-[11px] text-zinc-400 leading-relaxed">
                   Each vault uses its own IndexedDB database, OAuth credentials, and cloud folder{' '}
                   <code className="text-cyan-300">{rootBackupFolder}/&lt;slug&gt;/</code>.
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void handleExportAllProfiles()}
-                  disabled={busy}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-medium flex items-center gap-1.5 transition text-xs"
-                  title="Export all vault profiles, manifests, notes, and images to NoteNotes_Backup.zip"
-                >
-                  <Archive size={13} className="text-cyan-400" />
-                  <span>Export All (.zip)</span>
-                </button>
-                <label className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center gap-1.5 cursor-pointer transition text-xs">
-                  <Upload size={13} className="text-emerald-400" />
-                  <span>Restore (.zip)</span>
-                  <input type="file" accept=".zip" onChange={handleImportZipBackup} className="hidden" />
-                </label>
-                <button
-                  type="button"
-                  onClick={() => openCreateForm('clone')}
-                  className="px-2.5 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium flex items-center gap-1.5 transition text-xs"
-                >
-                  <Copy size={13} className="text-violet-400" />
-                  Clone Active
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openCreateForm('create')}
-                  className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-medium flex items-center gap-1.5 transition text-xs"
-                >
-                  <Plus size={14} />
-                  New Empty Vault
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportAllProfiles()}
+                    disabled={busy}
+                    className="h-8 px-2.5 rounded-lg border border-zinc-700/80 bg-zinc-900/80 hover:bg-zinc-800 hover:border-zinc-600 disabled:opacity-50 text-zinc-200 font-medium inline-flex items-center gap-1.5 transition text-xs whitespace-nowrap"
+                    title="Export all vault profiles, manifests, notes, and images to NoteNotes_Backup.zip"
+                  >
+                    <Archive size={13} className="text-zinc-400 shrink-0" />
+                    <span>Export All (.zip)</span>
+                  </button>
+                  <label className="h-8 px-2.5 rounded-lg border border-zinc-700/80 bg-zinc-900/80 hover:bg-zinc-800 hover:border-zinc-600 text-zinc-200 font-medium inline-flex items-center gap-1.5 cursor-pointer transition text-xs whitespace-nowrap">
+                    <Upload size={13} className="text-zinc-400 shrink-0" />
+                    <span>Restore (.zip)</span>
+                    <input type="file" accept=".zip" onChange={handleImportZipBackup} className="hidden" />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => openCreateForm('clone')}
+                    disabled={busy}
+                    className="h-8 px-2.5 rounded-lg border border-zinc-700/80 bg-zinc-900/80 hover:bg-zinc-800 hover:border-zinc-600 disabled:opacity-50 text-zinc-200 font-medium inline-flex items-center gap-1.5 transition text-xs whitespace-nowrap"
+                  >
+                    <Copy size={13} className="text-zinc-400 shrink-0" />
+                    <span>Clone Active</span>
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenImportFolder()}
+                    disabled={busy}
+                    className="h-8 px-3 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 disabled:opacity-50 text-cyan-200 font-medium inline-flex items-center gap-1.5 transition text-xs whitespace-nowrap"
+                    title="Import a local folder or cloud folder tree as a new isolated vault"
+                  >
+                    <FolderInput size={13} className="text-cyan-400 shrink-0" />
+                    <span>Import Vault</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCreateForm('create')}
+                    disabled={busy}
+                    className="h-8 px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold inline-flex items-center gap-1.5 transition text-xs whitespace-nowrap shadow-sm"
+                  >
+                    <Plus size={14} className="shrink-0" />
+                    <span>New Empty Vault</span>
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -677,6 +987,672 @@ export const ProfileSwitcherModal: React.FC<ProfileSwitcherModalProps> = ({
                 </button>
               </div>
             </div>
+          )}
+
+          {/* Unified Import Vault Flow (Local Folder vs. Cloud Folder) */}
+          {mode === 'import-folder' && (
+            <form
+              onSubmit={handleRunFolderVaultImport}
+              className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3.5"
+            >
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                onChange={handleFolderFallbackChange}
+                className="hidden"
+                {...({ webkitdirectory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
+              />
+
+              {/* Header */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  {importStep !== 'source' && !busy && !importResult && !cloudScanning && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setImportProgress(null);
+                        if (importStep === 'configure' && pickedFolder?.source && pickedFolder.source !== 'local') {
+                          setImportStep('cloud-browse');
+                        } else {
+                          setImportStep('source');
+                        }
+                      }}
+                      className="p-1 rounded-md hover:bg-zinc-800 text-zinc-400 hover:text-white transition"
+                      aria-label="Back"
+                    >
+                      <ArrowLeft size={14} />
+                    </button>
+                  )}
+                  <FolderInput size={15} className="text-cyan-400 shrink-0" />
+                  <span className="font-semibold text-white text-sm truncate">
+                    {importStep === 'source'
+                      ? 'Import Vault'
+                      : importStep === 'cloud-browse'
+                      ? `Browse ${selectedCloudProvider === 'gdrive' ? 'Google Drive' : 'Dropbox'} Folder`
+                      : `Configure ${
+                          pickedFolder?.source === 'gdrive'
+                            ? 'Google Drive'
+                            : pickedFolder?.source === 'dropbox'
+                            ? 'Dropbox'
+                            : 'Local'
+                        } Vault Import`}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy || cloudScanning}
+                  onClick={() => setMode('list')}
+                  className="text-zinc-400 hover:text-white p-1 disabled:opacity-40"
+                  aria-label="Close import"
+                >
+                  <X size={14} />
+                </button>
+              </div>
+
+              {/* STEP 1: Two-Choice Source Picker */}
+              {importStep === 'source' && (() => {
+                const connectedProviders = cloudStatuses.filter(s => s.connected);
+                const anyCloudConnected = connectedProviders.length > 0;
+                return (
+                  <div className="space-y-3">
+                    <p className="text-[11px] text-zinc-400">
+                      Choose a source folder to import into a brand-new isolated vault. Background sync starts paused and Trash stays local-only.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {/* Card A: Local Folder */}
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 hover:border-zinc-700 p-4 flex flex-col justify-between gap-3 transition">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="w-8 h-8 rounded-lg bg-zinc-800 border border-zinc-700 flex items-center justify-center text-cyan-400">
+                              <HardDrive size={16} />
+                            </span>
+                            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
+                              Device Storage
+                            </span>
+                          </div>
+                          <div>
+                            <div className="text-sm font-semibold text-white">Local Folder</div>
+                            <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                              Pick an Obsidian, Joplin, or Markdown folder from your computer. Preserves subfolders and resolves relative, HTML, and wikilink images.
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handlePickLocalFolder()}
+                          className="h-8 w-full px-3 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition"
+                        >
+                          <Folder size={13} />
+                          <span>Choose Local Folder</span>
+                        </button>
+                      </div>
+
+                      {/* Card B: Cloud Folder */}
+                      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 hover:border-zinc-700 p-4 flex flex-col justify-between gap-3 transition">
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="w-8 h-8 rounded-lg bg-zinc-800 border border-zinc-700 flex items-center justify-center text-emerald-400">
+                              <Cloud size={16} />
+                            </span>
+                            {cloudStatusLoading ? (
+                              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700 inline-flex items-center gap-1">
+                                <RefreshCw size={9} className="animate-spin" />
+                                Checking…
+                              </span>
+                            ) : anyCloudConnected ? (
+                              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                Connected
+                              </span>
+                            ) : (
+                              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                Not connected
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            <div className="text-sm font-semibold text-white">Cloud Folder</div>
+                            <p className="text-[11px] text-zinc-400 mt-0.5 leading-relaxed">
+                              {anyCloudConnected
+                                ? `Browse ${connectedProviders.map(p => p.label).join(' or ')} and import a full folder tree of .md notes and media with file-ID deduplication.`
+                                : 'Connect Google Drive or Dropbox to browse and import synced backup folders into an isolated local vault.'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {cloudStatusLoading ? (
+                          <div className="h-8 rounded-lg bg-zinc-800/70 flex items-center justify-center text-[11px] text-zinc-400">
+                            Checking cloud providers…
+                          </div>
+                        ) : anyCloudConnected ? (
+                          <div className="space-y-1.5">
+                            {connectedProviders.map(p => (
+                              <button
+                                key={p.provider}
+                                type="button"
+                                onClick={() => void handleOpenCloudBrowser(p.provider)}
+                                className="h-8 w-full px-3 rounded-lg border border-cyan-500/40 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 font-medium text-xs inline-flex items-center justify-between gap-2 transition"
+                              >
+                                <span className="inline-flex items-center gap-1.5 truncate">
+                                  <Cloud size={13} className="text-cyan-400 shrink-0" />
+                                  <span className="truncate">Browse {p.label}</span>
+                                </span>
+                                {p.accountEmail && (
+                                  <span className="text-[10px] text-cyan-300/80 truncate max-w-[110px]">
+                                    {p.accountEmail}
+                                  </span>
+                                )}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="space-y-1.5">
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                disabled={cloudSigningIn !== null}
+                                onClick={() => void handleQuickCloudSignIn('gdrive')}
+                                className="h-8 px-2 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-medium text-[11px] inline-flex items-center justify-center gap-1 transition"
+                              >
+                                {cloudSigningIn === 'gdrive' ? (
+                                  <RefreshCw size={11} className="animate-spin" />
+                                ) : (
+                                  <Cloud size={11} className="text-cyan-400" />
+                                )}
+                                <span>Google Drive</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={cloudSigningIn !== null}
+                                onClick={() => void handleQuickCloudSignIn('dropbox')}
+                                className="h-8 px-2 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-medium text-[11px] inline-flex items-center justify-center gap-1 transition"
+                              >
+                                {cloudSigningIn === 'dropbox' ? (
+                                  <RefreshCw size={11} className="animate-spin" />
+                                ) : (
+                                  <Cloud size={11} className="text-sky-400" />
+                                )}
+                                <span>Dropbox</span>
+                              </button>
+                            </div>
+                            {onOpenSyncOptions && (
+                              <button
+                                type="button"
+                                onClick={onOpenSyncOptions}
+                                className="h-7 w-full px-2.5 rounded-lg text-[11px] text-cyan-300 hover:text-cyan-200 hover:bg-zinc-800/80 inline-flex items-center justify-center gap-1 transition"
+                              >
+                                <ExternalLink size={11} />
+                                <span>Open Options → Sync &amp; Backup</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* STEP 2: Cloud Folder Browser */}
+              {importStep === 'cloud-browse' && (() => {
+                const connectedProviders = cloudStatuses.filter(s => s.connected);
+                const currentCrumb = cloudBreadcrumbs[cloudBreadcrumbs.length - 1];
+                return (
+                  <div className="space-y-3">
+                    {connectedProviders.length > 1 && (
+                      <div className="flex items-center gap-1.5">
+                        {connectedProviders.map(p => (
+                          <button
+                            key={p.provider}
+                            type="button"
+                            disabled={cloudScanning}
+                            onClick={() => void handleOpenCloudBrowser(p.provider)}
+                            className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border transition ${
+                              selectedCloudProvider === p.provider
+                                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200'
+                                : 'bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Breadcrumb + Select current folder */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-zinc-900/70 border border-zinc-800 rounded-lg px-3 py-2">
+                      <div className="flex flex-wrap items-center gap-1 text-[11px] min-w-0">
+                        {cloudBreadcrumbs.map((crumb, idx) => (
+                          <React.Fragment key={`${crumb.id}-${idx}`}>
+                            {idx > 0 && <ChevronRight size={12} className="text-zinc-600 shrink-0" />}
+                            <button
+                              type="button"
+                              disabled={cloudBrowseLoading || cloudScanning}
+                              onClick={() => {
+                                const nextCrumbs = cloudBreadcrumbs.slice(0, idx + 1);
+                                setCloudBreadcrumbs(nextCrumbs);
+                                void loadCloudFolderLevel(selectedCloudProvider, crumb.id);
+                              }}
+                              className={`truncate max-w-[140px] ${
+                                idx === cloudBreadcrumbs.length - 1
+                                  ? 'text-white font-semibold'
+                                  : 'text-cyan-300 hover:underline'
+                              }`}
+                            >
+                              {crumb.name}
+                            </button>
+                          </React.Fragment>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={cloudBrowseLoading || cloudScanning || !currentCrumb}
+                        onClick={() =>
+                          currentCrumb &&
+                          void handleScanAndSelectCloudFolder(currentCrumb.id, currentCrumb.name)
+                        }
+                        className="h-7 px-2.5 rounded-md bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 transition"
+                      >
+                        <Check size={12} />
+                        <span>Import This Folder</span>
+                      </button>
+                    </div>
+
+                    {/* Folder Listing */}
+                    <div className="border border-zinc-800 bg-zinc-900/40 rounded-lg max-h-56 overflow-y-auto divide-y divide-zinc-800/70">
+                      {cloudBrowseLoading ? (
+                        <div className="py-8 flex items-center justify-center gap-2 text-zinc-400 text-xs">
+                          <RefreshCw size={13} className="animate-spin text-cyan-400" />
+                          <span>Loading folders…</span>
+                        </div>
+                      ) : !cloudListing || cloudListing.folders.length === 0 ? (
+                        <div className="py-6 px-4 text-center space-y-1">
+                          <div className="text-zinc-300 text-xs font-medium">No subfolders here</div>
+                          <div className="text-[11px] text-zinc-400">
+                            {cloudListing && (cloudListing.markdownCount > 0 || cloudListing.imageCount > 0)
+                              ? `Contains ${cloudListing.markdownCount} Markdown note(s) and ${cloudListing.imageCount} image(s). Click "Import This Folder" above.`
+                              : 'You can still click "Import This Folder" to scan recursively.'}
+                          </div>
+                        </div>
+                      ) : (
+                        cloudListing.folders.map(folder => (
+                          <div
+                            key={folder.id}
+                            className="flex items-center justify-between gap-2 px-3 py-2 hover:bg-zinc-800/60 transition"
+                          >
+                            <button
+                              type="button"
+                              disabled={cloudScanning}
+                              onClick={() => {
+                                setCloudBreadcrumbs(prev => [...prev, { id: folder.id, name: folder.name }]);
+                                void loadCloudFolderLevel(selectedCloudProvider, folder.id);
+                              }}
+                              className="flex items-center gap-2 min-w-0 flex-1 text-left text-zinc-200 hover:text-white"
+                            >
+                              <Folder size={14} className="text-cyan-400 shrink-0" />
+                              <span className="truncate font-medium">{folder.name}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cloudScanning}
+                              onClick={() => void handleScanAndSelectCloudFolder(folder.id, folder.name)}
+                              className="h-6 px-2 rounded border border-zinc-700 bg-zinc-900 hover:border-cyan-500/50 hover:text-cyan-200 text-[10px] font-medium text-zinc-300 shrink-0 transition"
+                            >
+                              Select
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {cloudListing && !cloudBrowseLoading && (
+                      <div className="text-[11px] text-zinc-400 flex items-center justify-between">
+                        <span>
+                          Directly in this folder: {cloudListing.markdownCount} .md note(s) · {cloudListing.imageCount} image(s)
+                        </span>
+                        <span className="text-zinc-500">Full subfolder tree will be imported</span>
+                      </div>
+                    )}
+
+                    {/* Scanning progress */}
+                    {cloudScanning && importProgress && (
+                      <div className="bg-zinc-900 border border-zinc-800 rounded-lg p-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-white font-semibold flex items-center gap-1.5 truncate">
+                            <RefreshCw size={12} className="animate-spin text-cyan-400 shrink-0" />
+                            {importProgress.stage}
+                          </span>
+                          <span className="font-mono font-bold text-cyan-400 shrink-0">
+                            {importProgress.percentage}%
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-cyan-500 transition-all duration-150 rounded-full"
+                            style={{ width: `${Math.max(2, Math.min(100, importProgress.percentage))}%` }}
+                          />
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate">{importProgress.message}</div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* STEP 3: Configure & Run Import */}
+              {importStep === 'configure' && pickedFolder && (
+                <div className="space-y-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-900/70 border border-zinc-800 rounded-lg p-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-white font-semibold truncate flex items-center gap-1.5">
+                        <CheckCircle2 size={13} className="text-emerald-400 shrink-0" />
+                        <span className="truncate">{pickedFolder.folderName}</span>
+                        <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-zinc-800 text-cyan-300 border border-zinc-700 shrink-0">
+                          {pickedFolder.source === 'gdrive'
+                            ? 'Google Drive'
+                            : pickedFolder.source === 'dropbox'
+                            ? 'Dropbox'
+                            : 'Local Folder'}
+                        </span>
+                      </div>
+                      {pickedSummary && (
+                        <div className="text-[11px] text-zinc-400">
+                          {pickedSummary.markdownCount} Markdown note(s) · {pickedSummary.folderCount} folder(s) · {pickedSummary.imageCount} image(s)
+                          {pickedSummary.otherCount > 0 ? ` · ${pickedSummary.otherCount} unsupported` : ''}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (pickedFolder.source === 'gdrive' || pickedFolder.source === 'dropbox') {
+                          setImportStep('cloud-browse');
+                        } else {
+                          void handlePickLocalFolder();
+                        }
+                      }}
+                      className="h-7 px-2.5 rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-200 font-medium inline-flex items-center gap-1.5 text-[11px] shrink-0 transition"
+                    >
+                      Change Folder
+                    </button>
+                  </div>
+
+                  <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-2.5 text-[11px] text-amber-100/90">
+                    Background sync starts paused (<code className="text-amber-200">syncPaused = true</code>) for safety, and Trash remains strictly local-only.
+                    {pickedFolder.source === 'gdrive' || pickedFolder.source === 'dropbox'
+                      ? ' Re-imports deduplicate by unique cloud file ID.'
+                      : ' Relative, HTML, and wikilink images are copied into isolated local storage.'}
+                  </div>
+                </div>
+              )}
+
+              {importStep === 'configure' && pickedFolder && !importResult && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">Vault Name</label>
+                      <input
+                        type="text"
+                        disabled={busy || (importTargetMode === 'existing' && Boolean(matchingExistingProfile))}
+                        placeholder="e.g. Research Notes"
+                        value={nameInput}
+                        onChange={e => handleNameChange(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-white focus:outline-none focus:border-cyan-500 disabled:opacity-60"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-medium text-zinc-300">
+                        Vault Slug (URL-safe)
+                      </label>
+                      <input
+                        type="text"
+                        disabled={busy}
+                        placeholder="research-notes"
+                        value={slugInput}
+                        onChange={e => {
+                          setSlugTouched(true);
+                          setSlugInput(e.target.value);
+                        }}
+                        className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-cyan-300 font-mono focus:outline-none focus:border-cyan-500 disabled:opacity-60"
+                      />
+                    </div>
+                  </div>
+
+                  {matchingExistingProfile && (
+                    <div className="bg-zinc-900 border border-cyan-500/30 rounded-lg p-2.5 space-y-2 text-[11px]">
+                      <div className="text-cyan-200 font-medium">
+                        A vault with slug <code className="text-cyan-300">{matchingExistingProfile.slug}</code> already exists (&ldquo;{matchingExistingProfile.name}&rdquo;).
+                      </div>
+                      <div className="flex flex-wrap gap-3">
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer text-zinc-200">
+                          <input
+                            type="radio"
+                            name="importTargetMode"
+                            checked={importTargetMode === 'new'}
+                            onChange={() => setImportTargetMode('new')}
+                            className="accent-cyan-500"
+                          />
+                          Create new vault (<code className="text-cyan-300">{resolvedUniqueNewSlug}</code>)
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 cursor-pointer text-zinc-200">
+                          <input
+                            type="radio"
+                            name="importTargetMode"
+                            checked={importTargetMode === 'existing'}
+                            onChange={() => setImportTargetMode('existing')}
+                            className="accent-cyan-500"
+                          />
+                          Re-import &amp; deduplicate into &ldquo;{matchingExistingProfile.name}&rdquo;
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-400">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Layers size={12} className="text-emerald-400 shrink-0" />
+                      DB:{' '}
+                      <code className="text-emerald-300 bg-zinc-900 px-1.5 py-0.5 rounded">
+                        {effectiveTargetDbName}
+                      </code>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <FolderGit2 size={12} className="text-cyan-400 shrink-0" />
+                      Backup:{' '}
+                      <code className="text-cyan-300 bg-zinc-900 px-1.5 py-0.5 rounded">
+                        {rootBackupFolder}/{effectiveTargetSlug}/
+                      </code>
+                    </span>
+                  </div>
+
+                  {importTargetMode === 'new' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium text-zinc-300">Vault Color</label>
+                        <VaultColorPicker
+                          value={colorInput}
+                          onChange={setColorInput}
+                          previewName={nameInput || pickedFolder.folderName}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] font-medium text-zinc-300">
+                          Optional PIN / Passphrase Lock
+                        </label>
+                        <input
+                          type="password"
+                          disabled={busy}
+                          placeholder="Leave blank for instant switching"
+                          value={pinInput}
+                          onChange={e => setPinInput(e.target.value)}
+                          className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-1.5 text-white focus:outline-none focus:border-cyan-500 disabled:opacity-60"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <label className="inline-flex items-center gap-2 text-[11px] text-zinc-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={switchImmediately}
+                      onChange={e => setSwitchImmediately(e.target.checked)}
+                      className="accent-cyan-500"
+                    />
+                    Switch to this vault immediately after importing
+                  </label>
+                </>
+              )}
+
+              {/* Live Progress Bar */}
+              {importProgress && busy && (
+                <div className="bg-zinc-900 border border-zinc-800 rounded-lg p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-white font-semibold flex items-center gap-1.5 truncate">
+                      <RefreshCw size={12} className="animate-spin text-cyan-400 shrink-0" />
+                      {importProgress.stage}
+                    </span>
+                    <span className="font-mono font-bold text-cyan-400 shrink-0">
+                      {importProgress.percentage}%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 bg-zinc-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-cyan-500 transition-all duration-150 rounded-full"
+                      style={{ width: `${Math.max(2, Math.min(100, importProgress.percentage))}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-zinc-400 truncate">{importProgress.message}</div>
+                </div>
+              )}
+
+              {/* Post-Import Summary */}
+              {importResult && (
+                <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-lg p-3.5 space-y-2.5">
+                  <div className="flex items-center gap-2 text-emerald-300 font-semibold text-xs">
+                    <CheckCircle2 size={15} className="shrink-0 text-emerald-400" />
+                    <span>
+                      {importResult.isReimport ? 'Re-import complete' : 'Isolated vault created'} — &ldquo;{importResult.profile.name}&rdquo;
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-2">
+                      <div className="text-base font-bold text-white tabular-nums">{importResult.notesImported}</div>
+                      <div className="text-[10px] text-zinc-400">Notes Imported</div>
+                    </div>
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-2">
+                      <div className="text-base font-bold text-white tabular-nums">{importResult.foldersImported}</div>
+                      <div className="text-[10px] text-zinc-400">Folders Created</div>
+                    </div>
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-2">
+                      <div className="text-base font-bold text-white tabular-nums">{importResult.mediaImported}</div>
+                      <div className="text-[10px] text-zinc-400">Media Stored</div>
+                    </div>
+                    <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-2">
+                      <div className="text-base font-bold text-white tabular-nums">
+                        {importResult.deduplicatedCount + importResult.skippedCount}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        {importResult.deduplicatedCount} Dup · {importResult.skippedCount} Skip
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-zinc-300 flex flex-wrap items-center gap-x-4 gap-y-1">
+                    <span>
+                      DB: <code className="text-emerald-300">{importResult.dbName}</code>
+                    </span>
+                    <span>
+                      Backup: <code className="text-cyan-300">{importResult.backupPath}</code>
+                    </span>
+                    {importResult.photoNotesCreated > 0 && (
+                      <span className="text-zinc-400">
+                        Includes {importResult.photoNotesCreated} standalone photo note(s).
+                      </span>
+                    )}
+                  </div>
+                  {importResult.warnings.length > 0 && (
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-md p-2 text-[11px] text-amber-200 space-y-0.5">
+                      {importResult.warnings.slice(0, 4).map((w, idx) => (
+                        <div key={idx} className="flex items-start gap-1.5">
+                          <AlertCircle size={12} className="shrink-0 mt-0.5 text-amber-400" />
+                          <span>{w}</span>
+                        </div>
+                      ))}
+                      {importResult.warnings.length > 4 && (
+                        <div className="text-amber-300/80 pl-4">
+                          + {importResult.warnings.length - 4} more warning(s)
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {errorMsg && <div className="text-red-400 text-[11px] font-medium">{errorMsg}</div>}
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {importResult ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImportResult(null);
+                        setImportProgress(null);
+                        setMode('list');
+                      }}
+                      className="h-8 px-3.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 text-zinc-200 font-medium text-xs"
+                    >
+                      Back to Vaults
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!switchImmediately) {
+                          await onSwitchProfile(importResult.profile.id);
+                        }
+                        onClose();
+                      }}
+                      className="h-8 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs"
+                    >
+                      {switchImmediately ? 'Done' : `Switch to "${importResult.profile.name}"`}
+                    </button>
+                  </>
+                ) : importStep === 'configure' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setMode('list')}
+                      className="h-8 px-3.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-zinc-200 font-medium text-xs"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy || !pickedFolder || !(nameInput.trim() || pickedFolder.folderName)}
+                      className="h-8 px-4 rounded-lg bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold text-xs"
+                    >
+                      {busy
+                        ? 'Importing…'
+                        : importTargetMode === 'existing' && matchingExistingProfile
+                        ? 'Re-import & Deduplicate'
+                        : 'Import Vault'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy || cloudScanning}
+                    onClick={() => setMode('list')}
+                    className="h-8 px-3.5 rounded-lg border border-zinc-700 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-zinc-200 font-medium text-xs"
+                  >
+                    Close
+                  </button>
+                )}
+              </div>
+            </form>
           )}
 
           {/* Create or Clone Form */}

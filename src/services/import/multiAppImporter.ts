@@ -116,7 +116,7 @@ function stripNotionUuid(segment: string): string {
   return segment.replace(/\s+[0-9a-f]{32}(?=\.[^.]+$|$)/i, '').trim();
 }
 
-function extractInlineTags(markdown: string): string[] {
+export function extractInlineTags(markdown: string): string[] {
   const withoutCode = markdown.replace(/```[\s\S]*?```|`[^`]*`/g, '');
   const matches = withoutCode.matchAll(/(?:^|\s)#([a-zA-Z0-9_\-/]+)/g);
   const tags = new Set<string>();

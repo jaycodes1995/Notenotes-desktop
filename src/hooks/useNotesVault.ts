@@ -5005,9 +5005,10 @@ export function useNotesVault() {
   const switchProfile = useCallback(
     async (
       targetProfileId: string,
-      options?: { skipPersistActive?: boolean; silentToast?: boolean }
+      options?: { skipPersistActive?: boolean; silentToast?: boolean; forceReload?: boolean }
     ): Promise<boolean> => {
-      if (targetProfileId === activeProfileIdRef.current) {
+      const isSameProfile = targetProfileId === activeProfileIdRef.current;
+      if (isSameProfile && !options?.forceReload) {
         if (!options?.skipPersistActive) {
           setActiveProfileId(targetProfileId);
         }
@@ -5027,18 +5028,20 @@ export function useNotesVault() {
       // Flush pending draft edits and wait for DB put to settle before closing old DB
       await flushAndClearTimersForProfileSwitch();
 
-      // Snapshot previous profile quick cache + note count
-      writeProfileQuickCache(previousProfileId, {
-        notes: notesRef.current,
-        activeNoteId: activeNoteIdRef.current,
-        openTabs,
-        customNotebooks,
-        editorPrefs: editorPrefsRef.current,
-      });
-      updateProfileNoteCount(
-        previousProfileId,
-        notesRef.current.filter(n => !n.trash).length
-      );
+      // Snapshot previous profile quick cache + note count only when switching to a different vault
+      if (!isSameProfile) {
+        writeProfileQuickCache(previousProfileId, {
+          notes: notesRef.current,
+          activeNoteId: activeNoteIdRef.current,
+          openTabs,
+          customNotebooks,
+          editorPrefs: editorPrefsRef.current,
+        });
+        updateProfileNoteCount(
+          previousProfileId,
+          notesRef.current.filter(n => !n.trash).length
+        );
+      }
 
       // Pause background sync during transition to prevent cross-vault writes
       syncPausedRef.current = true;

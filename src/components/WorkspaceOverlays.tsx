@@ -198,6 +198,10 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         onCloneActiveProfile={vault.cloneActiveProfile}
         onUpdateProfileDetails={vault.updateProfileDetails}
         onDeleteProfile={vault.deleteProfile}
+        onOpenSyncOptions={() => {
+          vault.setIsProfileModalOpen(false);
+          vault.openOptionsModal('sync');
+        }}
       />
       <NoteHistoryDrawer
         isOpen={vault.isHistoryDrawerOpen}
