@@ -513,6 +513,50 @@ export const WorkspaceOverlays: React.FC<WorkspaceOverlaysProps> = ({
         </div>
       )}
 
+      {vault.pullConfirmPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Pull sync from cloud"
+          className="fixed inset-0 bg-black/75 z-[75] flex items-center justify-center p-4"
+        >
+          <div className="bg-zinc-900 border border-amber-500/40 rounded-xl w-full max-w-md p-5 shadow-2xl space-y-4 text-xs text-zinc-300">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-400 shrink-0">
+                <CloudDownload size={18} />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-bold text-sm text-white">Confirm Pull Sync</h3>
+                <p className="text-amber-200 font-medium leading-relaxed">
+                  Pull notes from {vault.pullConfirmPrompt.targetLabel} into your local vault?
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-zinc-950/70 border border-zinc-800 rounded-lg p-3 text-[11px] text-zinc-400 leading-relaxed">
+              {vault.pullConfirmPrompt.summary}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={vault.cancelPullConfirmPrompt}
+                className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void vault.approvePullConfirmPrompt()}
+                className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold transition"
+              >
+                Confirm Pull
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {vault.emptyVaultPrompt && (
         <div
           role="dialog"

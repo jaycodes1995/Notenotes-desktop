@@ -84,6 +84,7 @@ import {
 } from '../services/auth/firebaseAuth';
 import {
   clearPersistedOAuthToken,
+  clearStoredGoogleClientSecretAndRefreshToken,
   DEFAULT_DROPBOX_APP_KEY,
   DROPBOX_ELECTRON_REDIRECT_URI,
   ensureFreshDropboxAccessToken,
@@ -117,7 +118,7 @@ interface SyncSettingsModalProps {
   activeProfile?: VaultProfile;
   syncConfig: SyncConfig;
   onUpdateSyncConfig: (config: SyncConfig) => void;
-  onTriggerSync: () => void;
+  onTriggerSync: (options?: { bypassPullConfirm?: boolean }) => void;
   onBackupToGoogleDrive: (
     tokenOverride?: string
   ) => Promise<{
@@ -212,8 +213,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<'cloud' | 'security'>('cloud');
   const [oauthLoadingProvider, setOauthLoadingProvider] = useState<OAuthSyncProvider | null>(null);
   const [revealTokenFor, setRevealTokenFor] = useState<Partial<Record<OAuthSyncProvider, boolean>>>({});
-  const [customGoogleClientId, setCustomGoogleClientId] = useState<string>(() =>
-    getSavedGoogleClientIdOverride()
+  const [customGoogleClientId, setCustomGoogleClientId] = useState<string>(
+    () => getSavedGoogleClientIdOverride() || GOOGLE_DESKTOP_CLIENT_ID
   );
   const [customGoogleClientSecret, setCustomGoogleClientSecret] = useState<string>(() =>
     getSavedGoogleClientSecretOverride()
@@ -221,6 +222,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   const [revealGoogleClientSecret, setRevealGoogleClientSecret] = useState<boolean>(false);
   const [clientJsonFeedback, setClientJsonFeedback] = useState<string | null>(null);
   const [isOfflineGoogleAuthBusy, setIsOfflineGoogleAuthBusy] = useState<boolean>(false);
+  const [confirmPullPending, setConfirmPullPending] = useState<boolean>(false);
   const googleClientJsonInputRef = React.useRef<HTMLInputElement | null>(null);
   const [oneDriveImportPath, setOneDriveImportPath] = useState<string>('NoteNotes');
   const [dropboxImportPath, setDropboxImportPath] = useState<string>('');
@@ -262,6 +264,8 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
     };
 
     if (isOpen) {
+      setCustomGoogleClientId(getSavedGoogleClientIdOverride() || GOOGLE_DESKTOP_CLIENT_ID);
+      setCustomGoogleClientSecret(getSavedGoogleClientSecretOverride());
       syncLocalAuthState();
       void hydrateGoogleSessionFromSafeStorage(activeProfileId).then(hydrated => {
         if (cancelled || !hydrated) return;
@@ -952,126 +956,171 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       </div>
                     )}
 
-                    {/* Both Google Sign-In Modes Side-by-Side (stacks cleanly on narrow screens) */}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      {/* Primary Option: Quick Sign-In with Google (Firebase, Zero Setup) */}
-                      <div className="bg-zinc-950/60 p-4 rounded-xl border border-cyan-500/30 flex flex-col justify-between gap-3">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-white flex items-center gap-1.5">
-                              <Zap size={15} className="text-cyan-400" />
-                              Quick Sign-In (Zero Setup)
-                            </span>
-                            <span className="text-[10px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-medium">
-                              Recommended
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-zinc-400 leading-relaxed">
-                            Instant Google Sign-In via Firebase Auth (<code className="text-cyan-300">drive.file</code> scope) to <strong className="text-zinc-200">{profileRemotePath}/</strong>. Works in Web &amp; Windows <code className="text-zinc-300">.exe</code> with <strong className="text-zinc-200">zero Client Secret</strong> needed (1-hour session; click Reconnect when prompted).
-                          </p>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => void handleQuickGoogleSignIn('backup')}
-                          disabled={isGoogleAuthBusy}
-                          className="w-full bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-lg font-semibold flex items-center justify-center gap-2 transition"
-                        >
-                          {isGoogleAuthBusy && !isOfflineGoogleAuthBusy ? (
-                            <RefreshCw size={14} className="animate-spin" />
-                          ) : (
-                            <UserCheck size={14} />
-                          )}
-                          Sign in with Google (Quick / 1-Hour Session)
-                        </button>
-                      </div>
-
-                      {/* Secondary Option: Offline Auto-Refresh (Permanent Session) */}
-                      <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between gap-3">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-white flex items-center gap-1.5">
-                              <KeyRound size={15} className="text-emerald-400" />
-                              Offline Auto-Refresh (Permanent)
-                            </span>
-                            <span
-                              className={`text-[10px] px-2 py-0.5 rounded border font-medium ${
-                                customGoogleClientSecret.trim()
-                                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                                  : hasBuiltInGoogleDesktopSecret()
-                                  ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
-                                  : 'bg-zinc-900 border-zinc-700 text-zinc-400'
-                              }`}
-                            >
-                              {customGoogleClientSecret.trim()
-                                ? 'Custom Secret Saved'
-                                : hasBuiltInGoogleDesktopSecret()
-                                ? 'Built-in Secret'
-                                : 'Custom Key Needed'}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-zinc-400 leading-relaxed">
-                            Uses <code className="text-zinc-300">{GOOGLE_ELECTRON_REDIRECT_URI}</code> PKCE + Electron <code className="text-zinc-300">safeStorage</code> refresh tokens so backups stay connected past 1 hour &amp; across restarts.
-                          </p>
-                        </div>
-
-                        <div className="space-y-2">
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleOfflineGoogleSignIn('backup')}
-                              disabled={isGoogleAuthBusy}
-                              className="flex-1 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-white border border-zinc-700 px-3 py-2 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition"
-                            >
-                              {isOfflineGoogleAuthBusy ? (
-                                <RefreshCw size={13} className="animate-spin text-emerald-400" />
-                              ) : (
-                                <KeyRound size={13} className="text-emerald-400" />
-                              )}
-                              Sign in for Permanent Offline Sync
-                            </button>
-                            <input
-                              ref={googleClientJsonInputRef}
-                              type="file"
-                              accept=".json,application/json"
-                              onChange={e => void handleGoogleClientJsonFileChange(e)}
-                              className="hidden"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => googleClientJsonInputRef.current?.click()}
-                              className="bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 px-2.5 py-2 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition shrink-0"
-                              title="Load client_secret_*.json downloaded from Google Cloud Console"
-                            >
-                              <FileJson size={13} className="text-cyan-400" />
-                              Load JSON
-                            </button>
-                          </div>
-
-                          {clientJsonFeedback && (
-                            <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-2.5 py-1.5">
-                              {clientJsonFeedback}
+                    {/* Google Sign-In Cards (hidden once that sign-in mode is already connected) */}
+                    {(!isDriveSignedIn || !hasPermanentRefreshSession) && (
+                      <div
+                        className={`grid grid-cols-1 ${
+                          !isDriveSignedIn ? 'md:grid-cols-2' : ''
+                        } gap-3`}
+                      >
+                        {/* Primary Option: Quick Sign-In with Google (Firebase, Zero Setup) */}
+                        {!isDriveSignedIn && (
+                          <div className="bg-zinc-950/60 p-4 rounded-xl border border-cyan-500/30 flex flex-col justify-between gap-3">
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-white flex items-center gap-1.5">
+                                  <Zap size={15} className="text-cyan-400" />
+                                  Quick Sign-In (Zero Setup)
+                                </span>
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 font-medium">
+                                  Recommended
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                                Instant Google Sign-In via Firebase Auth (<code className="text-cyan-300">drive.file</code> scope) to <strong className="text-zinc-200">{profileRemotePath}/</strong>. Works in Web &amp; Windows <code className="text-zinc-300">.exe</code> with <strong className="text-zinc-200">zero Client Secret</strong> needed (1-hour session; click Reconnect when prompted).
+                              </p>
                             </div>
-                          )}
-                        </div>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleQuickGoogleSignIn('backup')}
+                              disabled={isGoogleAuthBusy}
+                              className="w-full bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white px-4 py-2.5 rounded-lg font-semibold flex items-center justify-center gap-2 transition"
+                            >
+                              {isGoogleAuthBusy && !isOfflineGoogleAuthBusy ? (
+                                <RefreshCw size={14} className="animate-spin" />
+                              ) : (
+                                <UserCheck size={14} />
+                              )}
+                              Sign in with Google (Quick / 1-Hour Session)
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Secondary Option: Offline Auto-Refresh (Permanent Session) */}
+                        {!hasPermanentRefreshSession && (
+                          <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between gap-3">
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-semibold text-white flex items-center gap-1.5">
+                                  <KeyRound size={15} className="text-emerald-400" />
+                                  {isDriveSignedIn
+                                    ? 'Upgrade to Offline Auto-Refresh (Permanent)'
+                                    : 'Offline Auto-Refresh (Permanent)'}
+                                </span>
+                                <span
+                                  className={`text-[10px] px-2 py-0.5 rounded border font-medium ${
+                                    customGoogleClientSecret.trim()
+                                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                                      : hasBuiltInGoogleDesktopSecret()
+                                      ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-300'
+                                      : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                                  }`}
+                                >
+                                  {customGoogleClientSecret.trim()
+                                    ? 'Custom Secret Saved'
+                                    : hasBuiltInGoogleDesktopSecret()
+                                    ? 'Built-in Secret'
+                                    : 'Custom Key Needed'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-zinc-400 leading-relaxed">
+                                Uses <code className="text-zinc-300">{GOOGLE_ELECTRON_REDIRECT_URI}</code> PKCE + Electron <code className="text-zinc-300">safeStorage</code> refresh tokens so backups stay connected past 1 hour &amp; across restarts.
+                              </p>
+                            </div>
+
+                            <div className="space-y-2">
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOfflineGoogleSignIn('backup')}
+                                  disabled={isGoogleAuthBusy}
+                                  className="flex-1 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-white border border-zinc-700 px-3 py-2 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition"
+                                >
+                                  {isOfflineGoogleAuthBusy ? (
+                                    <RefreshCw size={13} className="animate-spin text-emerald-400" />
+                                  ) : (
+                                    <KeyRound size={13} className="text-emerald-400" />
+                                  )}
+                                  Sign in for Permanent Offline Sync
+                                </button>
+                                <input
+                                  ref={googleClientJsonInputRef}
+                                  type="file"
+                                  accept=".json,application/json"
+                                  onChange={e => void handleGoogleClientJsonFileChange(e)}
+                                  className="hidden"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => googleClientJsonInputRef.current?.click()}
+                                  className="bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-zinc-200 px-2.5 py-2 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition shrink-0"
+                                  title="Load client_secret_*.json downloaded from Google Cloud Console"
+                                >
+                                  <FileJson size={13} className="text-cyan-400" />
+                                  Load JSON
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    </div>
+                    )}
+
+                    {clientJsonFeedback && (
+                      <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-3 py-2">
+                        {clientJsonFeedback}
+                      </div>
+                    )}
 
                     {/* Offline Auto-Refresh Credentials & 5-Step Helper */}
                     <div className="bg-zinc-950/60 p-4 rounded-xl border border-zinc-800 space-y-3">
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <div className="space-y-1">
-                          <label className="text-[11px] font-medium text-zinc-300">
-                            Google Desktop OAuth Client ID
-                          </label>
+                          <div className="flex items-center justify-between gap-2">
+                            <label className="text-[11px] font-medium text-zinc-300">
+                              Google Desktop OAuth Client ID
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] text-zinc-500">
+                                {customGoogleClientId.trim() &&
+                                customGoogleClientId.trim() !== GOOGLE_DESKTOP_CLIENT_ID
+                                  ? 'Custom Override'
+                                  : 'Default Active'}
+                              </span>
+                              {customGoogleClientId.trim() &&
+                                customGoogleClientId.trim() !== GOOGLE_DESKTOP_CLIENT_ID && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setCustomGoogleClientId(GOOGLE_DESKTOP_CLIENT_ID);
+                                      setSavedGoogleClientIdOverride('');
+                                    }}
+                                    className="text-[10px] text-cyan-400 hover:text-cyan-300 font-medium"
+                                    title="Revert to built-in fallback Google Client ID"
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                            </div>
+                          </div>
                           <input
                             type="text"
                             placeholder={GOOGLE_DESKTOP_CLIENT_ID}
                             value={customGoogleClientId}
                             onChange={e => {
                               const next = e.target.value;
+                              const trimmed = next.trim();
                               setCustomGoogleClientId(next);
-                              setSavedGoogleClientIdOverride(next);
+                              setSavedGoogleClientIdOverride(
+                                trimmed === GOOGLE_DESKTOP_CLIENT_ID ? '' : next
+                              );
+                            }}
+                            onBlur={() => {
+                              if (!customGoogleClientId.trim()) {
+                                setCustomGoogleClientId(GOOGLE_DESKTOP_CLIENT_ID);
+                                setSavedGoogleClientIdOverride('');
+                              }
                             }}
                             className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-cyan-500"
                           />
@@ -1104,18 +1153,31 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                             >
                               {revealGoogleClientSecret ? <EyeOff size={13} /> : <Eye size={13} />}
                             </button>
-                            {(customGoogleClientId || customGoogleClientSecret) && (
+                            {(customGoogleClientSecret.trim() || hasPermanentRefreshSession) && (
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setCustomGoogleClientId('');
+                                  clearStoredGoogleClientSecretAndRefreshToken(activeProfileId);
                                   setCustomGoogleClientSecret('');
-                                  setSavedGoogleClientIdOverride('');
-                                  setSavedGoogleClientSecretOverride('');
-                                  setClientJsonFeedback(null);
+                                  setHasDriveToken(
+                                    Boolean(
+                                      getGoogleDriveAccessToken('backup', activeProfileId) ||
+                                        hasGoogleRefreshSession(activeProfileId)
+                                    )
+                                  );
+                                  setHasFullDriveToken(
+                                    getGoogleDriveTokenScope(activeProfileId) === 'full'
+                                  );
+                                  setIsTokenExpiredState(
+                                    driveSessionExpired || isGoogleDriveTokenExpired(activeProfileId)
+                                  );
+                                  setHasGoogleSessionState(hasGoogleDriveSession(activeProfileId));
+                                  setClientJsonFeedback(
+                                    'Cleared stored Google Client Secret & Electron safeStorage refresh token. Fallback Client ID and Firebase Quick Sign-In remain intact.'
+                                  );
                                 }}
                                 className="p-2 bg-zinc-800 hover:bg-red-500/20 rounded-lg text-zinc-400 hover:text-red-400 transition"
-                                title="Clear custom Google Client ID & Secret override"
+                                title="Clear stored Google Client Secret & safeStorage refresh token (preserves fallback Client ID and Firebase sign-in)"
                               >
                                 <Trash2 size={13} />
                               </button>
@@ -1174,21 +1236,24 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                           </div>
                           <ol className="list-decimal list-inside space-y-1 text-zinc-400 leading-relaxed">
                             <li>
-                              Open Google Cloud Console and <strong className="text-zinc-200">Create a project</strong> (or select an existing one).
+                              Open Google Cloud Console and <strong className="text-zinc-200">create a new project</strong>.
                             </li>
                             <li>
                               Go to <strong className="text-zinc-200">APIs &amp; Services → Library</strong> and enable <strong className="text-zinc-200">Google Drive API</strong>.
                             </li>
                             <li>
-                              Open <strong className="text-zinc-200">OAuth consent screen</strong>, choose <strong className="text-zinc-200">External</strong>, and add your Gmail address under <strong className="text-zinc-200">Test users</strong>.
+                              Open <strong className="text-zinc-200">OAuth consent screen</strong>, choose <strong className="text-zinc-200">External</strong>, and add your Gmail address under <strong className="text-zinc-200">Test users</strong> while unverified.
                             </li>
                             <li>
                               Click <strong className="text-zinc-200">+ Create credentials → OAuth client ID → Desktop app</strong>.
                             </li>
                             <li>
-                              Copy the <strong className="text-zinc-200">Client ID</strong> &amp; <strong className="text-zinc-200">Client Secret</strong> above (or download the JSON and click <strong className="text-zinc-200">Load <code className="font-mono">client_secret_*.json</code></strong>).
+                              Paste <strong className="text-zinc-200">both</strong> the matching <strong className="text-zinc-200">Client ID</strong> &amp; <strong className="text-zinc-200">Client Secret</strong> from that <strong className="text-zinc-200">same project</strong> above (or click <strong className="text-zinc-200">Load <code className="font-mono">client_secret_*.json</code></strong>). Never mix NoteNotes&apos; fallback Client ID with your own secret.
                             </li>
                           </ol>
+                          <div className="text-[10.5px] text-zinc-400 pt-1 border-t border-zinc-800/70">
+                            Want zero Google Cloud setup? Use <strong className="text-emerald-300">Google Drive for Desktop + Local Folder</strong> sync (see <strong className="text-zinc-200">Guide &amp; Workarounds</strong> in the sidebar).
+                          </div>
                         </div>
                       </details>
                     </div>
@@ -2219,39 +2284,76 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
   );
 
   const actionFooter = (
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <button
-        type="button"
-        onClick={() => {
-          onUpdateSyncConfig(config);
-          onTriggerSync();
-        }}
-        disabled={isSyncing}
-        className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-2 transition"
-      >
-        <RefreshCw size={14} className={isSyncing ? 'animate-spin text-cyan-400' : ''} />
-        {isSyncing
-          ? `Syncing (${syncProgress.percentage}%)`
-          : `Sync Now (${getEffectiveSyncMode(config) === 'push' ? 'Push' : 'Pull'})`}
-      </button>
-      <div className="flex items-center gap-2">
-        {savedFeedback && (
-          <span className="flex items-center gap-1 text-emerald-400 text-xs font-medium">
-            <CheckCircle2 size={14} /> Sync settings saved
-          </span>
-        )}
-        {!embedded && (
-          <button type="button" onClick={onClose} className="px-4 py-2 hover:bg-zinc-800 rounded-lg text-zinc-400">
-            Cancel
-          </button>
-        )}
+    <div className="space-y-2.5">
+      {confirmPullPending && getEffectiveSyncMode(config) === 'pull' && (
+        <div className="bg-amber-500/10 border border-amber-500/40 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-start gap-2 text-amber-200 min-w-0 flex-1">
+            <ShieldAlert size={15} className="text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              <strong className="text-amber-100">Confirm Pull from Cloud:</strong> Downloads remote notes into this local vault and replaces or removes local differences.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setConfirmPullPending(false)}
+              className="px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium transition"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmPullPending(false);
+                onUpdateSyncConfig(config);
+                onTriggerSync({ bypassPullConfirm: true });
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold transition"
+            >
+              Confirm Pull
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <button
           type="button"
-          onClick={handleSave}
-          className="bg-sky-500 hover:bg-sky-400 text-zinc-950 px-4 py-2 rounded-lg text-xs font-semibold transition"
+          onClick={() => {
+            if (getEffectiveSyncMode(config) === 'pull') {
+              setConfirmPullPending(true);
+              return;
+            }
+            onUpdateSyncConfig(config);
+            onTriggerSync();
+          }}
+          disabled={isSyncing}
+          className="bg-zinc-800 hover:bg-zinc-700 text-white px-4 py-2 rounded-lg text-xs font-medium flex items-center gap-2 transition"
         >
-          Save Sync Settings
+          <RefreshCw size={14} className={isSyncing ? 'animate-spin text-cyan-400' : ''} />
+          {isSyncing
+            ? `Syncing (${syncProgress.percentage}%)`
+            : `Sync Now (${getEffectiveSyncMode(config) === 'push' ? 'Push' : 'Pull'})`}
         </button>
+        <div className="flex items-center gap-2">
+          {savedFeedback && (
+            <span className="flex items-center gap-1 text-emerald-400 text-xs font-medium">
+              <CheckCircle2 size={14} /> Sync settings saved
+            </span>
+          )}
+          {!embedded && (
+            <button type="button" onClick={onClose} className="px-4 py-2 hover:bg-zinc-800 rounded-lg text-zinc-400">
+              Cancel
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleSave}
+            className="bg-sky-500 hover:bg-sky-400 text-zinc-950 px-4 py-2 rounded-lg text-xs font-semibold transition"
+          >
+            Save Sync Settings
+          </button>
+        </div>
       </div>
     </div>
   );

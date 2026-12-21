@@ -104,7 +104,7 @@ interface JoplinOptionsModalProps {
   activeProfile?: VaultProfile;
   syncConfig?: SyncConfig;
   onUpdateSyncConfig?: (config: SyncConfig) => void;
-  onTriggerSync?: () => void;
+  onTriggerSync?: (options?: { bypassPullConfirm?: boolean }) => void;
   onBackupToGoogleDrive?: (tokenOverride?: string) => Promise<{ backedUpCount: number; failedCount: number }>;
   driveBackupStatus?: DriveBackupStatus;
   onScanGoogleDrive?: (folderId?: string, folderName?: string) => Promise<number>;

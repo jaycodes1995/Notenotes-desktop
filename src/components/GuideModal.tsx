@@ -19,6 +19,11 @@ import {
   Copy,
   Sparkles,
   KeyRound,
+  HardDrive,
+  CheckCircle2,
+  AlertTriangle,
+  Cloud,
+  Archive,
 } from 'lucide-react';
 import {
   CustomHotstring,
@@ -31,7 +36,7 @@ import {
   resolveDynamicHotstringReplacement,
 } from '../services/shortcuts';
 
-type GuideSection = 'overview' | 'shortcuts' | 'hotstrings' | 'tables' | 'vaults' | 'oauth';
+type GuideSection = 'overview' | 'shortcuts' | 'hotstrings' | 'tables' | 'vaults' | 'workarounds' | 'oauth';
 type TableAlign = 'left' | 'center' | 'right';
 
 interface GuideModalProps {
@@ -242,6 +247,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
     { id: 'hotstrings', label: 'Hotstrings', icon: <Zap size={14} /> },
     { id: 'tables', label: 'Interactive Tables', icon: <Table2 size={14} /> },
     { id: 'vaults', label: 'Multi-Vault', icon: <Layers size={14} /> },
+    { id: 'workarounds', label: 'Guide & Workarounds', icon: <HardDrive size={14} /> },
     { id: 'oauth', label: 'Google Drive OAuth', icon: <KeyRound size={14} /> },
   ];
 
@@ -380,16 +386,31 @@ export const GuideModal: React.FC<GuideModalProps> = ({
 
                 <button
                   type="button"
+                  onClick={() => setSection('workarounds')}
+                  className="text-left bg-zinc-950/60 hover:bg-zinc-800/60 border border-zinc-800 hover:border-emerald-500/40 rounded-xl p-4 transition space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 font-semibold text-white">
+                    <HardDrive size={15} className="text-emerald-400" />
+                    <span>Guide &amp; Workarounds ($0/mo)</span>
+                  </div>
+                  <p className="text-zinc-400 leading-relaxed">
+                    Avoid the 1-hour Google re-auth loop across Electron &amp; Tauri v2 using Google Drive for Desktop,
+                    Dropbox PKCE, or a matching BYO OAuth pair.
+                  </p>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setSection('oauth')}
-                  className="text-left bg-zinc-950/60 hover:bg-zinc-800/60 border border-zinc-800 hover:border-sky-500/40 rounded-xl p-4 transition space-y-1.5 sm:col-span-2"
+                  className="text-left bg-zinc-950/60 hover:bg-zinc-800/60 border border-zinc-800 hover:border-sky-500/40 rounded-xl p-4 transition space-y-1.5"
                 >
                   <div className="flex items-center gap-2 font-semibold text-white">
                     <KeyRound size={15} className="text-sky-400" />
                     <span>Google Drive OAuth Setup (Optional)</span>
                   </div>
                   <p className="text-zinc-400 leading-relaxed">
-                    Step-by-step guide to creating your own free Google Cloud Desktop OAuth Client ID for permanent
-                    silent auto-refresh.
+                    Step-by-step guide to creating your own free Google Cloud Desktop OAuth Client ID &amp; Secret pair
+                    for permanent silent auto-refresh.
                   </p>
                 </button>
               </div>
@@ -798,6 +819,238 @@ export const GuideModal: React.FC<GuideModalProps> = ({
             </div>
           )}
 
+          {section === 'workarounds' && (
+            <div className="space-y-4">
+              <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-white text-sm flex items-center gap-2">
+                    <HardDrive size={15} className="text-emerald-400" />
+                    <span>Avoid the 1-Hour Google Re-Auth Loop ($0/mo Workarounds)</span>
+                  </div>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-medium">
+                    NoteNotes Electron &amp; RUST / Tauri v2
+                  </span>
+                </div>
+                <p className="text-zinc-400 leading-relaxed">
+                  Google&apos;s standard Firebase browser sign-in issues an access token that expires after roughly 1 hour
+                  so zero-backend desktop apps never store a central server secret. Both{' '}
+                  <strong className="text-zinc-200">NoteNotes (Electron)</strong> and{' '}
+                  <strong className="text-zinc-200">NoteNotes (RUST / Tauri v2)</strong> support completely free,
+                  $0/month workflows that bypass repeated hourly sign-in prompts.
+                </p>
+              </div>
+
+              {/* 1. Google Drive for Desktop Local-Folder Workaround */}
+              <div className="bg-zinc-950/60 border border-emerald-500/30 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    <HardDrive size={15} className="text-emerald-400" />
+                    <span>1. Google Drive for Desktop (Local-Folder Workaround)</span>
+                  </div>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                    Zero Cloud Console Setup · Recommended
+                  </span>
+                </div>
+                <p className="text-zinc-400 leading-relaxed">
+                  Mount Google Drive as a real local folder or drive letter using{' '}
+                  <strong className="text-zinc-200">Google Drive for Desktop</strong>, then sync NoteNotes to that
+                  mounted path. Because the OS Drive client handles cloud uploads in the background, syncing runs
+                  completely outside the 1-hour browser/Firebase token lifecycle.
+                </p>
+
+                <ol className="space-y-2 text-[11px] text-zinc-300">
+                  <li className="flex items-start gap-2.5">
+                    <span className="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      1
+                    </span>
+                    <span>
+                      Install and sign into <strong className="text-white">Google Drive for Desktop</strong> so your
+                      Drive appears locally (for example{' '}
+                      <code className="text-cyan-300">G:\My Drive</code> on Windows or{' '}
+                      <code className="text-cyan-300">~/Library/CloudStorage/GoogleDrive-…/My Drive</code> on macOS).
+                    </span>
+                  </li>
+                  <li className="flex items-start gap-2.5">
+                    <span className="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      2
+                    </span>
+                    <span>
+                      Open <strong className="text-white">Options &rarr; Sync &amp; Backup</strong>, choose{' '}
+                      <strong className="text-cyan-300">Local Folder</strong> as your sync provider (or export portable{' '}
+                      <code className="text-cyan-300">.zip</code> snapshots from{' '}
+                      <strong className="text-white">Import &amp; Export</strong>), and point it inside your mounted
+                      Drive&apos;s isolated profile path:{' '}
+                      <code className="text-cyan-300">NoteNotes_Backup/{activeProfileSlug}/</code>.
+                    </span>
+                  </li>
+                  <li className="flex items-start gap-2.5">
+                    <span className="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      3
+                    </span>
+                    <span>
+                      Keep your vaults isolated per profile slug so Work, Personal, and custom vaults never collide in
+                      the same mounted folder.
+                    </span>
+                  </li>
+                </ol>
+
+                <div className="bg-zinc-900/80 border border-zinc-800 rounded-lg p-3 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
+                    <CheckCircle2 size={13} /> Quick Verification Check
+                  </div>
+                  <ul className="text-[11px] text-zinc-400 space-y-1 list-disc list-inside">
+                    <li>
+                      Edit or create a test note and trigger a <strong className="text-zinc-200">Push</strong> (or{' '}
+                      <code className="text-zinc-300">.zip</code> snapshot export).
+                    </li>
+                    <li>
+                      Confirm the <code className="text-zinc-300">.md</code> file lands inside your mounted{' '}
+                      <code className="text-cyan-300">NoteNotes_Backup/{activeProfileSlug}/</code> folder and shows
+                      Google Drive for Desktop&apos;s synced check icon.
+                    </li>
+                    <li>
+                      Wait past an hour or restart NoteNotes and push again—verify no 1-hour re-login prompt appears.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
+              {/* 2. Dropbox PKCE Option */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    <Cloud size={15} className="text-sky-400" />
+                    <span>2. Dropbox PKCE Option (Zero Backend, No 1-Hour Timer)</span>
+                  </div>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/10 border border-sky-500/30 text-sky-300 font-medium">
+                    Offline Refresh Token
+                  </span>
+                </div>
+                <p className="text-zinc-400 leading-relaxed">
+                  Prefer direct cloud API sync without installing an OS drive client? <strong className="text-zinc-200">Dropbox OAuth 2.0 PKCE</strong>{' '}
+                  issues offline refresh tokens directly to the desktop app with <strong className="text-zinc-200">zero hosted backend</strong>{' '}
+                  and <strong className="text-zinc-200">no 1-hour re-auth timer</strong> once wired in the build—keeping
+                  each vault isolated under <code className="text-cyan-300">NoteNotes_Backup/{activeProfileSlug}/</code>.
+                </p>
+              </div>
+
+              {/* 3. BYO Google Cloud Desktop OAuth Pair */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-white flex items-center gap-2">
+                    <KeyRound size={15} className="text-cyan-400" />
+                    <span>3. BYO Google Cloud Desktop OAuth Pair (Power Users Only)</span>
+                  </div>
+                  <span className="text-[10px] px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-300 font-medium">
+                    Optional Direct API Refresh
+                  </span>
+                </div>
+                <ol className="space-y-1.5 text-[11px] text-zinc-400 list-decimal list-inside leading-relaxed">
+                  <li>
+                    Open Google Cloud Console and <strong className="text-zinc-200">create a new Google Cloud project</strong>.
+                  </li>
+                  <li>
+                    Go to <strong className="text-zinc-200">APIs &amp; Services &rarr; Library</strong> and enable{' '}
+                    <strong className="text-cyan-300">Google Drive API</strong>.
+                  </li>
+                  <li>
+                    Configure <strong className="text-zinc-200">OAuth consent screen</strong> (<strong className="text-zinc-200">External</strong>) and add your Gmail address under{' '}
+                    <strong className="text-zinc-200">Test users</strong> while unverified.
+                  </li>
+                  <li>
+                    Go to <strong className="text-zinc-200">Credentials &rarr; + Create credentials &rarr; OAuth client ID &rarr; Desktop app</strong>.
+                  </li>
+                  <li>
+                    Paste <strong className="text-zinc-200">both</strong> the matching{' '}
+                    <code className="text-cyan-300">Client ID</code> and{' '}
+                    <code className="text-cyan-300">Client Secret</code> from that{' '}
+                    <strong className="text-zinc-200">same project</strong> (or load{' '}
+                    <code className="text-zinc-300">client_secret_*.json</code>) into{' '}
+                    <strong className="text-zinc-200">Options &rarr; Sync &amp; Backup</strong>.
+                  </li>
+                </ol>
+
+                <div className="bg-amber-500/10 border border-amber-500/30 rounded-lg p-3 flex items-start gap-2 text-[11px] text-amber-200">
+                  <AlertTriangle size={14} className="text-amber-400 shrink-0 mt-0.5" />
+                  <div className="leading-relaxed">
+                    <strong className="text-amber-100">Never mix credentials across projects:</strong> Do not pair
+                    NoteNotes&apos; built-in fallback <code className="text-amber-100">Client ID</code> with your own{' '}
+                    <code className="text-amber-100">Client Secret</code>—both values must come from the same Desktop
+                    OAuth client. <strong className="text-white">Firebase 1-click sign-in</strong> remains the default
+                    zero-secret path, and clearing custom credentials only removes local / secure storage secrets and
+                    offline refresh tokens.
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Safety & Guardrails */}
+              <div className="bg-zinc-950/60 border border-zinc-800 rounded-xl p-4 space-y-2">
+                <div className="font-semibold text-white flex items-center gap-2">
+                  <ShieldCheck size={15} className="text-emerald-400" />
+                  <span>4. Safety &amp; Sync Guardrails</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px]">
+                  <div className="bg-zinc-900/70 border border-zinc-800 rounded-lg p-2.5 space-y-1">
+                    <div className="font-semibold text-zinc-100">Push-First &amp; Snapshots</div>
+                    <p className="text-zinc-400 leading-snug">
+                      Local edits push cleanly to isolated <code className="text-cyan-300">NoteNotes_Backup/{activeProfileSlug}/</code>{' '}
+                      folders with <code className="text-zinc-300">manifest.backup</code> snapshots and portable{' '}
+                      <code className="text-zinc-300">.zip</code> exports.
+                    </p>
+                  </div>
+                  <div className="bg-zinc-900/70 border border-zinc-800 rounded-lg p-2.5 space-y-1">
+                    <div className="font-semibold text-zinc-100">Explicit Pull Confirmation</div>
+                    <p className="text-zinc-400 leading-snug">
+                      <strong className="text-zinc-200">Pull</strong> never overwrites or removes local notes silently—it
+                      always requires explicit confirmation plus bulk-delete checks.
+                    </p>
+                  </div>
+                  <div className="bg-zinc-900/70 border border-zinc-800 rounded-lg p-2.5 space-y-1">
+                    <div className="font-semibold text-zinc-100">Local-Only Trash</div>
+                    <p className="text-zinc-400 leading-snug">
+                      Notes moved to <strong className="text-zinc-200">Trash</strong> stay strictly local and are never
+                      uploaded or synced to cloud backups.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSection('oauth')}
+                  className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition"
+                >
+                  <KeyRound size={13} /> Detailed BYO OAuth Steps
+                </button>
+                {onOpenOptionsModal && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenOptionsModal('import');
+                      }}
+                      className="px-3.5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-lg text-xs font-medium flex items-center gap-1.5 transition"
+                    >
+                      <Archive size={13} /> Import &amp; Export (.zip)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenOptionsModal('sync');
+                      }}
+                      className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                    >
+                      <HardDrive size={13} /> Open Sync &amp; Backup
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
           {section === 'oauth' && (
             <div className="space-y-4">
               <div className="bg-zinc-950/70 border border-zinc-800 rounded-xl p-4 space-y-2">
@@ -806,7 +1059,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                   <span>Google Drive OAuth Setup</span>
                 </div>
                 <p className="text-zinc-400 leading-relaxed">
-                  Create your own free <strong className="text-zinc-200">Google Cloud Desktop OAuth Client ID</strong>{' '}
+                  Create your own free <strong className="text-zinc-200">Google Cloud Desktop OAuth Client ID &amp; Secret pair</strong>{' '}
                   in about two minutes if you want permanent silent offline refresh tokens.
                 </p>
               </div>
@@ -816,9 +1069,17 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                 <ShieldCheck size={16} className="text-emerald-400 shrink-0 mt-0.5" />
                 <div className="leading-relaxed">
                   <strong className="text-emerald-100">Optional upgrade:</strong> NoteNotes&apos;{' '}
-                  <strong className="text-white">default 1-click Google Sign-In</strong> already works out of the box
-                  with zero setup. A custom Desktop OAuth key is only needed if you want permanent silent offline
-                  auto-refresh without clicking Reconnect after 1-hour sessions.
+                  <strong className="text-white">default 1-click Firebase Google Sign-In</strong> already works out of the
+                  box with zero setup. A custom Desktop OAuth pair is only needed for direct offline refresh without the
+                  1-hour session prompt—or use{' '}
+                  <button
+                    type="button"
+                    onClick={() => setSection('workarounds')}
+                    className="text-cyan-300 hover:text-cyan-200 underline font-medium"
+                  >
+                    Google Drive for Desktop / Local Folder sync
+                  </button>{' '}
+                  for $0 Cloud Console setup.
                 </div>
               </div>
 
@@ -829,9 +1090,9 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                     1
                   </span>
                   <div className="space-y-1">
-                    <div className="font-semibold text-white">Enable the Google Drive API</div>
+                    <div className="font-semibold text-white">Create a New Project &amp; Enable Google Drive API</div>
                     <p className="text-zinc-400 leading-relaxed">
-                      Open Google Cloud Console &rarr;{' '}
+                      Open Google Cloud Console, create a <strong className="text-zinc-200">new project</strong>, go to{' '}
                       <strong className="text-zinc-200">APIs &amp; Services &rarr; Library</strong>, search for{' '}
                       <strong className="text-cyan-300">Google Drive API</strong>, and click{' '}
                       <strong className="text-zinc-200">Enable</strong>.
@@ -848,7 +1109,7 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                     <p className="text-zinc-400 leading-relaxed">
                       Go to <strong className="text-zinc-200">OAuth consent screen</strong>, choose{' '}
                       <strong className="text-zinc-200">External</strong>, fill in the app name &amp; email, and add
-                      your Google email as a <strong className="text-zinc-200">Test user</strong> (or publish the app).
+                      your Google email as a <strong className="text-zinc-200">Test user</strong> while unverified.
                     </p>
                   </div>
                 </li>
@@ -858,15 +1119,14 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                     3
                   </span>
                   <div className="space-y-1">
-                    <div className="font-semibold text-white">Create a Desktop App OAuth Client ID</div>
+                    <div className="font-semibold text-white">Create a Desktop App OAuth Client</div>
                     <p className="text-zinc-400 leading-relaxed">
                       Go to{' '}
                       <strong className="text-zinc-200">
                         Credentials &rarr; + Create credentials &rarr; OAuth client ID
                       </strong>
                       , and choose <strong className="text-cyan-300">Desktop app</strong> (NOT{' '}
-                      <em className="text-amber-300">Web application</em>&mdash;so no{' '}
-                      <code className="text-zinc-200">client_secret</code> mismatch or manual redirect URIs are needed).
+                      <em className="text-amber-300">Web application</em>&mdash;so no redirect URI mismatch occurs).
                     </p>
                   </div>
                 </li>
@@ -876,14 +1136,15 @@ export const GuideModal: React.FC<GuideModalProps> = ({
                     4
                   </span>
                   <div className="space-y-1">
-                    <div className="font-semibold text-white">Paste Into NoteNotes Settings</div>
+                    <div className="font-semibold text-white">Paste Both Matching Keys Into NoteNotes Settings</div>
                     <p className="text-zinc-400 leading-relaxed">
-                      Copy the generated <code className="text-cyan-300">Client ID</code> (and optional{' '}
-                      <code className="text-cyan-300">Client Secret</code> if prompted) into NoteNotes{' '}
-                      <strong className="text-zinc-200">
-                        Options &rarr; Sync &amp; Backup &rarr; Advanced: Custom Client ID
-                      </strong>
-                      .
+                      Paste <strong className="text-zinc-200">both</strong> the generated{' '}
+                      <code className="text-cyan-300">Client ID</code> and{' '}
+                      <code className="text-cyan-300">Client Secret</code> from that{' '}
+                      <strong className="text-zinc-200">same project</strong> (never mix the fallback Client ID with
+                      your own secret) into{' '}
+                      <strong className="text-zinc-200">Options &rarr; Sync &amp; Backup</strong>. Clearing custom
+                      credentials only resets local/secure storage.
                     </p>
                   </div>
                 </li>

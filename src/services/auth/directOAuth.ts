@@ -48,18 +48,22 @@ const RUNTIME_ENV = (
   (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env || {}
 );
 
-export const GOOGLE_DESKTOP_CLIENT_ID =
-  (RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim() ||
+export const FALLBACK_GOOGLE_DESKTOP_CLIENT_ID =
   '107223030727-4daa558k7m74psqe27426k3boeer8osd.apps.googleusercontent.com';
+
+const ENV_GOOGLE_DESKTOP_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim();
+const ENV_GOOGLE_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_CLIENT_ID || '').trim();
+
+export const GOOGLE_DESKTOP_CLIENT_ID =
+  ENV_GOOGLE_DESKTOP_CLIENT_ID ||
+  ENV_GOOGLE_CLIENT_ID ||
+  FALLBACK_GOOGLE_DESKTOP_CLIENT_ID;
 export const GOOGLE_DESKTOP_CLIENT_SECRET = (
   RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_SECRET || ''
 ).trim();
 export const GOOGLE_WEB_CLIENT_ID =
-  (RUNTIME_ENV.VITE_GOOGLE_CLIENT_ID || '').trim() ||
+  ENV_GOOGLE_CLIENT_ID ||
   '107223030727-tf1ealerg1d4rjimj1t88tefvltjj83c.apps.googleusercontent.com';
-
-const ENV_GOOGLE_DESKTOP_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_DESKTOP_CLIENT_ID || '').trim();
-const ENV_GOOGLE_CLIENT_ID = (RUNTIME_ENV.VITE_GOOGLE_CLIENT_ID || '').trim();
 
 export const CUSTOM_GOOGLE_CLIENT_ID_STORAGE_KEY = 'notenotes_google_client_id';
 export const CUSTOM_GOOGLE_CLIENT_SECRET_STORAGE_KEY = 'notenotes_google_client_secret';
@@ -156,12 +160,10 @@ export function getDefaultGoogleClientId(isElectron = isElectronOAuthRuntime()):
   if (isElectron) {
     if (customOverride) return customOverride;
     if (ENV_GOOGLE_DESKTOP_CLIENT_ID) return ENV_GOOGLE_DESKTOP_CLIENT_ID;
-    if (ENV_GOOGLE_CLIENT_ID && ENV_GOOGLE_CLIENT_ID !== GOOGLE_WEB_CLIENT_ID) {
-      return ENV_GOOGLE_CLIENT_ID;
-    }
-    return GOOGLE_DESKTOP_CLIENT_ID;
+    if (ENV_GOOGLE_CLIENT_ID) return ENV_GOOGLE_CLIENT_ID;
+    return FALLBACK_GOOGLE_DESKTOP_CLIENT_ID;
   }
-  return customOverride || GOOGLE_WEB_CLIENT_ID;
+  return customOverride || ENV_GOOGLE_CLIENT_ID || GOOGLE_WEB_CLIENT_ID;
 }
 
 export function getGoogleDesktopClientSecret(clientId?: string): string | undefined {
@@ -334,6 +336,30 @@ export function clearPersistedOAuthToken(
     }
   }
   dispatchOAuthSessionChanged({ provider, profileId: pid, cleared: true });
+}
+
+/**
+ * Safely clears ONLY the user's stored Google Desktop Client Secret override
+ * and their encrypted offline refresh token in Electron safeStorage.
+ * Preserves the custom/fallback Client ID and active Firebase 1-click sign-in.
+ */
+export function clearStoredGoogleClientSecretAndRefreshToken(profileId?: string): void {
+  setSavedGoogleClientSecretOverride('');
+  const pid = profileId || getActiveProfileId();
+  const store = readStore(pid);
+  if (store.gdrive) {
+    delete store.gdrive;
+    writeStore(store, pid);
+  }
+  if (typeof window !== 'undefined') {
+    const bridge = (window as Window & { electronAPI?: ElectronOAuthBridge }).electronAPI;
+    if (bridge?.clearGoogleRefreshToken) {
+      void bridge.clearGoogleRefreshToken(pid).catch(() => {
+        // Ignore Electron safeStorage cleanup failure
+      });
+    }
+  }
+  dispatchOAuthSessionChanged({ provider: 'gdrive', profileId: pid, cleared: true });
 }
 
 /**

@@ -403,6 +403,12 @@ export function useNotesVault() {
   );
   const [bulkDeletePrompt, setBulkDeletePrompt] = useState<BulkDeletePromptState | null>(null);
   const pendingBulkDeleteActionRef = useRef<(() => Promise<void>) | null>(null);
+  const [pullConfirmPrompt, setPullConfirmPrompt] = useState<{
+    id: string;
+    targetLabel: string;
+    summary: string;
+  } | null>(null);
+  const pendingPullActionRef = useRef<(() => Promise<void>) | null>(null);
   const [emptyVaultPrompt, setEmptyVaultPrompt] = useState<EmptyVaultSyncPromptState | null>(null);
   const [nextAutoSyncAt, setNextAutoSyncAt] = useState<number | null>(null);
   const [lastSyncCompletedAt, setLastSyncCompletedAt] = useState<number>(() => Date.now());
@@ -3104,6 +3110,21 @@ export function useNotesVault() {
     showToast('Sync cancelled — no notes were deleted', 'info');
   }, [showToast]);
 
+  const approvePullConfirmPrompt = useCallback(async () => {
+    const action = pendingPullActionRef.current;
+    pendingPullActionRef.current = null;
+    setPullConfirmPrompt(null);
+    if (action) {
+      await action();
+    }
+  }, []);
+
+  const cancelPullConfirmPrompt = useCallback(() => {
+    pendingPullActionRef.current = null;
+    setPullConfirmPrompt(null);
+    showToast('Pull sync cancelled — local notes untouched', 'info');
+  }, [showToast]);
+
   const dismissEmptyVaultPrompt = useCallback(() => {
     setEmptyVaultPrompt(null);
   }, []);
@@ -3606,6 +3627,7 @@ export function useNotesVault() {
     async (options?: {
       scheduled?: boolean;
       bypassBulkConfirm?: boolean;
+      bypassPullConfirm?: boolean;
       targetScope?: 'all' | 'primary' | 'secondary';
       modeOverride?: SyncMode;
     }) => {
@@ -3664,6 +3686,42 @@ export function useNotesVault() {
       }
 
       if (channelTargets.length === 0) {
+        return;
+      }
+
+      if (
+        syncMode === 'pull' &&
+        !options?.scheduled &&
+        !options?.bypassPullConfirm &&
+        !options?.bypassBulkConfirm &&
+        channelTargets.some(ct => ct.target !== 'none')
+      ) {
+        const activeTargets = channelTargets.filter(ct => ct.target !== 'none');
+        const targetLabel = activeTargets
+          .map(ct =>
+            ct.target === 'gdrive'
+              ? 'Google Drive'
+              : ct.target === 'onedrive'
+              ? 'OneDrive'
+              : ct.target === 'dropbox'
+              ? 'Dropbox'
+              : ct.target === 'local'
+              ? 'Local Folder'
+              : ct.target.toUpperCase()
+          )
+          .join(' + ');
+        const remotePath = resolveProfileRemoteBasePath(effectiveConfig, profileSlug);
+        pendingPullActionRef.current = async () => {
+          await triggerSync({
+            ...options,
+            bypassPullConfirm: true,
+          });
+        };
+        setPullConfirmPrompt({
+          id: `pull_${Date.now()}`,
+          targetLabel,
+          summary: `Pull from ${targetLabel} (${remotePath}/) will download remote notes into this local vault and overwrite or remove local notes not present on remote.`,
+        });
         return;
       }
 
@@ -5602,6 +5660,9 @@ export function useNotesVault() {
     bulkDeletePrompt,
     approveBulkDeletePrompt,
     cancelBulkDeletePrompt,
+    pullConfirmPrompt,
+    approvePullConfirmPrompt,
+    cancelPullConfirmPrompt,
     emptyVaultPrompt,
     restoreFromGoogleDriveForEmptyVault,
     pauseSyncFromEmptyVaultPrompt,
