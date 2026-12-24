@@ -20,9 +20,20 @@ Auto-Updates: Built-in GitHub Releases auto-updater support via electron-updater
 Installation & Releases
 Download the latest release from the Releases page on GitHub:
 
-Windows: NSIS installer (.exe) with automatic update support (latest.yml / .blockmap).
+Windows: One canonical NSIS installer (`NoteNotes-Setup-<version>-x64.exe`) with automatic update support (`latest.yml` and `.exe.blockmap`).
 
-Linux: .AppImage desktop build.
+Linux: One canonical `.AppImage` desktop build (`NoteNotes-<version>-x64.AppImage`) with `latest-linux.yml`.
+
+In-Place Upgrades & Uninstall Safety
+Constant identity & scope: `appId` (`com.notenotes.desktop`), NSIS `guid` (`d4a8073e-9990-576a-8966-d8ba3c1f2ccb`), `productName` (`NoteNotes`), `uninstallDisplayName` (`NoteNotes`), and per-user install scope (`perMachine: false`, `allowElevation: false`) stay fixed across every version so updates replace the existing install in place without creating duplicate Windows uninstall entries.
+
+User-data-safe uninstalls: `deleteAppDataOnUninstall` is explicitly set to `false` so upgrading or uninstalling never deletes your local vaults or app data.
+
+Publishing a Single "Latest" Release (No Lingering Drafts)
+1. Push a version tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) or run **Actions → Build and Release Desktop Installers → Run workflow** (keep **Publish a single non-draft GitHub Release marked as Latest** checked; uncheck only for an artifacts-only dry run).
+2. Both Windows and Linux build jobs run with `--publish never`, verify that exactly one canonical installer plus its updater manifest exists per OS, and upload their bundles as workflow artifacts.
+3. Once both builds succeed, a single `publish-release` job creates or updates `vX.Y.Z` as a non-draft release marked **Latest** (`draft: false`, `make_latest: 'true'`). If any old draft releases remain from earlier runs, delete them from GitHub **Releases** (or re-run on that tag to promote it).
+
 
 Sync & Backups
 NoteNotes stores data locally first in IndexedDB (including persistent image storage via imageStore) and mirrors/exports to a portable NoteNotes_Backup/<profile>/ structure containing .md notes and metadata so your notes stay readable outside the app.

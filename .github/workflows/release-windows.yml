@@ -9,7 +9,13 @@ on:
       version:
         description: 'Optional SemVer version (e.g. 2.1.1). Leave blank to use package.json version.'
         required: false
+        type: string
         default: ''
+      publish_as_latest:
+        description: 'Publish a single non-draft GitHub Release marked as Latest (uncheck for artifacts-only dry run).'
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: desktop-build-${{ github.ref }}
@@ -21,6 +27,8 @@ permissions:
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,6 +42,7 @@ jobs:
         run: npm install --legacy-peer-deps
 
       - name: Sync package.json version with release tag
+        id: version
         shell: pwsh
         run: |
           $inputVer = "${{ github.event.inputs.version }}".Trim() -replace '^v', ''
@@ -46,8 +55,13 @@ jobs:
             $ver = $pkg.version
           }
 
+          if (-not ($ver -match '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$')) {
+            throw "Invalid SemVer version: $ver"
+          }
+
           npm version "$ver" --no-git-tag-version --allow-same-version
           Write-Host "Synced package.json version to $ver"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build Vite frontend
         env:
@@ -56,15 +70,43 @@ jobs:
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
         run: npm run build
 
-      - name: Build and publish Windows NSIS installer to GitHub Releases
+      - name: Build canonical Windows NSIS installer and updater manifest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
-        run: npx electron-builder --win nsis --publish always
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - name: Verify single Windows installer and latest.yml
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -Path release -Filter '*.exe' -File)
+          $blockmaps = @(Get-ChildItem -Path release -Filter '*.exe.blockmap' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly 1 Windows .exe installer, found $($installers.Count)."
+          }
+          if ($blockmaps.Count -ne 1) {
+            throw "Expected exactly 1 Windows .exe.blockmap file, found $($blockmaps.Count)."
+          }
+          if (-not (Test-Path 'release/latest.yml')) {
+            throw "Missing release/latest.yml updater manifest."
+          }
+          Write-Host "Verified Windows release files:"
+          $installers.Name, $blockmaps.Name, 'latest.yml' | ForEach-Object { Write-Host "  - $_" }
+
+      - name: Upload Windows release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            release/*.exe
+            release/*.exe.blockmap
+            release/latest.yml
+          if-no-files-found: error
 
   build-linux:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,6 +133,11 @@ jobs:
             VER="$(node -p "require('./package.json').version")"
           fi
 
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: $VER" >&2
+            exit 1
+          fi
+
           npm version "$VER" --no-git-tag-version --allow-same-version
           echo "Synced package.json version to $VER"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
@@ -102,35 +149,79 @@ jobs:
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
         run: npm run build
 
-      - name: Build and publish Linux AppImage on release tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Build canonical Linux AppImage and updater manifest
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
           VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
-        run: npx electron-builder --linux AppImage --publish always
+        run: npx electron-builder --linux AppImage --x64 --publish never
 
-      - name: Build Linux AppImage (workflow dispatch)
-        if: "!startsWith(github.ref, 'refs/tags/v')"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VITE_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_ID }}
-          VITE_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.VITE_GOOGLE_DESKTOP_CLIENT_SECRET }}
-        run: npx electron-builder --linux AppImage --publish never
+      - name: Verify single Linux AppImage and latest-linux.yml
+        shell: bash
+        run: |
+          shopt -s nullglob
+          appimages=(release/*.AppImage)
+          if [ "${#appimages[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 Linux AppImage, found ${#appimages[@]}." >&2
+            exit 1
+          fi
+          if [ ! -f release/latest-linux.yml ]; then
+            echo "Missing release/latest-linux.yml updater manifest." >&2
+            exit 1
+          fi
+          echo "Verified Linux release files:"
+          echo "  - $(basename "${appimages[0]}")"
+          echo "  - latest-linux.yml"
 
-      - name: Upload Linux AppImage artifact
+      - name: Upload Linux release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: NoteNotes-Linux-AppImage-${{ github.sha }}
-          path: release/*.AppImage
+          name: linux-release
+          path: |
+            release/*.AppImage
+            release/latest-linux.yml
           if-no-files-found: error
 
-      - name: Attach Linux AppImage to GitHub Release
-        if: "!startsWith(github.ref, 'refs/tags/v') && github.event_name == 'workflow_dispatch'"
+  publish-release:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_as_latest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify matching build versions
+        shell: bash
+        run: |
+          WIN_VER="${{ needs.build-windows.outputs.version }}"
+          LINUX_VER="${{ needs.build-linux.outputs.version }}"
+          if [ -z "$WIN_VER" ] || [ "$WIN_VER" != "$LINUX_VER" ]; then
+            echo "Version mismatch between Windows ($WIN_VER) and Linux ($LINUX_VER)." >&2
+            exit 1
+          fi
+
+      - name: Download Windows release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist-release/windows
+
+      - name: Download Linux release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist-release/linux
+
+      - name: Publish single Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.version.outputs.version }}
-          files: release/*.AppImage
-          draft: true
+          tag_name: v${{ needs.build-windows.outputs.version }}
+          name: NoteNotes v${{ needs.build-windows.outputs.version }}
+          draft: false
+          prerelease: false
+          make_latest: 'true'
+          generate_release_notes: true
           fail_on_unmatched_files: true
+          files: |
+            dist-release/windows/*.exe
+            dist-release/windows/*.exe.blockmap
+            dist-release/windows/latest.yml
+            dist-release/linux/*.AppImage
+            dist-release/linux/latest-linux.yml
           token: ${{ secrets.GITHUB_TOKEN }}
